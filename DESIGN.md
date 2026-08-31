@@ -1,0 +1,575 @@
+# pi-sigma 借鉴 omo-slim 的派发与交互升级设计
+
+> 目标：把 oh-my-opencode-slim（omo-slim）编排机制中经过验证的派发/交互设计，移植到
+> pi-sigma extension（`~/.pi/agent/extensions/pi-sigma-runtime/`），补齐 pi-sigma 在
+> "运行中交互"与"派发模型"上的空白。工作量不设限，全部可学习项均纳入。
+
+## 实施状态
+
+- **Phase 1：已实现**（E7、E3、E5、E8 拒绝/重派纪律）
+- Runtime source：`runtime/`（Git source of truth）
+- Live deployment：`~/.pi/agent/extensions/pi-sigma-runtime` → 本仓库 `runtime/` symlink
+- Tests：`npm test`（本目录，Node.js native test runner）
+- Phase 2 / Phase 3：未开始
+
+## 0. 背景与架构事实
+
+### 0.1 两套机制的定位差异
+
+| 维度 | omo-slim | pi-sigma 现状 |
+|---|---|---|
+| 派发 | 原生 `task(..., background: true)`，非阻塞、回合结束即返回 | 单一 `subagent` 工具，阻塞到 child 完成 |
+| 运行中交互 | `task_status` 查状态、`task_message` 传话、`task_cancel`/`task_revive` 取消与复活 | 无；父模型对运行中 child 完全盲，仅用户可 `/live` 观察、`x x` 取消 |
+| 会话复用 | 复用池（`maxSessionsPerAgent` 默认 2）+ 短别名 | 一次性：每次任务全新 session |
+| 防重复派发 | `tool.execute.before` 守卫，拒绝同 objective 重复 spawn | 无；超时终态后重派只能盲发 |
+| 对账 | Background Job Board 三区（active / unreconciled / reusable）system-reminder 注入 | 报告随工具返回，无"已返回未消化"标记 |
+
+### 0.2 已验证的 pi-sigma 架构事实（可行性依据）
+
+以下结论基于对 `pi-sigma-runtime` 源码的逐文件阅读：
+
+1. **child 通信是 pi 原生 RPC（stdin/stdout JSON）**。`runner.ts` 的 `send()` 通道在
+   `agent_settled` 事件触发前保持打开；发送 prompt 即 `{ id, type: "prompt", message }`。
+   → 向运行中 child 追加消息在协议层可行（见 E1 的开放问题）。
+2. **child session 全程持久化**：`TaskRecord.childSessionPath` / `AttemptRecord.sessionPath`
+   记录每次尝试的 session 文件；child 是普通 `pi --session-id` 进程（`runner.ts` 已处理
+   "No project session found ... creating a new session" 告警），支持按 session id 重启。
+   → 复活/复用机制的地基已存在。
+3. **TaskRecord 已携带去重键**：`systemSnapshot.sha256`（child prompt 信封哈希）在
+   `task-manager.ts runTask()` 每次 attempt 前计算；另有 `prompt` 原文、`role`、
+   `workspaceRoot`、`authorizedPaths`。
+4. **等待者机制现成**：`TaskManager.waiters: Map<taskId, Waiter>` + `resolveWaiter()`，
+   spawn/collect 分离只需复用此机制。
+5. **失败分类完备**：`CHILD_FAILURE_KINDS` 九类 + `retryable` 标记；仅基础设施失败自动重试
+   （`MAX_ATTEMPTS=3`），超时/接受后失败为终态——这是本设计多项机制的动机。
+6. **并发硬上限**：`MAX_ACTIVE_CHILDREN = 3`，`pump()` 队列泵送；`cancel()` 已实现
+   队列移除 + 进程终止 + `cancellationReport` 落盘。
+
+### 0.3 术语约定
+
+- **child**：pi-sigma 派发的子进程（explorer / librarian / fixer 三角色）
+- **父 / 主模型**：调用 `subagent` 工具的 orchestrator 会话
+- **对账（reconcile）**：主模型已读取并消化某任务终态报告的动作
+
+---
+
+## 1. 项目总览
+
+| 编号 | 项目 | 一句话 | 依赖 |
+|---|---|---|---|
+| E1 | `subagent_message`：运行中传话 | 向运行中 child 排队非打断消息，纠偏不推倒重来 | — |
+| E2 | 取消保留 + `subagent_revive`：复活 | 终态任务按原 session 复活续跑，保住已投入工作 | — |
+| E3 | `subagent_status`：父侧状态查询 | 主模型可读的只读任务状态，非阻塞模式配套 | — |
+| E4 | spawn / collect 分离 | 派发立即返回、收集按需阻塞，慢 lane 不再拖住整波 | E3、E7 |
+| E5 | 重复派发守卫 | 同信封哈希未对账任务禁止重发，直接返回旧报告 | E7 |
+| E6 | 会话复用（迭代暖启动） | fixer 返工/迭代沿用原 session 上下文 | E2 |
+| E7 | Job Board 对账状态 | 终态任务显式标记未对账，防结果丢失 | — |
+| E8 | prompt 纪律小件 | 任务拒绝指令 + 重派纪律 + 补充消息契约 | E1 |
+
+实施分期建议：
+
+- **Phase 1（独立、低风险）**：E5、E7、E3、E8 的拒绝指令部分
+- **Phase 2（交互打通）**：E1、E2
+- **Phase 3（派发模型升级）**：E4、E6
+
+---
+
+## 2. E1 — `subagent_message`：向运行中 child 传话
+
+### 2.1 借鉴来源
+
+omo-slim `task_message`：向运行中专家排队一条**非打断**消息；回执仅代表传输层接收。
+配套纪律：父侧只发"简洁、非打断"的通信。
+
+### 2.2 解决的痛点
+
+pi-sigma 派发后完全失联。child 跑偏的唯一出路是等它撞墙（浪费全部已投入 token）或让用户
+手动 `/live` 取消。典型场景：
+
+- explorer 在错误的目录里深挖，父从别的渠道已得知正确位置
+- fixer 采用了与另一条并行 lane 冲突的方案，需要立即约束
+- 审查发现可以在 writer 还在运行时提前送达，缩短返工环
+
+### 2.3 设计
+
+**新工具**（`main.ts` 注册，与 `subagent` 并列）：
+
+```
+subagent_message({
+  taskId: string,          // 必填；8 位前缀模糊匹配同 /tasks 显示
+  message: string,         // 补充指令/信息
+})
+```
+
+返回：`{ queued: true, deliveredToAttempt: attemptId }` 或明确错误。
+
+**传输路径**：
+
+1. `TaskManager.sendMessage(taskId, message)`：校验任务处于 `running`/`retrying`，
+   追加 `FollowUpRecord` 到 TaskRecord，经 `runTask` 持有的通道转发给活动 child
+2. `runner.ts runPiChild`：新增 `onFollowUp?: (message: string) => void` 反向通道
+   （`ChildRunOptions` 增补），实现为复用 `send()` 发送：
+   ```json
+   { "id": "<new-request-id>", "type": "prompt",
+     "message": "<follow-up envelope>", "streamingBehavior": "steer" }
+   ```
+3. follow-up envelope 格式固定：
+   ```
+   [Pi Sigma parent follow-up — not a new task]
+   <message>
+   Incorporate this into your current task. It does not change your role
+   or authorized roots. Your final report must still cover the original task.
+   ```
+
+**状态记录**：`TaskRecord.followUps: FollowUpRecord[]`（types.ts 新增）：
+
+```ts
+interface FollowUpRecord {
+  sentAt: string;
+  message: string;
+  attemptId: string;
+  ackedAt?: string;      // child 产生下一次有效 RPC 活动后标记
+}
+```
+
+**边界与错误处理**：
+
+- 任务非活动态（queued/completed/failed/cancelled）→ 返回明确错误文本，提示改用
+  `subagent`（新任务）或 `subagent_revive`（E2）
+- child 已发出 `agent_settled`（stdin 已 end）→ 同上
+- 排队后 30s 无新 RPC 活动 → 在返回中附警告（消息可能永远不会被读到）
+- 重试衔接：attempt 切换时未确认的 follow-up 不自动重放（重试是新兄弟进程），
+  在失败/重试报告中列出，由父决定是否重发
+
+**child 角色指令更新**（`runner.ts ROLE_INSTRUCTIONS` 三角色共同追加）：
+
+> You may receive follow-up messages from the parent during your task.
+> They are corrections or additions to the current task, not new tasks.
+> Incorporate them and reflect them in your final report.
+
+### 2.4 开放问题（实施前必须实验确认）
+
+- 官方 RPC 文档已确认：streaming 时发送裸 `prompt` 会被拒绝，必须指定
+  `streamingBehavior: "steer" | "followUp"`。E1 选择 `steer`，在当前 assistant turn
+  的 tool calls 完成后、下一次 LLM call 前送达，符合“非打断纠偏”。仍需实验确认：
+  ① ack/`message_start` 事件序列 ② `agent_settled` 临界竞态 ③ stdin 延迟关闭时机。
+- follow-up 是否计入 `idleTimeoutSeconds` 的活动重置：应计入（收消息即活动）。
+
+### 2.5 验收标准
+
+- [ ] 运行中任务可收到消息，报告体现消息内容；`/live` 可见 follow-up 文本
+- [ ] 非活动态任务收到消息返回明确错误而非静默丢失
+- [ ] TaskRecord 持久化全部 follow-up；`/tasks` 显示计数
+- [ ] 单元测试：状态机各态下的 sendMessage 行为；envelope 拼装
+
+---
+
+## 3. E2 — 取消保留 + `subagent_revive`：复活
+
+### 3.1 借鉴来源
+
+omo-slim `task_cancel`（取消但保留 child session）+ `task_revive`（cancel-and-resume）。
+
+### 3.2 解决的痛点
+
+pi-sigma 的取消与超时都是**全损**终态：child session 文件还在磁盘上
+（`childSessionPath`），但没有任何路径能续用它。超时场景尤其痛——`failureReport`
+只能建议"排查后手动重试"，而重试意味着 100% 重复已完成的探索/实现工作。
+
+### 3.3 设计
+
+**原则：取消与终态失败不再删除续跑的可能性；复活是显式的、计成本的、不自动的。**
+
+**新工具**：
+
+```
+subagent_revive({
+  taskId: string,               // 目标终态任务
+  message: string,              // 续跑指令（为什么复活、接下来做什么）
+  timeoutSeconds?: number,      // 新的墙钟预算（超时速救时通常要调大）
+  idleTimeoutSeconds?: number,
+})
+```
+
+**状态机扩展**：
+
+```
+cancelled / failed ──revive──▶ starting（新 attempt，resumedFrom 指向源任务）
+```
+
+- `TaskRecord` 新增 `revivedFrom?: { taskId, attemptId, reason }`
+- 复活的尝试在 `AttemptRecord` 标记 `resumed: true`
+- 复活任务沿用原 `taskId`（报告链连续），`attemptNumber` 不占用自动重试预算
+  （`MAX_ATTEMPTS` 只约束基础设施自动重试；显式复活单独计数 `reviveCount`，
+  默认上限 2，防止无限复活循环）
+
+**执行路径**（`task-manager.ts`）：
+
+1. 校验：源任务处于终态且 `childSessionPath` 存在；角色不变（复活不升权）
+2. **权限信封重算**：沿用原 `readRoots`/`writeRoots`；若用户要求变更
+   （本期不支持变更，变更即拒绝并建议新任务）→ 保证复活不引入新授权面
+3. 以原 `childSessionId` 重新 spawn（`runner.ts` 已支持指定 session id），
+   prompt 为复活 envelope：
+   ```
+   [Pi Sigma revive — resuming your previous session]
+   Original task: <原 task 摘要>
+   Why you were stopped: <cancelled/timeout/failure 分类>
+   Continue with: <message>
+   Your final report must be complete (five sections) and cover the whole task.
+   ```
+4. 报告落盘沿用现有 `writeReportArtifact`；`cancellationReport` 改写为注明
+   "session 保留，可用 subagent_revive 续跑"
+
+**与现有机制的边界**：
+
+- 复活不触发自动重试链（`retryable` 逻辑不动）
+- 复活产生的报告替换 `finalReport`，旧报告仍存于 attempt 历史
+- `/live` 可查看复活后的 transcript；`x x` 取消语义不变（再次进入可复活终态）
+
+### 3.4 验收标准
+
+- [ ] 取消的任务可复活，续跑保留取消前的全部上下文（抽查 transcript 连续性）
+- [ ] 超时（`wall_timeout`）任务可带着部分报告复活，总成本 < 从零重跑
+- [ ] 复活不改变角色与授权根；`revivedFrom` 链完整持久化
+- [ ] `reviveCount` 超限拒绝；已完成（非终态失败）任务的复活请求走 E6 语义或明确拒绝
+- [ ] 单元测试：状态机、预算计数、权限信封不变式
+
+---
+
+## 4. E3 — `subagent_status`：父侧只读状态查询
+
+### 4.1 借鉴来源
+
+omo-slim `task_status`：对活动子任务的只读状态检查（"For a live child task, call
+`task_status` for read-only state inspection"）。
+
+### 4.2 解决的痛点
+
+主模型对运行中任务完全盲：`TaskRecord` 的 `status / currentPhase / lastActivityAt /
+attempts / securityWarnings` 只流向 TUI 状态栏与 `/tasks`（给用户）。这是 E4
+（非阻塞派发）的必要配套，也独立有用——失败排查目前要求父"请用户看 /live"。
+
+### 4.3 设计
+
+**新工具**：
+
+```
+subagent_status({
+  taskId?: string,             // 省略返回全量 board 摘要
+  includeReport?: boolean,     // 默认 false；true 时读取报告并对账，且必须提供 taskId
+})
+```
+
+返回（单任务）：`status, role, title, currentPhase, lastActivityAt, attemptNumber,
+lastFailureKind, securityWarnings, childSessionPath, reportPath, followUps 计数`
+（敏感面：不返回 readRoots/writeRoots 全量，只返回数量——避免父上下文膨胀）。
+
+返回（全量，即 board，联动 E7）：
+
+```
+active:    [{ taskId, role, title, phase, activeForSeconds }]
+queued:    [{ taskId, role, title }]
+unreconciled: [{ taskId, role, title, status, reportPath }]
+```
+
+**实现**：纯读 `TaskManager.list()`，无新任务状态；`executionMode` 为即时并行
+（不经 child 队列、不受 `MAX_ACTIVE_CHILDREN` 限制——它是查询不是派发）。默认单任务
+查询只返回 metadata；仅 `includeReport: true` 会读取 report artifact 并置位 E7 对账状态。
+
+### 4.4 验收标准
+
+- [x] 父模型可在不等待的情况下获得任意任务的实时状态
+- [x] `subagent_status` 调用本身不产生任务记录、不占并发槽
+- [x] 全量模式输出与 `/tasks` 一致（同一 `TaskManager` 数据源）
+
+---
+
+## 5. E4 — spawn / collect 分离（非阻塞派发）
+
+### 5.1 借鉴来源
+
+omo-slim `task(..., background: true)` 立即返回 task ID，完成由 hook/唤醒调度器驱动
+对账；"Do not immediately wait after spawning independent background tasks"。
+
+### 5.2 解决的痛点
+
+pi-sigma 阻塞语义的结构性缺陷：一波并行中最慢的 lane 拖住整波，父在等待期间无法执行
+任何独立工作（跑验证命令、准备下一波输入）。目前只能靠编排纪律（"同波时长要相近"）
+缓解。
+
+### 5.3 设计
+
+**不引入"注入回合"魔法**（那是 opencode 实验 API 的能力，且伴随唤醒调度器防自激的
+复杂度）。用纯工具架构实现等价能力：**派发与收集分离，父自己决定何时阻塞**。
+
+**工具面**：
+
+```
+subagent_spawn({ ...与 subagent 相同的参数 })  → 立即返回 { taskId, status: queued/running }
+subagent_collect({
+  taskIds?: string[],        // 省略 = 等待当前全部活动任务
+  timeoutSeconds?: number,   // 收集自身的等待上限，默认 1800
+})  → 阻塞到目标全部终态，返回各报告 + board 快照（E7 格式）
+subagent                   → 保留，等价于 spawn + collect 组合（向后兼容）
+```
+
+**实现要点**：
+
+- `TaskManager.submit()` 拆为 `createAndEnqueue(request) → taskId`（同步返回，
+  触发 `pump()`）与 `awaitTerminal(taskId, signal, timeout) → TaskResult`
+  （复用 `waiters` Map；支持多 waiter 挂同一任务）
+- `subagent_spawn` 的 `executionMode` 设为并行无阻塞；`subagent_collect` 阻塞等待
+- **收集超时语义**：`collect` 超时不等于任务失败——返回当前 board 快照 +
+  "仍在运行"清单，父可继续干别的再 collect，或显式取消
+- **idle 超时交互**：父不再阻塞后，child 的 `idleTimeoutSeconds` 语义不变
+  （它度量的是 child 自身的 RPC 活动，与父是否等待无关）——文档需写明，避免误调
+
+**编排模式变化**（写入编排规约）：
+
+```
+spawn A, spawn B, spawn C          （一波，立即返回）
+父自己跑验证命令 / 读文件 / 准备依赖输入
+collect [A, B, C]                  （一次阻塞收齐）
+```
+
+慢 lane 不再拖波：父可以先 `collect [A, B]`，用 A/B 的结论继续推进，C 稍后再收。
+
+### 5.4 边界
+
+- 队列与并发上限不变（3 活动 + 队列）；spawn 第 4 个任务返回 `queued` 状态，
+  提示"将在槽位释放后启动"
+- `subagent_collect` 期间用户中断 → 任务继续运行（不随 collect 取消），
+  返回说明"任务仍在活动，可用 /live 观察或显式取消"
+- 与 E1 组合：spawn 后可在运行中 `subagent_message`，再 `collect`
+
+### 5.5 验收标准
+
+- [ ] spawn 立即返回且任务正常进入队列/运行；board 状态实时正确
+- [ ] collect 精确等待指定任务；部分指定时不被其他任务阻塞
+- [ ] 原有 `subagent` 同步语义与报告格式完全不变（回归测试）
+- [ ] 收集超时返回中间快照而非杀任务
+- [ ] 集成测试：spawn×3 → 父侧独立工作 → 分批 collect 的典型编排流
+
+---
+
+## 6. E5 — 重复派发守卫
+
+### 6.1 借鉴来源
+
+omo-slim 派发循环守卫：`tool.execute.before` 拒绝与"同一父会话、同一 agent、
+objective 完全相同的未对账终态任务"重复的新 spawn，引导改用 `task_result`。
+
+### 6.2 解决的痛点
+
+超时/失败是终态不自动重试（正确决策，避免成本倍增），但副作用是：父的重派只能盲发。
+现有 `failureReport` 只说"排查后再试"，无机制兜底——同一任务被原样重发就会
+100% 重复已烧掉的成本。
+
+### 6.3 设计
+
+**两级检查**：
+
+1. **早期检查（`createAndEnqueue` 入口）**：以 `role + workspaceRoot +
+   normalize(task)` 的哈希查本父会话的任务史；命中未对账终态任务 →
+   不 spawn，直接返回该任务的既有产物：
+   - 已完成 → 返回其报告全文 + `[duplicate-spawn suppressed]` 说明
+   - 失败/取消 → 返回失败报告 + `[duplicate-spawn suppressed]` +
+     "建议：调整任务后重发，或用 subagent_revive 续跑（若适用）"
+2. **精确检查（`runTask` 内，`systemSnapshot` 计算后）**：以信封 `sha256` 复核
+   （捕获早期规范化漏掉的差异，如授权根不同）；命中同样拦截
+
+**逃逸阀**：`allowDuplicate?: boolean` 参数——确需原样重跑（如环境已修复）时显式声明，
+记录在案（`TaskRecord.duplicateOverride: true`）。
+
+**Phase 1 实现说明**：没有直接复用 `systemSnapshot.sha256` 作为精确去重键，因为当前
+child prompt 包含每任务唯一的 `scratchRoot`，原样重派也必然得到不同 hash。实现新增：
+
+- `objectiveHash`：`role + canonical workspaceRoot + normalized task`
+- `duplicateKey`：在上述字段上追加 canonical/sorted read roots 与 write roots
+- task normalization 保留有语义的内部缩进，仅统一换行、移除行尾空白并 trim 外围空白
+
+因此 task-specific scratch path 不参与匹配，而授权面变化不会被误拦。guard 在创建/持久化
+新 `TaskRecord` 前完成，命中时 `/tasks` 不会短暂出现伪重复记录。
+
+**匹配窗口**：仅限同一父会话（跨会话不拦截——上下文不同，重发可能合理）。
+
+### 6.4 验收标准
+
+- [x] 原样重发被拦截并返回既有报告；`/tasks` 不出现重复任务
+- [x] 任务文本/授权根有实质差异时不误拦
+- [x] `allowDuplicate` 可显式放行且留痕
+- [x] 单元测试：规范化边界、授权 envelope 边界、未对账窗口限定
+
+---
+
+## 7. E6 — 会话复用（迭代暖启动）
+
+### 7.1 借鉴来源
+
+omo-slim 复用池：`backgroundJobs.maxSessionsPerAgent`（默认 2）限制每种专家可复用
+会话数，短别名（`exp-1`/`fix-1`）复用。
+
+### 7.2 解决的痛点
+
+fixer 迭代环（改 → 父跑测试 → 带失败证据再改）每一轮都是冷启动：新 session、
+重新探索代码库、重建理解。对多轮收敛的任务这是纯浪费。
+
+### 7.3 设计
+
+**语义**：复用 = 对**已完成**任务的原 session 追加新一轮工作（E2 的复活面向
+失败/取消，E6 面向成功的延续）。统一走 `subagent_revive` 工具，按源任务终态
+选择 envelope 措辞：
+
+- 源任务 `failed/cancelled` → 复活措辞（E2）
+- 源任务 `completed` → 延续措辞：
+  ```
+  [Pi Sigma continuation — building on your completed task]
+  Your previous report: <结论摘要>
+  New requirements / feedback: <message，通常含测试失败证据>
+  Produce a new complete report covering the full accumulated task.
+  ```
+
+**复用池策略**（`backgroundJobs` 风格配置）：
+
+```
+sigma.reuse = {
+  maxSessionsPerRole: 2,        // 每角色保留的可复用终态会话上限
+  windowMinutes: 120,           // 超出窗口的终态任务不再提供复用（上下文过时）
+}
+```
+
+- 选择策略：父在 `subagent_revive` 显式指定 `taskId`（不做自动匹配——自动匹配的
+  语义歧义太大）；池上限只约束"哪些终态任务在 `/tasks` 中标记为 reusable"
+- board（E3/E7）中终态任务附 `reusable: true/false`，供父选择
+
+**安全边界**：
+
+- 权限信封不变才允许复用（`systemSnapshot` 比对）；父如需更换授权根 → 拒绝复用，
+  走新任务
+- **scratch root 续期**：复用时重置 `scratchExpiresAt`（重新计时 1h TTL）；
+  原 scratch 已被清理则透明重建（fixer 需知道"旧草稿可能已不在"——写入延续
+  envelope）
+- 上下文增长：复用轮次上限（默认 3 轮）后强制新任务，防止超长上下文劣化
+
+### 7.4 验收标准
+
+- [ ] fixer 迭代环第二轮复用原 session，报告体现对第一轮工作的记忆
+- [ ] 授权根变化时复用被拒绝且理由明确
+- [ ] 池上限与窗口生效；超窗口任务不再标记 reusable
+- [ ] scratch TTL 续期行为正确（终态清理计时器不复发）
+
+---
+
+## 8. E7 — Job Board 对账状态
+
+### 8.1 借鉴来源
+
+omo-slim Background Job Board：三区注入（active / unreconciled / reusable），
+"存活性对账绝不冒充 completed"。pi-sigma 的不冒充终态已经做到（`orphaned` +
+`failureKind`），缺的是**"结果已产出但未被主模型消化"**的显式状态。
+
+### 8.2 设计
+
+**状态增补**（`types.ts TaskRecord`）：
+
+```ts
+reconciled?: boolean;      // 终态报告是否已被 collect/读取
+reconciledAt?: string;
+```
+
+**置位规则**：
+
+- `subagent`（同步版）返回即置位
+- `subagent_collect` 返回的任务置位
+- `subagent_status` 显式读取单任务报告全文时置位（只查状态不置位）
+- 会话恢复时不重置（持久化）
+
+**消费面**：
+
+- `subagent_status` 全量模式的 `unreconciled` 区（E3 已定义）
+- `/tasks` 列表对未对账任务加标记；`/live` 头部提示未对账数量
+- 编排规约收尾检查点：存在未对账任务时提醒主模型先收集再交付
+
+### 8.3 验收标准
+
+- [x] 未读取的终态报告在 board、`/tasks`、`/live` 可见为未对账
+- [x] 报告读取与对账幂等（Phase 1 由同步 `subagent` / `subagent_status` 执行；collect 待 E4）
+- [x] 会话重启后未对账状态不丢失
+
+兼容迁移：Phase 1 之前的同步终态任务默认标记为已对账，避免历史任务淹没 Job Board；
+重启恢复成 `orphaned` 的活动任务则明确标记为未对账并生成 report artifact。
+
+---
+
+## 9. E8 — prompt 纪律小件
+
+### 9.1 任务拒绝指令（借鉴 omo-slim `task-rejection.ts`）
+
+omo-slim 给所有子角色注入：*"If a task is outside your role, do not attempt partial
+work. Return a brief reason to the orchestrator."*
+
+pi-sigma 的工具白名单已硬防越权，但防不住"用有限工具硬凑半个结果"。在
+`ROLE_INSTRUCTIONS` 三角色共同追加：
+
+```
+If the task is outside your role or cannot be completed with your available
+tools, stop early and report the reason. Do not attempt partial work that
+pretends to satisfy the task.
+```
+
+配套：父侧纪律写入编排规约——**被拒绝的任务不得原样重发**，必须调整范围或换角色
+（omo-slim 原文纪律："Never reissue an unchanged task to the same specialist after
+a rejection"）；E5 的守卫在机制层兜底。
+
+### 9.2 失败报告的重派纪律
+
+`failureReport` 模板的 Next steps 段增补：
+
+```
+Re-dispatch rules: an identical re-dispatch will be suppressed by the
+duplicate guard. Adjust the task (scope, evidence, or role) before retrying,
+or use subagent_revive to resume partial work when applicable.
+```
+
+### 9.3 补充消息契约
+
+E1 的 follow-up envelope 与角色指令更新（见 2.3），确保 child 把父的中途消息当
+"当前任务的修正"而非新任务。
+
+---
+
+### 9.4 Phase 1 验证覆盖
+
+`test/task-manager.phase1.test.ts` 与 `test/runner.phase1.test.ts` 覆盖：
+
+- Job Board active / unreconciled 状态与 status 查询不产生新任务
+- report artifact 跨 manager 重建读取、显式对账及幂等性
+- duplicate suppression、授权根/任务差异、`allowDuplicate` 留痕
+- legacy terminal 迁移与 active → orphaned 恢复
+- 三种 child role 的拒绝指令，以及失败报告的安全重派纪律
+
+## 10. 明确不借鉴的项
+
+| omo-slim 机制 | 不借鉴原因 |
+|---|---|
+| 存活性对账（5s 宽限、绝不冒充 completed） | pi-sigma 已有等价物：`orphaned` 恢复 + `failureKind` 九类 + `retryable` 标记 |
+| 唤醒调度器（自动注入回合 + 防自激） | 依赖宿主"向活动会话注入回合"的能力，pi 工具架构无此入口；E4 的 spawn/collect 是其等价形态，且省掉进度指纹防自激的复杂度 |
+| 墙钟监督器（`wallClockTimeoutMs`） | pi-sigma 已有 wall + idle 双超时，能力覆盖 |
+| 短别名体系（`exp-1`） | pi-sigma 有 `title` + `taskId` 前缀匹配，别名收益不抵状态复杂度 |
+| `wait_for_user` 工具 | pi TUI 的人机交互由宿主直接承担，无需工具化 |
+
+---
+
+## 11. 风险与开放问题
+
+1. **pi RPC follow-up 临界竞态**：busy-session 入信协议已确认必须使用
+   `streamingBehavior: "steer"`；Phase 2 的前置实验聚焦 `agent_settled`、ack 事件与
+   stdin 关闭竞态，而非再验证裸 `prompt` 是否可用。
+2. **复活后的 session 版本兼容**：pi 升级可能使旧 session 文件格式不兼容；
+   `subagent_revive` 需处理加载失败（降级为明确错误，提示改走新任务）。
+3. **多 waiter 竞态**（E4）：同一任务被多个 collect/`subagent` 等待时，
+   `waiters` Map 需从单 waiter 扩展为列表；`resolveWaiter` 逐个兑现。
+4. **上下文膨胀**：E6 多轮复用的累积上下文可能触发压缩；复用轮次上限 +
+   报告要求"覆盖全量任务"是对冲，需在真实迭代环中调参。
+5. **编排规约同步**：E4 落地后 `~/.pi/agent/skills/orchestrator/` 的
+   "阻塞语义、同波时长相近"等表述需同步更新为 spawn/collect 模式。

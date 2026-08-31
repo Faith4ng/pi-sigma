@@ -1,0 +1,205 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { lstatSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { ROLE_TOOLS } from "../types.ts";
+import { assertPathAllowed, canonicalExistingAncestor, isWithin, safeTempRoot, WorkspacePolicyError } from "../path-policy.ts";
+
+const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
+const WRITE_TOOLS = new Set(["write", "edit"]);
+const RECURSIVE_READ_TOOLS = new Set(["grep", "find"]);
+
+/**
+ * Enforce the child filesystem boundary at the tool-call layer.
+ * Prompts remain useful guidance, but a child cannot bypass these roots by
+ * changing its wording or trying a different path spelling.
+ */
+export default function registerAccessGuard(pi: ExtensionAPI): void {
+  const readRoots = readRootsFromEnv("PI_SIGMA_ALLOWED_READ_ROOTS");
+  const writeRoots = readRootsFromEnv("PI_SIGMA_ALLOWED_WRITE_ROOTS");
+  const blockedReadRoots = readRootsFromEnv("PI_SIGMA_BLOCKED_READ_ROOTS");
+  const scratchRoot = scratchRootFromEnv();
+  const strictHardLinks = process.env.PI_SIGMA_STRICT_HARDLINKS === "1";
+  const roleName = process.env.PI_SIGMA_ROLE?.trim();
+  const allowedTools = roleName && Object.prototype.hasOwnProperty.call(ROLE_TOOLS, roleName)
+    ? new Set(ROLE_TOOLS[roleName as keyof typeof ROLE_TOOLS])
+    : new Set<string>();
+
+  pi.on("tool_call", async (event, ctx) => {
+    if (!allowedTools.has(event.toolName)) {
+      const reason = event.toolName === "bash" || event.toolName === "powershell"
+        ? "Pi Sigma child roles do not have shell execution permission"
+        : `Pi Sigma child tool is not allowlisted for role ${roleName || "unknown"}`;
+      return { block: true, reason };
+    }
+
+    const input = event.input && typeof event.input === "object"
+      ? event.input as Record<string, unknown>
+      : {};
+    if (READ_TOOLS.has(event.toolName)) {
+      return guardToolPath(event.toolName, input, ctx.cwd, readRoots, "read", ctx.ui.notify, scratchRoot, strictHardLinks, blockedReadRoots);
+    }
+    if (WRITE_TOOLS.has(event.toolName)) {
+      return guardToolPath(event.toolName, input, ctx.cwd, writeRoots, "write", ctx.ui.notify, scratchRoot, strictHardLinks, blockedReadRoots);
+    }
+    return undefined;
+  });
+}
+
+/** Exported for deterministic tests and for keeping all tool path semantics in one place. */
+export function guardToolPath(
+  toolName: string,
+  input: Record<string, unknown>,
+  cwd: string,
+  allowedRoots: readonly string[],
+  action: "read" | "write",
+  notify?: (message: string, type?: "info" | "warning" | "error") => void,
+  scratchRoot?: string,
+  strictHardLinks = false,
+  blockedReadRoots: readonly string[] = [],
+): { block: true; reason: string } | undefined {
+  if (!READ_TOOLS.has(toolName) && !WRITE_TOOLS.has(toolName)) {
+    return { block: true, reason: `Pi Sigma blocked ${toolName}: tool is not declared by the access guard` };
+  }
+  const hasPath = typeof input.path === "string" && input.path.trim().length > 0;
+  if (input.path !== undefined && typeof input.path !== "string") {
+    const reason = `Pi Sigma blocked ${toolName}: path must be a string`;
+    notify?.(reason, "warning");
+    return { block: true, reason };
+  }
+  if ((action === "write" || toolName === "read") && !hasPath) {
+    const reason = `Pi Sigma blocked ${toolName}: missing target path`;
+    notify?.(reason, "warning");
+    return { block: true, reason };
+  }
+  const rawPath = hasPath ? input.path as string : ".";
+  try {
+    assertSafeSearchPattern(toolName, input);
+    const resolved = assertPathAllowed(resolve(cwd, rawPath), allowedRoots, action, rawPath);
+    if (action === "read") {
+      assertProtectedReadPath(toolName, resolved, blockedReadRoots, rawPath);
+      if (scratchRoot) {
+        assertPrivateScratchRead(toolName, resolved, scratchRoot, rawPath);
+        if (RECURSIVE_READ_TOOLS.has(toolName)) assertRecursiveReadDoesNotTraverseScratch(toolName, resolved, scratchRoot, rawPath);
+      }
+    }
+    const hardLink = action === "read" ? inspectHardLink(resolved) : undefined;
+    if (hardLink) {
+      const diagnostic = `Pi Sigma hard-link warning: inode ${hardLink.inode} on device ${hardLink.device}; st_nlink=${hardLink.linkCount}; requested path ${rawPath}; resolves to ${resolved}`;
+      notify?.(diagnostic, "warning");
+      emitSecurityWarning(diagnostic);
+      if (strictHardLinks) return { block: true, reason: `Pi Sigma blocked ${toolName}: strict hard-link policy: ${diagnostic}` };
+    }
+    return undefined;
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    notify?.(reason, "warning");
+    return { block: true, reason: `Pi Sigma blocked ${toolName}: ${reason}` };
+  }
+}
+
+function inspectHardLink(pathValue: string): { inode: string; device: string; linkCount: number } | undefined {
+  try {
+    const stat = statSync(pathValue);
+    if (!stat.isFile() || stat.nlink <= 1) return undefined;
+    return { inode: String(stat.ino), device: String(stat.dev), linkCount: stat.nlink };
+  } catch {
+    return undefined;
+  }
+}
+
+function assertPrivateScratchRead(toolName: string, targetPath: string, scratchRoot: string, rawPath: string): void {
+  const namespace = dirname(scratchRoot);
+  if (isWithin(namespace, targetPath) && !isWithin(scratchRoot, targetPath)) {
+    throw new WorkspacePolicyError(`${toolName} blocked: requested ${rawPath}; resolves to ${targetPath}; another task's private scratch is not visible (${namespace})`);
+  }
+}
+
+function assertRecursiveReadDoesNotTraverseScratch(toolName: string, targetPath: string, scratchRoot: string, rawPath: string): void {
+  const namespace = dirname(scratchRoot);
+  if (isWithin(targetPath, namespace) && !isWithin(scratchRoot, targetPath)) {
+    throw new WorkspacePolicyError(`${toolName} blocked: requested ${rawPath}; resolves to ${targetPath}; traversal could enumerate private scratch (${namespace})`);
+  }
+}
+
+function assertProtectedReadPath(toolName: string, targetPath: string, protectedRoots: readonly string[], rawPath: string): void {
+  for (const protectedRoot of protectedRoots) {
+    if (isWithin(protectedRoot, targetPath)) {
+      throw new WorkspacePolicyError(`${toolName} blocked: requested ${rawPath}; resolves to ${targetPath}; protected Pi Sigma state path ${protectedRoot}`);
+    }
+    if (RECURSIVE_READ_TOOLS.has(toolName) && pathExists(protectedRoot) && isWithin(targetPath, protectedRoot)) {
+      throw new WorkspacePolicyError(`${toolName} blocked: requested ${rawPath}; resolves to ${targetPath}; traversal could enumerate protected path ${protectedRoot}`);
+    }
+  }
+}
+
+function pathExists(pathValue: string): boolean {
+  try {
+    lstatSync(pathValue);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function assertSafeSearchPattern(toolName: string, input: Record<string, unknown>): void {
+  const field = toolName === "find" ? "pattern" : toolName === "grep" ? "glob" : undefined;
+  if (!field || input[field] === undefined) return;
+  const value = input[field];
+  if (typeof value !== "string") throw new WorkspacePolicyError(`${toolName} blocked: ${field} must be a string`);
+  if (isAbsolute(value) || value.trimStart().startsWith("~") || value.split(/[\\/]+/).includes("..")) {
+    throw new WorkspacePolicyError(`${toolName} blocked: ${field} must not contain an absolute or parent-directory path`);
+  }
+}
+
+function emitSecurityWarning(message: string): void {
+  try {
+    process.stderr.write(`[Pi Sigma security] ${message}\n`);
+  } catch {
+    // Diagnostics must never change the allow/block decision.
+  }
+}
+
+function readRootsFromEnv(name: string): string[] {
+  const raw = process.env[name]?.trim();
+  if (!raw) return [];
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new WorkspacePolicyError(`${name} is invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!Array.isArray(parsed)) throw new WorkspacePolicyError(`${name} must be a JSON array of paths`);
+
+  const home = canonicalExistingAncestor(homedir());
+  const roots: string[] = [];
+  for (const item of parsed) {
+    if (typeof item !== "string" || !item.trim()) throw new WorkspacePolicyError(`${name} contains a non-empty string path requirement`);
+    let root: string;
+    try {
+      root = canonicalExistingAncestor(item);
+    } catch (error) {
+      throw new WorkspacePolicyError(`${name} contains an unresolvable path: ${item} (${error instanceof Error ? error.message : String(error)})`);
+    }
+    if (root === home) throw new WorkspacePolicyError(`${name} cannot grant access to the home directory`);
+    if (!roots.includes(root)) roots.push(root);
+  }
+  return roots;
+}
+
+function scratchRootFromEnv(): string | undefined {
+  const raw = process.env.PI_SIGMA_SCRATCH_ROOT?.trim();
+  if (!raw) return undefined;
+  try {
+    const root = canonicalExistingAncestor(raw);
+    const namespace = join(safeTempRoot(), "pi-sigma");
+    if (root === namespace || !isWithin(namespace, root)) {
+      throw new WorkspacePolicyError(`PI_SIGMA_SCRATCH_ROOT must be inside ${namespace}`);
+    }
+    return root;
+  } catch (error) {
+    if (error instanceof WorkspacePolicyError) throw error;
+    throw new WorkspacePolicyError(`PI_SIGMA_SCRATCH_ROOT is invalid: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}

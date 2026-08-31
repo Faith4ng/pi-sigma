@@ -1,0 +1,296 @@
+import { existsSync, lstatSync, mkdirSync, realpathSync as nativeRealpath, rmSync, statSync, type Stats } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+
+export const SIGMA_SCRATCH_TTL_MS = 60 * 60 * 1000;
+
+export class WorkspacePolicyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkspacePolicyError";
+  }
+}
+
+export function canonicalExistingAncestor(inputPath: string): string {
+  let candidate = resolve(inputPath);
+  const missing: string[] = [];
+  while (!existsSync(candidate)) {
+    missing.push(basename(candidate));
+    const parent = dirname(candidate);
+    if (parent === candidate) return resolve(inputPath);
+    candidate = parent;
+  }
+  let canonical: string;
+  canonical = realpathOrResolve(candidate);
+  return join(canonical, ...missing.reverse());
+}
+
+export function canonicalPath(inputPath: string): string {
+  return canonicalExistingAncestor(inputPath);
+}
+
+/**
+ * Resolve a path for a write without ever following a symlink component.
+ *
+ * `realpath()` alone is insufficient here: it follows an existing symlink,
+ * while a dangling symlink is reported as a missing path. Walk every lexical
+ * component with lstat first so both forms are rejected before a host write
+ * tool gets a chance to open the path.
+ */
+export function canonicalWritePath(inputPath: string): string {
+  let candidate = resolve(inputPath);
+  const suffix: string[] = [];
+
+  while (true) {
+    let entry: Stats;
+    try {
+      entry = lstatSync(candidate);
+    } catch (error) {
+      if (!isMissingPathError(error)) {
+        throw new WorkspacePolicyError(`cannot inspect write path segment: ${candidate}`);
+      }
+      const parent = dirname(candidate);
+      if (parent === candidate) return resolve(inputPath);
+      suffix.push(basename(candidate));
+      candidate = parent;
+      continue;
+    }
+
+    if (entry.isSymbolicLink()) {
+      throw new WorkspacePolicyError(`write path contains a symlink segment: ${candidate}`);
+    }
+
+    const parent = dirname(candidate);
+    if (parent === candidate) {
+      let canonical: string;
+      canonical = realpathOrResolve(candidate);
+      return join(canonical, ...suffix.reverse());
+    }
+    suffix.push(basename(candidate));
+    candidate = parent;
+  }
+}
+
+export function isWithin(root: string, candidate: string): boolean {
+  const rootPath = canonicalExistingAncestor(root);
+  const candidatePath = canonicalExistingAncestor(candidate);
+  const remainder = relative(rootPath, candidatePath);
+  return remainder === "" || (remainder !== ".." && !remainder.startsWith(`..${sep}`) && !isAbsolute(remainder));
+}
+
+export function assertDirectory(pathValue: string, label: string): string {
+  const resolved = canonicalPath(pathValue);
+  if (!existsSync(resolved) || !statSync(resolved).isDirectory()) {
+    throw new WorkspacePolicyError(`${label} must be an existing directory: ${pathValue}`);
+  }
+  return resolved;
+}
+
+export function resolveWorkspaceRoot(workspaceRoot: string | undefined, cwd: string): string {
+  if (!workspaceRoot?.trim()) {
+    throw new WorkspacePolicyError("fixer requires an explicit workspaceRoot; it will not infer $HOME as a workspace");
+  }
+
+  return resolveAccessRoot(workspaceRoot, cwd, "workspaceRoot");
+}
+
+/** Resolve an explicitly supplied child access/workspace root. */
+export function resolveAccessRoot(root: string, cwd: string, label = "workspaceRoot"): string {
+  const resolved = assertDirectory(isAbsolute(root) ? root : resolve(cwd, root), label);
+  const home = canonicalPath(homedir());
+  if (resolved === home) {
+    throw new WorkspacePolicyError(`${label} resolves to ~; Pi Sigma refuses to grant child access to the home directory`);
+  }
+  return resolved;
+}
+
+/** Use the current project directory as the default child access root. */
+export function resolveDefaultAccessRoot(cwd: string): string {
+  const resolved = assertDirectory(cwd, "current working directory");
+  const home = canonicalPath(homedir());
+  if (resolved === home) {
+    throw new WorkspacePolicyError("current working directory resolves to ~; pass an explicit project workspaceRoot");
+  }
+  return resolved;
+}
+
+export function automaticReadRoots(workspaceRoot: string): string[] {
+  return [workspaceRoot, safeTempRoot()];
+}
+
+export function taskScratchRoot(taskId: string): string {
+  if (!/^[A-Za-z0-9_-]+$/.test(taskId)) {
+    throw new WorkspacePolicyError(`invalid task id for scratch root: ${taskId}`);
+  }
+  return join(safeTempRoot(), "pi-sigma", taskId);
+}
+
+/** Create a task-private scratch directory without following pre-existing symlinks. */
+export function createTaskScratchRoot(taskId: string): string {
+  const root = taskScratchRoot(taskId);
+  const namespace = dirname(root);
+  ensureDirectoryWithoutSymlinks(namespace);
+  ensureDirectoryWithoutSymlinks(root);
+  return root;
+}
+
+/** Remove only a validated Pi Sigma task scratch directory. */
+export function removeTaskScratchRoot(root: string): void {
+  const canonicalRoot = canonicalExistingAncestor(root);
+  const namespace = join(safeTempRoot(), "pi-sigma");
+  if (!isWithin(namespace, canonicalRoot) || canonicalRoot === namespace || basename(canonicalRoot) === "") return;
+  rmSync(canonicalRoot, { recursive: true, force: true });
+}
+
+export function automaticWriteRoots(workspaceRoot: string, taskId?: string): string[] {
+  return [workspaceRoot, ...(taskId ? [taskScratchRoot(taskId)] : [])]
+    .filter((root) => !isTopLevelTempRoot(root));
+}
+
+export function isTopLevelTempRoot(pathValue: string): boolean {
+  return canonicalExistingAncestor(pathValue) === safeTempRoot();
+}
+
+export function resolveAuthorizedRoots(
+  cwd: string,
+  workspaceRoot: string,
+  authorizedPaths: readonly string[] = [],
+  taskId?: string,
+): string[] {
+  return resolveAdditionalRoots(cwd, automaticWriteRoots(workspaceRoot, taskId), authorizedPaths, "writing");
+}
+
+export function resolveAuthorizedReadRoots(
+  cwd: string,
+  workspaceRoot: string,
+  authorizedPaths: readonly string[] = [],
+): string[] {
+  return resolveAdditionalRoots(cwd, automaticReadRoots(workspaceRoot), authorizedPaths, "reading");
+}
+
+function resolveAdditionalRoots(
+  cwd: string,
+  initialRoots: readonly string[],
+  authorizedPaths: readonly string[],
+  action: "reading" | "writing",
+): string[] {
+  const roots = [...initialRoots];
+  const home = canonicalPath(homedir());
+  for (const raw of authorizedPaths) {
+    if (!raw.trim()) continue;
+    const resolved = isAbsolute(raw) ? raw : resolve(cwd, raw);
+    const canonical = canonicalExistingAncestor(resolved);
+    if (canonical === home) {
+      throw new WorkspacePolicyError(`${action} directly to ~ is forbidden, even when explicitly authorized: ${raw}`);
+    }
+    if (action === "writing" && canonical === safeTempRoot()) {
+      throw new WorkspacePolicyError(`writing directly to the system temp root is forbidden; use a per-task scratch root: ${raw}`);
+    }
+    roots.push(canonical);
+  }
+  return [...new Set(roots)];
+}
+
+export function isWriteAllowed(targetPath: string, allowedRoots: readonly string[]): boolean {
+  try {
+    assertPathAllowed(targetPath, allowedRoots, "write");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function assertWriteAllowed(targetPath: string, allowedRoots: readonly string[]): string {
+  return assertPathAllowed(targetPath, allowedRoots, "write");
+}
+
+export function assertPathAllowed(
+  targetPath: string,
+  allowedRoots: readonly string[],
+  action: "read" | "write" = "read",
+  requestedPath = targetPath,
+): string {
+  let resolved: string;
+  try {
+    resolved = action === "write" ? canonicalWritePath(targetPath) : canonicalExistingAncestor(targetPath);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new WorkspacePolicyError(
+      `${action} blocked before resolution: requested ${requestedPath}; resolves to <rejected>; matched root: none; authorized roots: ${formatRoots(allowedRoots)}; ${detail}`,
+    );
+  }
+
+  const matchedRoot = allowedRoots.find((root) => isWithin(root, resolved));
+  if (!matchedRoot) {
+    throw new WorkspacePolicyError(
+      `${action} blocked outside authorized roots: requested ${requestedPath}; resolves to ${resolved}; matched root: none; authorized roots: ${formatRoots(allowedRoots)}`,
+    );
+  }
+  return resolved;
+}
+
+function formatRoots(roots: readonly string[]): string {
+  return roots.length > 0 ? roots.join(", ") : "none";
+}
+
+export function ensureDirectoryWithoutSymlinks(pathValue: string): void {
+  const absolute = resolve(pathValue);
+  const segments: string[] = [];
+  let candidate = absolute;
+  while (true) {
+    try {
+      const entry = lstatSync(candidate);
+      if (entry.isSymbolicLink()) {
+        throw new WorkspacePolicyError(`scratch root contains a symlink segment: ${candidate}`);
+      }
+      if (!entry.isDirectory()) {
+        throw new WorkspacePolicyError(`scratch root is not a directory: ${candidate}`);
+      }
+      break;
+    } catch (error) {
+      if (error instanceof WorkspacePolicyError) throw error;
+      if (!isMissingPathError(error)) {
+        throw new WorkspacePolicyError(`cannot inspect scratch root segment: ${candidate}`);
+      }
+      const parent = dirname(candidate);
+      if (parent === candidate) throw new WorkspacePolicyError(`cannot create scratch root: ${absolute}`);
+      segments.push(basename(candidate));
+      candidate = parent;
+    }
+  }
+
+  for (const segment of segments.reverse()) {
+    candidate = join(candidate, segment);
+    try {
+      const entry = lstatSync(candidate);
+      if (entry.isSymbolicLink() || !entry.isDirectory()) {
+        throw new WorkspacePolicyError(`scratch root is not a safe directory: ${candidate}`);
+      }
+    } catch (error) {
+      if (error instanceof WorkspacePolicyError) throw error;
+      if (!isMissingPathError(error)) throw new WorkspacePolicyError(`cannot inspect scratch root: ${candidate}`);
+      mkdirSync(candidate, { mode: 0o700 });
+    }
+  }
+}
+
+function isMissingPathError(error: unknown): boolean {
+  return Boolean(error && typeof error === "object" && "code" in error && (error as { code?: string }).code === "ENOENT");
+}
+
+export function safeTempRoot(): string {
+  const root = canonicalPath(tmpdir());
+  const home = canonicalPath(homedir());
+  if (root === home || isWithin(home, root)) {
+    throw new WorkspacePolicyError("system temp directory resolves inside ~; Pi Sigma refuses to create task scratch there");
+  }
+  return root;
+}
+
+function realpathOrResolve(candidate: string): string {
+  try {
+    return nativeRealpath.native(candidate);
+  } catch {
+    return resolve(candidate);
+  }
+}

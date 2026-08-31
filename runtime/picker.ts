@@ -1,0 +1,527 @@
+import { SessionManager, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import {
+  type Component,
+  type Focusable,
+  Input,
+  matchesKey,
+  truncateToWidth,
+  type KeybindingsManager,
+} from "@earendil-works/pi-tui";
+import { existsSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { unlink } from "node:fs/promises";
+import { promisify } from "node:util";
+import { basename, resolve } from "node:path";
+import { descendantsOf, invalidateSessionIndex, loadSessionForest, searchForest, flattenForest, type SessionForest, type SessionRow } from "./session-index.ts";
+import { openLiveViewer } from "./live-viewer.ts";
+import type { TaskManager } from "./task-manager.ts";
+
+const execFileAsync = promisify(execFile);
+
+export interface SessionPickerResult {
+  kind: "select" | "live" | "cancel";
+  path?: string;
+  taskId?: string;
+}
+
+interface SessionPickerOptions {
+  cwd: string;
+  currentSessionPath?: string;
+  load: () => Promise<SessionForest>;
+  rename: (row: SessionRow, name: string) => Promise<void>;
+  renameInput?: (row: SessionRow) => Promise<string | undefined>;
+  deleteGroup: (rows: SessionRow[]) => Promise<string[]>;
+  done: (result: SessionPickerResult) => void;
+}
+
+interface VisibleRow {
+  row: SessionRow;
+  depth: number;
+  tree: boolean;
+}
+
+/** A native-looking session picker with explicit collapsible parent/child rows. */
+export class SigmaSessionPicker implements Component, Focusable {
+  private readonly options: SessionPickerOptions;
+  private readonly input = new Input();
+  private readonly keybindings: KeybindingsManager;
+  private readonly theme: any;
+  private readonly requestRender: () => void;
+  private forest: SessionForest = { roots: [], rows: [] };
+  private visible: VisibleRow[] = [];
+  private selectedIndex = 0;
+  private collapsed = new Set<string>();
+  private searchCollapsed = new Set<string>();
+  private activeSearchQuery = "";
+  private pendingDeleteGroup: SessionRow[] | undefined;
+  private scope: "all" | "current" = "all";
+  private sortMode: "threaded" | "recent" = "threaded";
+  private namedOnly = false;
+  private showPath = false;
+  private loading = true;
+  private busy = false;
+  private refreshing = false;
+  private mutationVersion = 0;
+  private refreshTimer: NodeJS.Timeout | undefined;
+  private _focused = false;
+
+  constructor(options: SessionPickerOptions, theme: any, keybindings: KeybindingsManager, tui: { requestRender: () => void }) {
+    this.options = options;
+    this.theme = theme;
+    this.keybindings = keybindings;
+    this.requestRender = tui.requestRender;
+    this.input.onSubmit = () => this.selectCurrent();
+    this.input.onEscape = () => options.done({ kind: "cancel" });
+    this.refreshTimer = setInterval(() => void this.refresh(tui.requestRender), 5_000);
+    this.refreshTimer.unref();
+    void this.refresh(tui.requestRender);
+  }
+
+  get focused(): boolean {
+    return this._focused;
+  }
+
+  set focused(value: boolean) {
+    this._focused = value;
+    this.input.focused = value;
+  }
+
+  dispose(): void {
+    if (this.refreshTimer) clearInterval(this.refreshTimer);
+  }
+
+  invalidate(): void {
+    this.input.invalidate();
+  }
+
+  handleInput(data: string): void {
+    if (this.pendingDeleteGroup) {
+      if (this.keybindings.matches(data, "tui.select.confirm")) {
+        const group = this.pendingDeleteGroup;
+        this.pendingDeleteGroup = undefined;
+        void this.executeDeleteGroup(group);
+      } else if (this.keybindings.matches(data, "tui.select.cancel")) {
+        this.pendingDeleteGroup = undefined;
+        this.requestRender();
+      }
+      return;
+    }
+    if (this.busy) return;
+    if (this.keybindings.matches(data, "tui.select.up")) {
+      this.move(-1);
+    } else if (this.keybindings.matches(data, "tui.select.down")) {
+      this.move(1);
+    } else if (this.keybindings.matches(data, "tui.select.confirm")) {
+      this.selectCurrent();
+    } else if (this.keybindings.matches(data, "tui.select.cancel")) {
+      this.options.done({ kind: "cancel" });
+    } else if (matchesKey(data, "left")) {
+      this.collapseCurrent();
+    } else if (matchesKey(data, "right")) {
+      this.expandCurrent();
+    } else if (matchesKey(data, "space")) {
+      this.toggleCurrent();
+    } else if (matchesKey(data, "tab")) {
+      this.scope = this.scope === "all" ? "current" : "all";
+      this.rebuild();
+    } else if (matchesKey(data, "ctrl+s")) {
+      this.sortMode = this.sortMode === "threaded" ? "recent" : "threaded";
+      this.rebuild();
+    } else if (matchesKey(data, "ctrl+n")) {
+      this.namedOnly = !this.namedOnly;
+      this.rebuild();
+    } else if (matchesKey(data, "ctrl+p")) {
+      this.showPath = !this.showPath;
+      this.rebuild();
+    } else if (matchesKey(data, "ctrl+r")) {
+      void this.renameCurrent();
+    } else if (matchesKey(data, "ctrl+d")) {
+      void this.deleteCurrentGroup();
+    } else {
+      this.input.handleInput(data);
+      this.rebuild();
+    }
+  }
+
+  render(width: number): string[] {
+    const border = (text: string) => this.theme.fg("border", text);
+    const accent = (text: string) => this.theme.fg("accent", text);
+    const muted = (text: string) => this.theme.fg("muted", text);
+    const lines: string[] = [
+      border("─".repeat(Math.max(1, width))),
+      accent("Pi Sigma Sessions"),
+      muted(`Scope: ${this.scope === "all" ? "All sessions" : "Current folder"} · Sort: ${this.sortMode} · ${this.namedOnly ? "Named only" : "All names"}`),
+      `Search: ${this.input.render(Math.max(1, width - 8))[0] ?? ""}`,
+      "",
+    ];
+
+    if (this.loading) lines.push(muted("Loading sessions…"));
+    else if (this.visible.length === 0) lines.push(muted("No matching sessions"));
+    else {
+      const maxVisible = Math.max(5, Math.min(15, width > 100 ? 18 : 12));
+      const start = Math.max(0, Math.min(this.selectedIndex - Math.floor(maxVisible / 2), this.visible.length - maxVisible));
+      const end = Math.min(this.visible.length, start + maxVisible);
+      for (let index = start; index < end; index += 1) {
+        const item = this.visible[index];
+        lines.push(this.renderRow(item, index === this.selectedIndex, width));
+      }
+      if (start > 0 || end < this.visible.length) {
+        lines.push(muted(`  (${this.selectedIndex + 1}/${this.visible.length})`));
+      }
+    }
+
+    lines.push("", muted("↑/↓ move · ←/→ fold · Space toggle · Enter resume/live · Tab scope"));
+    lines.push(this.pendingDeleteGroup
+      ? this.theme.fg("warning", `Delete ${this.pendingDeleteGroup.length} session${this.pendingDeleteGroup.length === 1 ? "" : "s"} group? Enter confirm · Esc cancel`)
+      : muted("Ctrl+S sort · Ctrl+N named · Ctrl+P path · Ctrl+R rename · Ctrl+D delete group · Esc cancel"));
+    lines.push(border("─".repeat(Math.max(1, width))));
+    return lines.map((line) => truncateToWidth(line, width));
+  }
+
+  private async refresh(requestRender: () => void): Promise<void> {
+    if (this.refreshing) return;
+    this.refreshing = true;
+    const mutationVersion = this.mutationVersion;
+    const selectedPath = this.current()?.resolvedPath;
+    try {
+      const forest = await this.options.load();
+      if (mutationVersion !== this.mutationVersion) return;
+      this.forest = forest;
+      this.loading = false;
+      for (const path of [...this.collapsed]) {
+        if (!this.forest.rows.some((row) => row.resolvedPath === path)) this.collapsed.delete(path);
+      }
+      for (const path of [...this.searchCollapsed]) {
+        if (!this.forest.rows.some((row) => row.resolvedPath === path)) this.searchCollapsed.delete(path);
+      }
+      this.rebuild();
+      if (selectedPath) {
+        const nextIndex = this.visible.findIndex((item) => item.row.resolvedPath === selectedPath);
+        if (nextIndex >= 0) this.selectedIndex = nextIndex;
+      }
+      requestRender();
+    } catch {
+      this.loading = false;
+      this.rebuild();
+      requestRender();
+    } finally {
+      this.refreshing = false;
+    }
+  }
+
+  private rebuild(): void {
+    const query = this.input.getValue();
+    let rows: SessionRow[];
+    let tree = false;
+    if (query.trim()) {
+      const normalizedQuery = query.trim().toLowerCase();
+      if (normalizedQuery !== this.activeSearchQuery) {
+        this.activeSearchQuery = normalizedQuery;
+        this.searchCollapsed.clear();
+      }
+      rows = applySearchCollapse(searchForest(this.forest, query), this.searchCollapsed);
+      tree = true;
+    } else if (this.scope === "current") {
+      this.activeSearchQuery = "";
+      this.searchCollapsed.clear();
+      const filtered = filterByCwd(this.forest, this.options.cwd);
+      rows = this.sortMode === "recent" ? filtered.slice().sort(sortModified) : flattenForest({ roots: filtered, rows: filtered }, this.collapsed);
+      tree = this.sortMode === "threaded";
+    } else if (this.sortMode === "recent") {
+      this.activeSearchQuery = "";
+      this.searchCollapsed.clear();
+      rows = this.forest.rows.slice().sort(sortModified);
+    } else {
+      this.activeSearchQuery = "";
+      this.searchCollapsed.clear();
+      rows = flattenForest(this.forest, this.collapsed);
+      tree = true;
+    }
+    rows = this.namedOnly ? rows.filter((row) => Boolean(row.name || row.managedTask)) : rows;
+    const depths = tree ? depthByPath(this.forest) : undefined;
+    this.visible = rows.map((row) => ({ row, depth: depths?.get(row.resolvedPath) ?? 0, tree }));
+    this.selectedIndex = Math.max(0, Math.min(this.selectedIndex, this.visible.length - 1));
+  }
+
+  private renderRow(item: VisibleRow, selected: boolean, width: number): string {
+    const row = item.row;
+    const collapsed = this.activeSearchQuery ? this.searchCollapsed : this.collapsed;
+    const prefix = item.tree
+      ? `${"  ".repeat(item.depth)}${row.children.length > 0 ? (collapsed.has(row.resolvedPath) ? "▸ " : "▾ ") : "  "}`
+      : "  ";
+    const icon = statusIcon(row.managedTask?.status);
+    const current = this.options.currentSessionPath && resolve(this.options.currentSessionPath) === resolve(row.path) ? "* " : "  ";
+    const primary = `${current}${prefix}${icon} ${row.title}`;
+    const secondary = this.showPath ? row.path : `${row.cwd || basename(row.path)} · ${formatDate(row.modified)} · ${row.messageCount} msg`;
+    const line = selected ? this.theme.fg("accent", `› ${primary}`) : `  ${primary}`;
+    return `${line} ${this.theme.fg("muted", secondary)}`;
+  }
+
+  private move(delta: number): void {
+    if (this.visible.length === 0) return;
+    this.selectedIndex = (this.selectedIndex + delta + this.visible.length) % this.visible.length;
+  }
+
+  private current(): SessionRow | undefined {
+    return this.visible[this.selectedIndex]?.row;
+  }
+
+  private selectCurrent(): void {
+    const row = this.current();
+    if (!row) return;
+    if (row.managedTask && isLiveTask(row.managedTask.status)) {
+      this.options.done({ kind: "live", taskId: row.managedTask.taskId });
+      return;
+    }
+    this.options.done({ kind: "select", path: row.path });
+  }
+
+  private collapseCurrent(): void {
+    const row = this.current();
+    if (row?.children.length) {
+      this.activeCollapseSet().add(row.resolvedPath);
+      this.rebuild();
+    }
+  }
+
+  private expandCurrent(): void {
+    const row = this.current();
+    if (row?.children.length) {
+      this.activeCollapseSet().delete(row.resolvedPath);
+      this.rebuild();
+    }
+  }
+
+  private toggleCurrent(): void {
+    const row = this.current();
+    if (!row?.children.length) return;
+    const collapsed = this.activeCollapseSet();
+    if (collapsed.has(row.resolvedPath)) collapsed.delete(row.resolvedPath);
+    else collapsed.add(row.resolvedPath);
+    this.rebuild();
+  }
+
+  private activeCollapseSet(): Set<string> {
+    return this.activeSearchQuery ? this.searchCollapsed : this.collapsed;
+  }
+
+  private async renameCurrent(): Promise<void> {
+    const row = this.current();
+    if (!row) return;
+    this.busy = true;
+    try {
+      const next = await this.options.renameInput?.(row);
+      if (next?.trim()) {
+        const name = next.trim();
+        await this.options.rename(row, name);
+        this.mutationVersion += 1;
+        row.name = name;
+        if (!row.managedTask) row.title = name;
+        this.rebuild();
+        this.requestRender();
+      }
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async deleteCurrentGroup(): Promise<void> {
+    const row = this.current();
+    if (!row) return;
+    if (this.options.currentSessionPath && resolve(this.options.currentSessionPath) === resolve(row.path)) return;
+    const group = descendantsOf(this.forest, row.path);
+    if (group.length === 0) return;
+    this.pendingDeleteGroup = group;
+    this.requestRender();
+  }
+
+  private async executeDeleteGroup(group: SessionRow[]): Promise<void> {
+    this.busy = true;
+    try {
+      const deletedPaths = await this.options.deleteGroup(group);
+      if (deletedPaths.length > 0) {
+        this.mutationVersion += 1;
+        this.removeDeletedRows(deletedPaths);
+      }
+    } finally {
+      this.busy = false;
+      this.requestRender();
+    }
+  }
+
+  private removeDeletedRows(paths: readonly string[]): void {
+    const deleted = new Set(paths.map((path) => resolve(path)));
+    const rows = this.forest.rows.filter((row) => !deleted.has(resolve(row.path)));
+    const byPath = new Map(rows.map((row) => [row.resolvedPath, row]));
+    const roots: SessionRow[] = [];
+    for (const row of rows) row.children = [];
+    for (const row of rows) {
+      const parent = row.parentPath ? byPath.get(row.parentPath) : undefined;
+      if (parent && parent !== row) {
+        parent.children.push(row);
+        row.orphanedParent = false;
+      } else {
+        row.orphanedParent = Boolean(row.parentPath);
+        roots.push(row);
+      }
+    }
+    const remaining = new Set(byPath.keys());
+    this.forest = { roots, rows };
+    for (const path of [...this.collapsed]) {
+      if (!remaining.has(path)) this.collapsed.delete(path);
+    }
+    for (const path of [...this.searchCollapsed]) {
+      if (!remaining.has(path)) this.searchCollapsed.delete(path);
+    }
+    this.rebuild();
+  }
+}
+
+export async function openSessionPicker(ctx: ExtensionCommandContext, taskManager: TaskManager): Promise<void> {
+  // ReadonlySessionManager intentionally omits this convenience method from
+  // its public type, although the concrete SessionManager exposes it.
+  const sessionManager = ctx.sessionManager as typeof ctx.sessionManager & {
+    usesDefaultSessionDir?: () => boolean;
+  };
+  const sessionDir = sessionManager.usesDefaultSessionDir?.() === false
+    ? sessionManager.getSessionDir()
+    : undefined;
+  if (!ctx.hasUI || ctx.mode !== "tui") {
+    const forest = await loadSessionForest(taskManager.list(), sessionDir);
+    const choice = await ctx.ui.select("Pi Sigma Sessions", forest.rows.map((row) => row.title));
+    const row = forest.rows.find((candidate) => candidate.title === choice);
+    if (!row) return;
+    if (row.managedTask && isLiveTask(row.managedTask.status)) {
+      await openLiveViewer(ctx, taskManager, row.managedTask.taskId);
+    } else {
+      await ctx.switchSession(row.path);
+    }
+    return;
+  }
+
+  const result = await ctx.ui.custom<SessionPickerResult>((tui, theme, keybindings, done) => {
+    const picker = new SigmaSessionPicker({
+      cwd: ctx.cwd,
+      currentSessionPath: ctx.sessionManager.getSessionFile(),
+      load: () => loadSessionForest(taskManager.list(), sessionDir),
+      rename: async (row, name) => {
+        const manager = SessionManager.open(row.path);
+        manager.appendSessionInfo(name);
+        invalidateSessionIndex([row.path]);
+      },
+      renameInput: (row) => ctx.ui.input("Rename session", row.name ?? row.title),
+      deleteGroup: async (rows) => deleteSessionGroup(ctx, taskManager, rows),
+      done,
+    }, theme, keybindings, tui);
+    return picker;
+  });
+
+  if (result?.kind === "live" && result.taskId) {
+    await openLiveViewer(ctx, taskManager, result.taskId);
+  } else if (result?.kind === "select" && result.path) {
+    await ctx.switchSession(result.path);
+  }
+}
+
+async function deleteSessionGroup(ctx: ExtensionCommandContext, taskManager: TaskManager, rows: SessionRow[]): Promise<string[]> {
+  const currentPath = ctx.sessionManager.getSessionFile();
+  if (currentPath && rows.some((row) => resolve(row.path) === resolve(currentPath))) {
+    ctx.ui.notify("Cannot delete the active session from a session group", "warning");
+    return [];
+  }
+  const paths = rows.map((row) => row.path).filter((path) => existsSync(path));
+  await taskManager.cancelForSessions(paths, "parent/session group deleted");
+  const { deleted, failures } = await moveGroupToTrash(paths.slice().reverse());
+  invalidateSessionIndex(deleted);
+  await taskManager.removeFinishedForSessions(deleted);
+  if (failures.length > 0) ctx.ui.notify(`Some session files could not be deleted:\n${failures.join("\n")}`, "error");
+  else ctx.ui.notify(`Deleted session group (${deleted.length} file(s))`, "info");
+  return deleted;
+}
+
+async function moveGroupToTrash(paths: readonly string[]): Promise<{ deleted: string[]; failures: string[] }> {
+  let remaining = paths.filter((path) => existsSync(path));
+  for (const candidate of [
+    { command: "gio", prefix: ["trash"] },
+    { command: "trash", prefix: [] },
+  ]) {
+    if (remaining.length === 0) break;
+    try {
+      await execFileAsync(candidate.command, [...candidate.prefix, ...remaining]);
+    } catch {
+      // Try the next recoverable trash implementation, then unlink as a fallback.
+    }
+    remaining = remaining.filter((path) => existsSync(path));
+  }
+
+  const unlinkErrors = new Map<string, string>();
+  await Promise.all(remaining.map(async (path) => {
+    try {
+      await unlink(path);
+    } catch (error) {
+      unlinkErrors.set(path, error instanceof Error ? error.message : String(error));
+    }
+  }));
+
+  const deleted = paths.filter((path) => !existsSync(path));
+  const failures = paths
+    .filter((path) => existsSync(path))
+    .map((path) => `${path}: ${unlinkErrors.get(path) ?? "file still exists after trash attempt"}`);
+  return { deleted, failures };
+}
+
+function filterByCwd(forest: SessionForest, cwd: string): SessionRow[] {
+  const root = resolve(cwd);
+  return forest.rows.filter((row) => resolve(row.cwd || "") === root);
+}
+
+function applySearchCollapse(rows: readonly SessionRow[], collapsed: ReadonlySet<string>): SessionRow[] {
+  if (collapsed.size === 0) return rows.slice();
+  const included = new Map(rows.map((row) => [row.resolvedPath, row]));
+  return rows.filter((row) => {
+    const visited = new Set<string>();
+    let parentPath = row.parentPath;
+    while (parentPath && included.has(parentPath) && !visited.has(parentPath)) {
+      if (collapsed.has(parentPath)) return false;
+      visited.add(parentPath);
+      parentPath = included.get(parentPath)?.parentPath;
+    }
+    return true;
+  });
+}
+
+function depthByPath(forest: SessionForest): Map<string, number> {
+  const depths = new Map<string, number>();
+  const visit = (row: SessionRow, depth: number) => {
+    if (depths.has(row.resolvedPath)) return;
+    depths.set(row.resolvedPath, depth);
+    for (const child of row.children) visit(child, depth + 1);
+  };
+  for (const root of forest.roots) visit(root, 0);
+  return depths;
+}
+
+function sortModified(a: SessionRow, b: SessionRow): number {
+  return b.modified.getTime() - a.modified.getTime();
+}
+
+function formatDate(date: Date): string {
+  return date.toISOString().replace("T", " ").slice(0, 16);
+}
+
+function statusIcon(status: string | undefined): string {
+  switch (status) {
+    case "running": return "●";
+    case "queued": return "…";
+    case "retrying": return "↻";
+    case "completed": return "✓";
+    case "failed": return "!";
+    case "cancelled": return "×";
+    case "orphaned": return "?";
+    default: return "·";
+  }
+}
+
+function isLiveTask(status: string): boolean {
+  return status === "queued" || status === "starting" || status === "running" || status === "retrying";
+}

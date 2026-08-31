@@ -1,0 +1,10 @@
+{
+  "name": "pi-sigma-enhancements",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-concurrency=1 test/*.test.ts",
+    "install:runtime": "bash scripts/link-runtime.sh",
+    "verify:runtime": "bash scripts/verify-runtime-link.sh"
+  }
+}
