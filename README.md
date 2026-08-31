@@ -10,13 +10,18 @@
 
 ## 状态
 
-Phase 1 已实现：
+Phase 1、Phase 2 已实现：
 
 - `subagent_status` 与 active / queued / unreconciled Job Board
 - terminal report 持久化对账状态
 - permission-aware duplicate guard 与 `allowDuplicate`
+- `subagent_message`：通过 Pi RPC `streamingBehavior: "steer"` 向活动 child 发送带 correlated ack 的 follow-up
+- `subagent_revive`：failed / cancelled / orphaned 任务复用原 child session，权限不变，显式 revive 上限 3 次
+- attempt-local 历史报告、follow-up / revive lineage 持久化
 - child 任务拒绝指令和失败重派纪律
-- `/tasks`、`/live` 未对账标记
+- `/tasks`、`/live` 展示未对账、follow-up 与 revived 标记
+
+Phase 3（spawn / collect、completed-session reuse）尚未实现。
 
 ## 安装与验证
 
@@ -24,6 +29,13 @@ Phase 1 已实现：
 npm run install:runtime
 npm test
 npm run verify:runtime
+```
+
+真实 Pi RPC 集成验证（会调用当前配置的 provider，产生模型用量）：
+
+```bash
+npm run test:rpc:e1  # streaming 中 steer + correlated ack
+npm run test:rpc:e2  # cancel 后以同 task/session id revive
 ```
 
 `install:runtime` 不会删除已有 runtime；如目标不是正确 symlink，会先移动到 `/tmp` 备份。

@@ -69,7 +69,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent",
     label: "Pi Sigma Subagent",
-    description: "Run one explicit Pi Sigma explorer, librarian, or fixer child and return its complete report.",
+    description: "Run one explicit Pi Sigma explorer, librarian, or fixer child and return its complete report. Use subagent_message to steer active work and subagent_revive to resume preserved failed/cancelled work.",
     promptSnippet: "Delegate a complete research or implementation task to a bounded Pi Sigma child",
     promptGuidelines: [
       "Choose the role explicitly: explorer for read-only local inspection, librarian for web research, fixer for authorized file changes.",
@@ -82,6 +82,8 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       "Never reissue an unchanged task to the same role after a rejection; change its scope, evidence, role, or permissions.",
       "An identical unreconciled terminal task is suppressed by default; set allowDuplicate only for an intentional clean rerun after an external failure is fixed.",
       "Use subagent_status to inspect the Job Board or a task without spawning another child.",
+      "Use subagent_message for corrections to an active child instead of cancelling and redispatching it.",
+      "Use subagent_revive only for a failed, cancelled, or orphaned task whose preserved child session should continue.",
     ],
     executionMode: "parallel",
     parameters: Type.Object({
@@ -216,6 +218,113 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
     },
   });
 
+  pi.registerTool({
+    name: "subagent_message",
+    label: "Pi Sigma Message",
+    description: "Send a correction or additional context to one active Pi Sigma child. This continues the same task and does not create a child.",
+    promptSnippet: "Steer an active Pi Sigma child without cancelling or redispatching its task",
+    promptGuidelines: [
+      "Use only for running or retrying work and identify the task by full id or an unambiguous prefix.",
+      "The message supplements the original task; it does not change role, workspace, or authorization roots.",
+      "If delivery is rejected because the child is settling, inspect subagent_status before choosing a new task or revive.",
+    ],
+    executionMode: "parallel",
+    parameters: Type.Object({
+      taskId: Type.String({ minLength: 1, description: "Exact task id or an unambiguous id prefix for an active task" }),
+      message: Type.String({ minLength: 1, maxLength: 20_000, description: "Correction or additional context for the current task" }),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const runtime = getRuntime(ctx);
+      if (!runtime) {
+        return {
+          content: [{ type: "text", text: "Pi Sigma messaging requires a persisted parent session." }],
+          details: { queued: false, reason: "parent session is not persisted" },
+        };
+      }
+      try {
+        const delivery = await runtime.manager.sendMessage(params.taskId, params.message);
+        const acknowledgement = delivery.ackedAt
+          ? `acknowledged at ${delivery.ackedAt}`
+          : delivery.warning ?? delivery.error ?? "queued without an acknowledgement timestamp";
+        return {
+          content: [{
+            type: "text",
+            text: delivery.queued
+              ? `Pi Sigma follow-up ${delivery.followUpId} queued for attempt ${delivery.deliveredToAttempt}: ${acknowledgement}`
+              : `Pi Sigma follow-up ${delivery.followUpId} was not queued: ${acknowledgement}`,
+          }],
+          details: delivery,
+        };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return {
+          content: [{ type: "text", text: `Pi Sigma follow-up rejected: ${message}` }],
+          details: { queued: false, reason: message },
+        };
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "subagent_revive",
+    label: "Pi Sigma Revive",
+    description: "Resume a failed, cancelled, or orphaned Pi Sigma task in its preserved child session. The task id, role, and permission envelope remain unchanged.",
+    promptSnippet: "Revive preserved failed, cancelled, or orphaned Pi Sigma work in the same child session",
+    promptGuidelines: [
+      "Use only after subagent_status shows a failed, cancelled, or orphaned task and there is a concrete reason continuation can now succeed.",
+      "A revive reuses the exact child session and permissions, creates one cumulative attempt, and never starts an automatic sibling retry.",
+      "Do not use revive for completed work; dispatch a new task until Phase 3 continuation reuse is implemented.",
+    ],
+    executionMode: "parallel",
+    parameters: Type.Object({
+      taskId: Type.String({ minLength: 1, description: "Exact task id or an unambiguous prefix for failed, cancelled, or orphaned work" }),
+      message: Type.String({ minLength: 1, maxLength: 20_000, description: "What changed and how the preserved child should continue" }),
+      timeoutSeconds: Type.Optional(Type.Number({ minimum: 1, maximum: 86_400, description: "Wall-clock timeout for this revived attempt" })),
+      idleTimeoutSeconds: Type.Optional(Type.Number({ minimum: 1, maximum: 86_400, description: "No-valid-RPC-activity timeout for this revived attempt" })),
+    }),
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+      const runtime = getRuntime(ctx);
+      if (!runtime) {
+        return {
+          content: [{ type: "text", text: "Pi Sigma revive requires a persisted parent session." }],
+          details: { status: "failed", reason: "parent session is not persisted" },
+        };
+      }
+      const controller = signal ? undefined : new AbortController();
+      try {
+        const target = runtime.manager.resolveTask(params.taskId);
+        const result = await runtime.manager.revive({
+          taskId: params.taskId,
+          message: params.message,
+          timeoutSeconds: params.timeoutSeconds,
+          idleTimeoutSeconds: params.idleTimeoutSeconds,
+        }, signal ?? controller!.signal, {
+          providerBridge: captureProviderBridge(ctx, target?.model),
+          onUpdate: (task, update) => {
+            ctx.ui.setStatus("pi-sigma", `${task.status} · revived ${task.role} · ${update.phase} · /live`);
+            onUpdate?.({
+              content: [{ type: "text", text: `Pi Sigma revived ${task.role} ${task.status}: ${update.phase}` }],
+              details: taskDetails(task),
+            });
+          },
+        });
+        runtime.manager.reconcile(result.task.taskId);
+        return {
+          content: [{ type: "text", text: result.report }],
+          details: taskDetails(result.task, { revived: true }),
+        };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return {
+          content: [{ type: "text", text: `Pi Sigma revive rejected: ${message}` }],
+          details: { status: "failed", reason: message },
+        };
+      } finally {
+        ctx.ui.setStatus("pi-sigma", undefined);
+      }
+    },
+  });
+
   pi.registerCommand("session-info", {
     description: "Show the native session information summary",
     handler: async (_args, ctx) => showSessionInfo(ctx),
@@ -322,7 +431,15 @@ async function showTasks(ctx: ExtensionCommandContext, manager: TaskManager | un
     ctx.ui.notify("No Pi Sigma tasks for this session", "info");
     return;
   }
-  const selected = await ctx.ui.select("Pi Sigma Tasks", tasks.map((task) => `${task.status}${isUnreconciled(task) ? " · UNRECONCILED" : ""} · ${task.role} · ${task.taskTitle} · ${task.taskId.slice(0, 8)}`));
+  const selected = await ctx.ui.select("Pi Sigma Tasks", tasks.map((task) => {
+    const followUps = task.followUps?.length ?? 0;
+    const indicators = [
+      isUnreconciled(task) ? "UNRECONCILED" : "",
+      task.reviveCount ? `REVIVED ${task.reviveCount}` : "",
+      followUps ? `FOLLOW-UPS ${followUps}` : "",
+    ].filter(Boolean).join(" · ");
+    return `${task.status}${indicators ? ` · ${indicators}` : ""} · ${task.role} · ${task.taskTitle} · ${task.taskId.slice(0, 8)}`;
+  }));
   if (!selected) return;
   const task = tasks.find((candidate) => selected.endsWith(candidate.taskId.slice(0, 8)));
   if (task) ctx.ui.notify(formatTask(task), "info");
@@ -340,7 +457,9 @@ function formatTask(task: TaskRecord): string {
   return [
     `${task.status}: ${task.role} · ${task.taskTitle}`,
     `Task: ${task.taskId}`,
-    `Attempts: ${task.attempts.length}/${3}`,
+    `Attempts: ${task.attempts.length} total · ${task.reviveCount ?? 0} revive(s)`,
+    `Follow-ups: ${task.followUps?.length ?? 0} total · ${task.followUps?.filter((followUp) => !followUp.ackedAt).length ?? 0} unacked`,
+    task.revivedFrom ? `Revived from: ${task.revivedFrom.attemptId} · ${task.revivedFrom.reason}` : "",
     `Reconciled: ${task.reconciled === true ? `yes${task.reconciledAt ? ` (${task.reconciledAt})` : ""}` : "no"}`,
     `Phase: ${task.currentPhase ?? "unknown"}`,
     task.lastActivityAt ? `Last RPC activity: ${task.lastActivityAt}` : "",
@@ -398,6 +517,11 @@ function taskDetails(task: TaskRecord, extra: Record<string, unknown> = {}): Rec
     objectiveHash: task.objectiveHash,
     duplicateKey: task.duplicateKey,
     duplicateOverride: task.duplicateOverride,
+    followUps: task.followUps,
+    reviveCount: task.reviveCount,
+    revivedFrom: task.revivedFrom,
+    reviveHistory: task.reviveHistory,
+    pendingRevive: task.pendingRevive,
     reconciled: task.reconciled,
     reconciledAt: task.reconciledAt,
     securityWarnings: task.securityWarnings,

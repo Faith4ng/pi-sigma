@@ -7,10 +7,12 @@
 ## 实施状态
 
 - **Phase 1：已实现**（E7、E3、E5、E8 拒绝/重派纪律）
+- **Phase 2：已实现**（E1 `subagent_message`、E2 `subagent_revive`）
 - Runtime source：`runtime/`（Git source of truth）
 - Live deployment：`~/.pi/agent/extensions/pi-sigma-runtime` → 本仓库 `runtime/` symlink
-- Tests：`npm test`（本目录，Node.js native test runner）
-- Phase 2 / Phase 3：未开始
+- Tests：`npm test`（Node.js native test runner，16 tests）
+- Real RPC verification：`npm run test:rpc:e1`、`npm run test:rpc:e2`（调用 provider）
+- Phase 3：未开始
 
 ## 0. 背景与架构事实
 
@@ -18,32 +20,33 @@
 
 | 维度 | omo-slim | pi-sigma 现状 |
 |---|---|---|
-| 派发 | 原生 `task(..., background: true)`，非阻塞、回合结束即返回 | 单一 `subagent` 工具，阻塞到 child 完成 |
-| 运行中交互 | `task_status` 查状态、`task_message` 传话、`task_cancel`/`task_revive` 取消与复活 | 无；父模型对运行中 child 完全盲，仅用户可 `/live` 观察、`x x` 取消 |
-| 会话复用 | 复用池（`maxSessionsPerAgent` 默认 2）+ 短别名 | 一次性：每次任务全新 session |
-| 防重复派发 | `tool.execute.before` 守卫，拒绝同 objective 重复 spawn | 无；超时终态后重派只能盲发 |
-| 对账 | Background Job Board 三区（active / unreconciled / reusable）system-reminder 注入 | 报告随工具返回，无"已返回未消化"标记 |
+| 派发 | 原生 `task(..., background: true)`，非阻塞、回合结束即返回 | `subagent` 阻塞到 child 完成；E4 非阻塞 spawn/collect 尚未实现 |
+| 运行中交互 | `task_status` 查状态、`task_message` 传话、`task_cancel`/`task_revive` 取消与复活 | 已有 `subagent_status`、`subagent_message`、`subagent_revive`；用户可 `/live` 观察/取消 |
+| 会话复用 | 复用池（`maxSessionsPerAgent` 默认 2）+ 短别名 | 失败/取消/orphaned 可原 session revive；completed-session reuse 留待 E6 |
+| 防重复派发 | `tool.execute.before` 守卫，拒绝同 objective 重复 spawn | permission-aware duplicate guard 已实现，可显式 `allowDuplicate` |
+| 对账 | Background Job Board 三区（active / unreconciled / reusable）system-reminder 注入 | active / queued / unreconciled Job Board 与显式 report reconciliation 已实现 |
 
 ### 0.2 已验证的 pi-sigma 架构事实（可行性依据）
 
 以下结论基于对 `pi-sigma-runtime` 源码的逐文件阅读：
 
 1. **child 通信是 pi 原生 RPC（stdin/stdout JSON）**。`runner.ts` 的 `send()` 通道在
-   `agent_settled` 事件触发前保持打开；发送 prompt 即 `{ id, type: "prompt", message }`。
-   → 向运行中 child 追加消息在协议层可行（见 E1 的开放问题）。
+   `agent_settled` 事件触发前保持打开；E1 用 correlated request id 发送
+   `{ id, type: "prompt", message, streamingBehavior: "steer" }`，并延迟关闭 stdin 处理临界竞态。
+   → 运行中追加消息已通过真实 streaming RPC 验证。
 2. **child session 全程持久化**：`TaskRecord.childSessionPath` / `AttemptRecord.sessionPath`
    记录每次尝试的 session 文件；child 是普通 `pi --session-id` 进程（`runner.ts` 已处理
    "No project session found ... creating a new session" 告警），支持按 session id 重启。
-   → 复活/复用机制的地基已存在。
-3. **TaskRecord 已携带去重键**：`systemSnapshot.sha256`（child prompt 信封哈希）在
-   `task-manager.ts runTask()` 每次 attempt 前计算；另有 `prompt` 原文、`role`、
-   `workspaceRoot`、`authorizedPaths`。
+   → E2 已用取消后原 `taskId` / `sessionId` / `sessionPath` 续跑的真实 RPC 实验验证。
+3. **TaskRecord 已携带稳定去重键**：`objectiveHash` 规范化 role/workspace/task，
+   `duplicateKey` 再纳入稳定 read/write roots，并排除每任务 scratch；`systemSnapshot.sha256`
+   继续记录每次实际 child prompt envelope。
 4. **等待者机制现成**：`TaskManager.waiters: Map<taskId, Waiter>` + `resolveWaiter()`，
    spawn/collect 分离只需复用此机制。
 5. **失败分类完备**：`CHILD_FAILURE_KINDS` 九类 + `retryable` 标记；仅基础设施失败自动重试
    （`MAX_ATTEMPTS=3`），超时/接受后失败为终态——这是本设计多项机制的动机。
-6. **并发硬上限**：`MAX_ACTIVE_CHILDREN = 3`，`pump()` 队列泵送；`cancel()` 已实现
-   队列移除 + 进程终止 + `cancellationReport` 落盘。
+6. **并发硬上限**：`MAX_ACTIVE_CHILDREN = 3`，`pump()` 队列泵送；`cancel()` 保留
+   session/report artifact，`subagent_revive` 将同一 TaskRecord 重新排队且不进入自动 sibling retry 链。
 
 ### 0.3 术语约定
 
@@ -107,7 +110,7 @@ subagent_message({
 
 1. `TaskManager.sendMessage(taskId, message)`：校验任务处于 `running`/`retrying`，
    追加 `FollowUpRecord` 到 TaskRecord，经 `runTask` 持有的通道转发给活动 child
-2. `runner.ts runPiChild`：新增 `onFollowUp?: (message: string) => void` 反向通道
+2. `runner.ts runPiChild`：通过 `onFollowUpReady(sender)` 暴露 attempt-local 反向通道
    （`ChildRunOptions` 增补），实现为复用 `send()` 发送：
    ```json
    { "id": "<new-request-id>", "type": "prompt",
@@ -125,10 +128,14 @@ subagent_message({
 
 ```ts
 interface FollowUpRecord {
+  followUpId: string;
   sentAt: string;
   message: string;
   attemptId: string;
-  ackedAt?: string;      // child 产生下一次有效 RPC 活动后标记
+  requestId?: string;
+  ackedAt?: string;      // correlated prompt response success 后标记
+  warning?: string;
+  error?: string;
 }
 ```
 
@@ -137,30 +144,34 @@ interface FollowUpRecord {
 - 任务非活动态（queued/completed/failed/cancelled）→ 返回明确错误文本，提示改用
   `subagent`（新任务）或 `subagent_revive`（E2）
 - child 已发出 `agent_settled`（stdin 已 end）→ 同上
-- 排队后 30s 无新 RPC 活动 → 在返回中附警告（消息可能永远不会被读到）
+- 写入后 30s 无 correlated RPC response → 返回 `queued: true` + warning，并继续等待 late ack；
+  任何有效 follow-up 写入/ack 均重置 idle activity
 - 重试衔接：attempt 切换时未确认的 follow-up 不自动重放（重试是新兄弟进程），
   在失败/重试报告中列出，由父决定是否重发
 
 **child 角色指令更新**（`runner.ts ROLE_INSTRUCTIONS` 三角色共同追加）：
 
-> You may receive follow-up messages from the parent during your task.
-> They are corrections or additions to the current task, not new tasks.
-> Incorporate them and reflect them in your final report.
+> You may receive parent follow-up messages during the task. Treat them as
+> corrections to the current task, incorporate them, and ensure the final
+> report still covers the original request.
 
-### 2.4 开放问题（实施前必须实验确认）
+### 2.4 实施与真实 RPC 验证结论
 
-- 官方 RPC 文档已确认：streaming 时发送裸 `prompt` 会被拒绝，必须指定
-  `streamingBehavior: "steer" | "followUp"`。E1 选择 `steer`，在当前 assistant turn
-  的 tool calls 完成后、下一次 LLM call 前送达，符合“非打断纠偏”。仍需实验确认：
-  ① ack/`message_start` 事件序列 ② `agent_settled` 临界竞态 ③ stdin 延迟关闭时机。
-- follow-up 是否计入 `idleTimeoutSeconds` 的活动重置：应计入（收消息即活动）。
+- streaming 时使用 `streamingBehavior: "steer"`；裸 `prompt` 不作为 fallback。
+- 每条消息使用独立 request id；只有 matching `response.success` 才写 `ackedAt`。
+- `agent_settled` 遇到 pending ack 时暂不关闭 stdin；ack 成功后等待 follow-up 的
+  `message_start` / 后续 settled，拒绝则在没有其他 pending 消息时正常收尾。
+- 写入与 ack 都计入 `idleTimeoutSeconds` activity。
+- 真实实验在 child 已进入 `model responding` 后发送 correction，收到 correlated ack，
+  最终报告包含 `STEER_ACCEPTED` 与“authorization roots do not change”；可用
+  `npm run test:rpc:e1` 重现。
 
 ### 2.5 验收标准
 
-- [ ] 运行中任务可收到消息，报告体现消息内容；`/live` 可见 follow-up 文本
-- [ ] 非活动态任务收到消息返回明确错误而非静默丢失
-- [ ] TaskRecord 持久化全部 follow-up；`/tasks` 显示计数
-- [ ] 单元测试：状态机各态下的 sendMessage 行为；envelope 拼装
+- [x] 运行中任务可收到消息，报告体现消息内容；`/live` 可见 follow-up 文本
+- [x] 非活动态任务收到消息返回明确错误而非静默丢失
+- [x] TaskRecord 持久化全部 follow-up；`/tasks` 显示计数
+- [x] 单元测试：状态机、attempt 绑定/不自动重放、envelope 拼装
 
 ---
 
@@ -194,22 +205,23 @@ subagent_revive({
 **状态机扩展**：
 
 ```
-cancelled / failed ──revive──▶ starting（新 attempt，resumedFrom 指向源任务）
+cancelled / failed / orphaned ──revive──▶ queued ──slot──▶ starting（新 attempt，resumedFrom 指向源 attempt）
 ```
 
 - `TaskRecord` 新增 `revivedFrom?: { taskId, attemptId, reason }`
 - 复活的尝试在 `AttemptRecord` 标记 `resumed: true`
 - 复活任务沿用原 `taskId`（报告链连续），`attemptNumber` 不占用自动重试预算
   （`MAX_ATTEMPTS` 只约束基础设施自动重试；显式复活单独计数 `reviveCount`，
-  默认上限 2，防止无限复活循环）
+  上限 `MAX_REVIVES=3`，防止无限复活循环）
 
 **执行路径**（`task-manager.ts`）：
 
-1. 校验：源任务处于终态且 `childSessionPath` 存在；角色不变（复活不升权）
+1. 校验：源任务是 `failed` / `cancelled` / `orphaned`，从最近 attempt 向前寻找仍存在的
+   native session artifact；`completed` 明确拒绝并提示 E6，角色不变（复活不升权）
 2. **权限信封重算**：沿用原 `readRoots`/`writeRoots`；若用户要求变更
    （本期不支持变更，变更即拒绝并建议新任务）→ 保证复活不引入新授权面
-3. 以原 `childSessionId` 重新 spawn（`runner.ts` 已支持指定 session id），
-   prompt 为复活 envelope：
+3. 清理旧 scratch 并创建 distinct fresh scratch root；以源 attempt 的原 `sessionId`
+   重新 spawn（`runner.ts` 使用同一个 `--session-id`），prompt 为复活 envelope：
    ```
    [Pi Sigma revive — resuming your previous session]
    Original task: <原 task 摘要>
@@ -217,22 +229,27 @@ cancelled / failed ──revive──▶ starting（新 attempt，resumedFrom �
    Continue with: <message>
    Your final report must be complete (five sections) and cover the whole task.
    ```
-4. 报告落盘沿用现有 `writeReportArtifact`；`cancellationReport` 改写为注明
-   "session 保留，可用 subagent_revive 续跑"
+4. 当前 task report 继续写 `reports/<taskId>.md`；每个 attempt 的旧报告另写
+   `reports/<taskId>/<attemptId>.md`，因此 revived report 替换当前报告但不覆盖历史 artifact
 
 **与现有机制的边界**：
 
-- 复活不触发自动重试链（`retryable` 逻辑不动）
-- 复活产生的报告替换 `finalReport`，旧报告仍存于 attempt 历史
-- `/live` 可查看复活后的 transcript；`x x` 取消语义不变（再次进入可复活终态）
+- 每次复活只执行一个 resumed attempt，即使结果 `retryable=true` 也不触发自动 sibling
+- 复活产生的报告替换 `finalReport`，旧报告保存在 attempt-local artifact
+- 原 `taskId`、role、read/write permission envelope 不变；attempt/session lineage 明确持久化
+- `/live` 可查看同一 transcript 的续写并显示 `REVIVED`；`x x` 再次取消后仍可在上限内复活
 
 ### 3.4 验收标准
 
-- [ ] 取消的任务可复活，续跑保留取消前的全部上下文（抽查 transcript 连续性）
-- [ ] 超时（`wall_timeout`）任务可带着部分报告复活，总成本 < 从零重跑
-- [ ] 复活不改变角色与授权根；`revivedFrom` 链完整持久化
-- [ ] `reviveCount` 超限拒绝；已完成（非终态失败）任务的复活请求走 E6 语义或明确拒绝
-- [ ] 单元测试：状态机、预算计数、权限信封不变式
+- [x] 取消的任务可复活，续跑保留取消前的全部上下文（真实 native transcript 连续性已验证）
+- [x] `wall_timeout` / 其他终态失败保留 attempt report，可用新的预算显式复活
+- [x] 复活不改变角色与授权根；`revivedFrom` / `reviveHistory` 链完整持久化
+- [x] `reviveCount` 超限拒绝；completed 任务明确拒绝并提示 E6 尚未实现
+- [x] 单元测试：状态机、累计 attempt 编号、预算上限、permission envelope、missing session
+
+真实实验先在 child 完成一次 `read` 后取消，再调用 revive；结果保持同一 `taskId`、
+`sessionId`、`sessionPath`，attempt 从 1 累加到 2 且最终报告明确识别 preserved session。
+可用 `npm run test:rpc:e2` 重现。
 
 ---
 
@@ -538,7 +555,7 @@ E1 的 follow-up envelope 与角色指令更新（见 2.3），确保 child 把�
 
 ---
 
-### 9.4 Phase 1 验证覆盖
+### 9.4 Phase 1 / Phase 2 验证覆盖
 
 `test/task-manager.phase1.test.ts` 与 `test/runner.phase1.test.ts` 覆盖：
 
@@ -546,7 +563,13 @@ E1 的 follow-up envelope 与角色指令更新（见 2.3），确保 child 把�
 - report artifact 跨 manager 重建读取、显式对账及幂等性
 - duplicate suppression、授权根/任务差异、`allowDuplicate` 留痕
 - legacy terminal 迁移与 active → orphaned 恢复
-- 三种 child role 的拒绝指令，以及失败报告的安全重派纪律
+- 三种 child role 的拒绝/follow-up 指令，以及失败报告的安全重派纪律
+- follow-up persistence、correlated ack/warning、非活动态拒绝、attempt 切换不自动重放
+- revive 同 task/session、attempt artifact 保留、fresh scratch、累计 attempt/revive 上限
+- completed/missing-session 拒绝、权限信封不变、revive failure 不进入自动 retry
+
+额外 opt-in 集成脚本：`scripts/verify-e1-steer.ts` 与
+`scripts/verify-e2-revive.ts`。它们调用真实 provider，因此不并入默认 `npm test`。
 
 ## 10. 明确不借鉴的项
 
@@ -562,11 +585,11 @@ E1 的 follow-up envelope 与角色指令更新（见 2.3），确保 child 把�
 
 ## 11. 风险与开放问题
 
-1. **pi RPC follow-up 临界竞态**：busy-session 入信协议已确认必须使用
-   `streamingBehavior: "steer"`；Phase 2 的前置实验聚焦 `agent_settled`、ack 事件与
-   stdin 关闭竞态，而非再验证裸 `prompt` 是否可用。
-2. **复活后的 session 版本兼容**：pi 升级可能使旧 session 文件格式不兼容；
-   `subagent_revive` 需处理加载失败（降级为明确错误，提示改走新任务）。
+1. **pi RPC follow-up 极端 late-ack**：correlated ack、streaming steer 与常规
+   `agent_settled` 路径已真实验证；若 host 超过 30s 才 ack，工具先返回 warning，runner
+   保持 request pending 并在 late ack 时回写状态，最终仍受 idle/wall timeout 兜底。
+2. **复活后的 session 版本兼容**：当前同版本取消→revive 已真实验证；pi 升级后旧 session
+   可能格式不兼容，加载失败会成为明确 terminal error，不会降级为隐式新 session。
 3. **多 waiter 竞态**（E4）：同一任务被多个 collect/`subagent` 等待时，
    `waiters` Map 需从单 waiter 扩展为列表；`resolveWaiter` 逐个兑现。
 4. **上下文膨胀**：E6 多轮复用的累积上下文可能触发压缩；复用轮次上限 +

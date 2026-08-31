@@ -4,6 +4,8 @@
   "type": "module",
   "scripts": {
     "test": "node --test --test-concurrency=1 test/*.test.ts",
+    "test:rpc:e1": "node scripts/verify-e1-steer.ts",
+    "test:rpc:e2": "node scripts/verify-e2-revive.ts",
     "install:runtime": "bash scripts/link-runtime.sh",
     "verify:runtime": "bash scripts/verify-runtime-link.sh"
   }

@@ -10,7 +10,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { findSessionFile } from "./runner.ts";
 import type { TaskManager } from "./task-manager.ts";
-import type { TaskRecord, TaskStatus } from "./types.ts";
+import { MAX_REVIVES, type TaskRecord, type TaskStatus } from "./types.ts";
 
 const REFRESH_MS = 500;
 const MAX_TRANSCRIPT_MESSAGES = 240;
@@ -423,7 +423,11 @@ export class SigmaLiveViewer implements Component, Focusable {
   private renderTask(task: TaskRecord, selected: boolean): string {
     const icon = statusIcon(task.status);
     const model = splitModelReference(task.model);
-    const suffix = `${task.status}${isUnreconciled(task) ? " · UNRECONCILED" : ""} · ${task.role} · ${model.provider}/${model.model} · ${formatElapsed(task.startedAt, task.finishedAt)} · attempt ${task.attemptNumber}/3 · ${task.taskId.slice(0, 8)}`;
+    const followUps = task.followUps?.length ?? 0;
+    const unacked = task.followUps?.filter((followUp) => !followUp.ackedAt).length ?? 0;
+    const revive = task.reviveCount ? ` · REVIVED ${task.reviveCount}/${MAX_REVIVES}` : "";
+    const messages = followUps ? ` · FOLLOW-UPS ${followUps}${unacked ? ` (${unacked} unacked)` : ""}` : "";
+    const suffix = `${task.status}${isUnreconciled(task) ? " · UNRECONCILED" : ""}${revive}${messages} · ${task.role} · ${model.provider}/${model.model} · ${formatElapsed(task.startedAt, task.finishedAt)} · attempt ${task.attemptNumber} · ${task.taskId.slice(0, 8)}`;
     const text = `${icon} ${task.taskTitle}  ${suffix}`;
     return selected ? this.theme.fg("accent", `› ${text}`) : `  ${text}`;
   }
@@ -432,7 +436,13 @@ export class SigmaLiveViewer implements Component, Focusable {
     const session = taskSessionPath(task, this.sessionDir);
     const path = session ? basename(session) : "session file pending";
     const phase = task.currentPhase ?? "unknown phase";
-    return `${statusIcon(task.status)} ${task.status}${isUnreconciled(task) ? " · UNRECONCILED" : ""} · ${phase} · elapsed ${formatElapsed(task.startedAt, task.finishedAt)} · ${path}`;
+    const followUps = task.followUps?.length ?? 0;
+    const unacked = task.followUps?.filter((followUp) => !followUp.ackedAt).length ?? 0;
+    const activity = [
+      task.reviveCount ? `revived ${task.reviveCount}/${MAX_REVIVES}` : "",
+      followUps ? `${followUps} follow-up(s)${unacked ? `, ${unacked} unacked` : ""}` : "",
+    ].filter(Boolean).join(" · ");
+    return `${statusIcon(task.status)} ${task.status}${isUnreconciled(task) ? " · UNRECONCILED" : ""}${activity ? ` · ${activity}` : ""} · ${phase} · elapsed ${formatElapsed(task.startedAt, task.finishedAt)} · ${path}`;
   }
 
   private taskModelMeta(task: TaskRecord): string {
@@ -452,6 +462,14 @@ export class SigmaLiveViewer implements Component, Focusable {
       effective ? "envelope EFFECTIVE PROMPT SENT TO CHILD" : "envelope PROMPT RECORD (effective envelope unavailable)",
       ...wrapText(effective || request, width - 9).map((line) => `envelope ${line}`),
     ];
+    if (task.followUps?.length) {
+      lines.push("", "request PARENT FOLLOW-UPS");
+      for (const followUp of task.followUps) {
+        const delivery = followUp.ackedAt ? `acked ${followUp.ackedAt}` : followUp.error ?? followUp.warning ?? "unacked";
+        lines.push(`request ${followUp.sentAt} · attempt ${followUp.attemptId.slice(0, 8)} · ${delivery}`);
+        lines.push(...wrapText(followUp.message, width - 9).map((line) => `request ${line}`));
+      }
+    }
     return lines;
   }
 

@@ -8,6 +8,7 @@ import { StringDecoder } from "node:string_decoder";
 import {
   ROLE_TOOLS,
   type ChildFailureKind,
+  type ChildFollowUpResult,
   type ChildRunOptions,
   type ChildRunResult,
   type SigmaRole,
@@ -20,6 +21,7 @@ const CHILD_EXIT_GRACE_MS = 5_000;
 const RPC_STARTUP_TIMEOUT_MS = 30_000;
 const RPC_HEARTBEAT_MS = 5_000;
 const RPC_PROGRESS_THROTTLE_MS = 1_500;
+const FOLLOW_UP_ACK_TIMEOUT_MS = 30_000;
 const SECURITY_WARNING_PREFIX = "[Pi Sigma security] ";
 const EXPECTED_NEW_SESSION_WARNING = /^Warning: No project session found with id '[^']+'; creating a new session with that id\.$/;
 
@@ -41,6 +43,7 @@ const ROLE_INSTRUCTIONS: Record<SigmaRole, string> = {
     "You are strictly read-only: do not call edit, write, bash, powershell, or any tool that changes files.",
     "Only read paths inside the authorized read roots listed below. The filesystem guard is authoritative; if a path is blocked, report that limitation instead of retrying with another path spelling.",
     "If the task is outside your role or cannot be completed with your available tools, stop early and report the reason. Do not attempt partial work that pretends to satisfy the task.",
+    "You may receive parent follow-up messages during the task. Treat them as corrections to the current task, incorporate them, and ensure the final report still covers the original request.",
     "Do not create another subagent. There is exactly one child level.",
   ].join("\n"),
   librarian: [
@@ -49,6 +52,7 @@ const ROLE_INSTRUCTIONS: Record<SigmaRole, string> = {
     "Use web_search and web_fetch for web work. web_search prefers Exa and automatically falls back to guarded DuckDuckGo when Exa is unavailable or exhausted. Legacy sigma_web_search and sigma_web_fetch names are compatibility aliases only. Local filesystem access is read-only.",
     "Only read local paths inside the authorized read roots listed below. The filesystem guard is authoritative.",
     "If the task is outside your role or cannot be completed with your available tools, stop early and report the reason. Do not attempt partial work that pretends to satisfy the task.",
+    "You may receive parent follow-up messages during the task. Treat them as corrections to the current task, incorporate them, and ensure the final report still covers the original request.",
     "Do not call edit, write, bash, powershell, or create another subagent.",
   ].join("\n"),
   fixer: [
@@ -58,6 +62,7 @@ const ROLE_INSTRUCTIONS: Record<SigmaRole, string> = {
     "Only edit or write files inside the authorized roots described below. If a desired path is not authorized, stop and report it.",
     "The filesystem guard is authoritative for both reads and writes.",
     "If the task is outside your role or cannot be completed with your available tools, stop early and report the reason. Do not attempt partial work that pretends to satisfy the task.",
+    "You may receive parent follow-up messages during the task. Treat them as corrections to the current task, incorporate them, and ensure the final report still covers the original request.",
     "Do not use bash or powershell. Do not create another subagent.",
   ].join("\n"),
 };
@@ -93,6 +98,35 @@ export function makeChildPrompt(
     "4. Uncertainty and risks",
     "5. Next steps",
   ].join("\n");
+}
+
+export function makeFollowUpPrompt(message: string): string {
+  return [
+    "[Pi Sigma parent follow-up — not a new task]",
+    message.trim(),
+    "Incorporate this into your current task. It does not change your role or authorized roots.",
+    "Your final report must still cover the original task.",
+  ].join("\n");
+}
+
+export function makeRevivePrompt(
+  role: SigmaRole,
+  originalTask: string,
+  stoppedReason: string,
+  message: string,
+  allowedWriteRoots: readonly string[] = [],
+  allowedReadRoots: readonly string[] = [],
+  scratchRoot?: string,
+): string {
+  const reviveTask = [
+    "[Pi Sigma revive — resuming your previous session]",
+    `Original task: ${originalTask.trim()}`,
+    `Why you were stopped: ${stoppedReason.trim()}`,
+    `Continue with: ${message.trim()}`,
+    "Your role and authorization roots are unchanged.",
+    "Your final report must be complete, use the five report sections, and cover the whole task.",
+  ].join("\n");
+  return makeChildPrompt(role, reviveTask, allowedWriteRoots, allowedReadRoots, scratchRoot);
 }
 
 export function makeSystemSnapshot(content: string, sources: readonly string[] = CHILD_CONTEXT_SOURCES): SystemSnapshot {
@@ -200,6 +234,9 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
     let promptSent = false;
     let promptAccepted = false;
     let settledEvent = false;
+    let settledWhileFollowUpPending = false;
+    let continuationExpected = false;
+    let followUpChannelOpen = false;
     let cancelled = false;
     let forcedError: string | undefined;
     let forcedExitCode: number | undefined;
@@ -222,6 +259,11 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
     const stderrDecoder = new StringDecoder("utf8");
     const stateRequestId = `pi-sigma-state-${options.sessionId}`;
     const promptRequestId = `pi-sigma-prompt-${options.sessionId}`;
+    const pendingFollowUps = new Map<string, {
+      resolve: (result: ChildFollowUpResult) => void;
+      timer: NodeJS.Timeout;
+      reported: boolean;
+    }>();
 
     const markActivity = () => {
       lastActivityAt = Date.now();
@@ -306,9 +348,22 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
       }
     };
 
+    const closeFollowUpChannel = (reason: string) => {
+      if (followUpChannelOpen) {
+        followUpChannelOpen = false;
+        options.onFollowUpClosed?.();
+      }
+      for (const [requestId, pending] of pendingFollowUps) {
+        clearTimeout(pending.timer);
+        if (!pending.reported) pending.resolve({ requestId, queued: false, error: reason });
+      }
+      pendingFollowUps.clear();
+    };
+
     const finish = (code: number, signalName: NodeJS.Signals | null = null) => {
       if (finished) return;
       finished = true;
+      closeFollowUpChannel("child process closed before follow-up acknowledgement");
       clearTimer(wallTimeoutHandle);
       clearTimer(startupTimeoutHandle);
       if (idleCheckHandle) clearInterval(idleCheckHandle);
@@ -335,7 +390,7 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
         ?? (missingReport ? "child produced no final report" : undefined);
       const error = baseError && boundedDiagnostic ? `${baseError}: ${boundedDiagnostic}` : baseError;
       const failureKind = forcedFailureKind
-        ?? (signalFailure || actualExitCode !== 0 ? "premature_exit" : undefined)
+        ?? (!cancelled && (signalFailure || actualExitCode !== 0) ? "premature_exit" : undefined)
         ?? (missingReport ? "missing_report" : undefined);
       const infraFailure = !cancelled && (Boolean(error) || actualExitCode !== 0);
       const retryable = !cancelled
@@ -372,6 +427,7 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
       forcedExitCode = code;
       forcedFailureKind = failureKind;
       forcedRetryable = retryable;
+      closeFollowUpChannel(reason);
       clearTimer(settleExitHandle);
       settleExitHandle = undefined;
       killProcessTree();
@@ -397,6 +453,58 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
       }
     };
 
+    const sendFollowUp = (message: string): Promise<ChildFollowUpResult> => {
+      const requestId = `pi-sigma-follow-up-${randomUUID()}`;
+      if (!followUpChannelOpen || finished || settledEvent || child.stdin.destroyed || child.stdin.writableEnded) {
+        return Promise.resolve({ requestId, queued: false, error: "child is no longer accepting follow-up messages" });
+      }
+
+      return new Promise<ChildFollowUpResult>((resolveFollowUp) => {
+        const timer = setTimeout(() => {
+          const pending = pendingFollowUps.get(requestId);
+          if (!pending) return;
+          pending.reported = true;
+          resolveFollowUp({
+            requestId,
+            queued: true,
+            warning: `child did not acknowledge the queued follow-up within ${FOLLOW_UP_ACK_TIMEOUT_MS / 1_000}s`,
+          });
+        }, FOLLOW_UP_ACK_TIMEOUT_MS);
+        timer.unref();
+        pendingFollowUps.set(requestId, { resolve: resolveFollowUp, timer, reported: false });
+        const sent = send({
+          id: requestId,
+          type: "prompt",
+          message: makeFollowUpPrompt(message),
+          streamingBehavior: "steer",
+        });
+        if (!sent) {
+          clearTimeout(timer);
+          pendingFollowUps.delete(requestId);
+          resolveFollowUp({ requestId, queued: false, error: "could not write follow-up to child RPC stdin" });
+          return;
+        }
+        // A successfully written parent message counts as transport activity;
+        // the correlated RPC response will provide the authoritative ack.
+        markActivity();
+        progress("parent follow-up sent; awaiting RPC acknowledgement", undefined, { force: true });
+      });
+    };
+
+    const finalizeSettled = () => {
+      if (settledEvent) return;
+      settledEvent = true;
+      closeFollowUpChannel("child has settled and closed its follow-up channel");
+      progress("report finalized", undefined, { force: true });
+      if (!child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.end();
+      if (!settleExitHandle) {
+        settleExitHandle = setTimeout(() => {
+          terminate("child did not exit after settling", 1, "settle_timeout", false);
+        }, CHILD_EXIT_GRACE_MS);
+        settleExitHandle.unref();
+      }
+    };
+
     const sendPrompt = () => {
       if (promptSent || finished) return;
       promptSent = true;
@@ -419,6 +527,27 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
       }
       markActivity();
 
+      if (event.type === "response" && typeof event.id === "string" && pendingFollowUps.has(event.id)) {
+        const pending = pendingFollowUps.get(event.id)!;
+        pendingFollowUps.delete(event.id);
+        clearTimeout(pending.timer);
+        if (event.success === false) {
+          const error = String(event.error ?? "child rejected follow-up prompt");
+          if (!pending.reported) pending.resolve({ requestId: event.id, queued: false, error });
+          if (settledWhileFollowUpPending && pendingFollowUps.size === 0 && !continuationExpected) finalizeSettled();
+        } else {
+          const ackedAt = new Date().toISOString();
+          if (!pending.reported) pending.resolve({ requestId: event.id, queued: true, ackedAt });
+          queueMicrotask(() => options.onFollowUpAcknowledged?.(event.id, ackedAt));
+          if (settledWhileFollowUpPending) {
+            settledWhileFollowUpPending = false;
+            continuationExpected = true;
+          }
+          progress("parent follow-up acknowledged", undefined, { force: true });
+        }
+        return;
+      }
+
       if (event.type === "response" && event.id === stateRequestId && event.command === "get_state") {
         if (event.success === false) {
           terminate(String(event.error ?? "child RPC readiness check failed"), 1, "rpc_rejected", true);
@@ -437,6 +566,8 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
           return;
         }
         promptAccepted = true;
+        followUpChannelOpen = true;
+        options.onFollowUpReady?.(sendFollowUp);
         progress("prompt accepted; waiting for model", undefined, { force: true });
         return;
       }
@@ -447,7 +578,11 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
         progress("assistant response complete", undefined, { force: true });
       } else if (event.type === "message_start") {
         if (event.message?.role === "assistant") progress("model response started", undefined, { force: true });
-        else if (event.message?.role === "user") progress("prompt persisted", undefined, { force: true });
+        else if (event.message?.role === "user") {
+          continuationExpected = false;
+          settledWhileFollowUpPending = false;
+          progress("prompt persisted", undefined, { force: true });
+        }
       } else if (event.type === "message_update") {
         const updateType = String(event.assistantMessageEvent?.type ?? "");
         if (updateType.startsWith("thinking_")) {
@@ -460,19 +595,18 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
         }
       } else if (event.type === "agent_start") {
         promptAccepted = true;
+        continuationExpected = false;
+        settledWhileFollowUpPending = false;
         notifyStarted();
         progress("agent started", undefined, { force: true });
       } else if (event.type === "agent_end") {
         progress("agent turn ended", undefined, { force: true });
       } else if (event.type === "agent_settled") {
-        settledEvent = true;
-        progress("report finalized", undefined, { force: true });
-        if (!child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.end();
-        if (!settleExitHandle) {
-          settleExitHandle = setTimeout(() => {
-            terminate("child did not exit after settling", 1, "settle_timeout", false);
-          }, CHILD_EXIT_GRACE_MS);
-          settleExitHandle.unref();
+        if (pendingFollowUps.size > 0 || continuationExpected) {
+          settledWhileFollowUpPending = true;
+          progress("agent settled while a parent follow-up is pending", undefined, { force: true });
+        } else {
+          finalizeSettled();
         }
       } else if (event.type === "tool_execution_start") {
         progress("tool running", String(event.toolName ?? "unknown"), { force: true });
@@ -560,6 +694,7 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
     abortHandler = () => {
       if (finished) return;
       cancelled = true;
+      closeFollowUpChannel("child was cancelled by parent");
       forcedError = "cancelled by parent";
       forcedExitCode = 130;
       forcedRetryable = false;
@@ -577,6 +712,8 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
 }
 
 function resolvePiSpawn(): { command: string; prefixArgs: string[] } {
+  const explicitCliEntry = process.env.PI_SIGMA_CLI_ENTRY?.trim();
+  if (explicitCliEntry) return { command: process.execPath, prefixArgs: [explicitCliEntry] };
   const isNode = /[\\/]node(?:\.exe)?$/i.test(process.execPath);
   if (isNode && process.argv[1]) return { command: process.execPath, prefixArgs: [process.argv[1]] };
   return { command: "pi", prefixArgs: [] };

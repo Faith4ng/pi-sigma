@@ -1,6 +1,7 @@
 export const SIGMA_VERSION = 1 as const;
 export const MAX_ACTIVE_CHILDREN = 3 as const;
 export const MAX_ATTEMPTS = 3 as const;
+export const MAX_REVIVES = 3 as const;
 
 export const ROLES = ["explorer", "librarian", "fixer"] as const;
 export type SigmaRole = (typeof ROLES)[number];
@@ -52,10 +53,63 @@ export interface AttemptRecord {
   error?: string;
   failureKind?: ChildFailureKind;
   retryable?: boolean;
-  /** Runtime-only report body; the artifact path lives on TaskRecord. */
+  /** Runtime-only report body; the persisted artifact path is attempt-local. */
   report?: string;
+  reportPath?: string;
+  resumed?: boolean;
+  resumedFromAttemptId?: string;
   securityWarnings?: string[];
   exitCode?: number;
+}
+
+export interface FollowUpRecord {
+  followUpId: string;
+  sentAt: string;
+  message: string;
+  attemptId: string;
+  requestId?: string;
+  ackedAt?: string;
+  warning?: string;
+  error?: string;
+}
+
+export interface ChildFollowUpResult {
+  requestId: string;
+  queued: boolean;
+  ackedAt?: string;
+  warning?: string;
+  error?: string;
+}
+
+export type ChildFollowUpSender = (message: string) => Promise<ChildFollowUpResult>;
+
+export interface FollowUpDelivery extends ChildFollowUpResult {
+  followUpId: string;
+  deliveredToAttempt: string;
+}
+
+export interface RevivedFrom {
+  taskId: string;
+  attemptId: string;
+  reason: string;
+}
+
+export interface ReviveHistoryRecord {
+  revivedAt: string;
+  sourceAttemptId: string;
+  sessionId: string;
+  sessionPath?: string;
+  reason: string;
+  message: string;
+}
+
+export interface PendingRevive {
+  sourceAttemptId: string;
+  sessionId: string;
+  sessionPath?: string;
+  reason: string;
+  message: string;
+  revivedAt: string;
 }
 
 export interface SystemSnapshot {
@@ -106,6 +160,12 @@ export interface TaskRecord {
   /** Whether a terminal report has been returned to the parent model. */
   reconciled?: boolean;
   reconciledAt?: string;
+  followUps?: FollowUpRecord[];
+  reviveCount?: number;
+  revivedFrom?: RevivedFrom;
+  reviveHistory?: ReviveHistoryRecord[];
+  /** Persisted while a revived attempt is queued; consumed when that attempt starts. */
+  pendingRevive?: PendingRevive;
   /** Security diagnostics emitted by the child guard, preserved by the parent. */
   securityWarnings?: string[];
   error?: string;
@@ -122,7 +182,7 @@ export interface TaskRecord {
   readRoots?: string[];
   /** Canonical write roots captured for fixer tasks. */
   writeRoots?: string[];
-  /** Private per-task scratch directory used for fixer writes. */
+  /** Private scratch directory; a revive rotates it without changing task permissions. */
   scratchRoot?: string;
   /** Set when the terminal task enters scratch cleanup grace time. */
   scratchExpiresAt?: string;
@@ -147,6 +207,13 @@ export interface TaskRequest {
   allowDuplicate?: boolean;
 }
 
+export interface ReviveRequest {
+  taskId: string;
+  message: string;
+  timeoutSeconds?: number;
+  idleTimeoutSeconds?: number;
+}
+
 export interface TaskStatusView {
   taskId: string;
   status: TaskStatus;
@@ -160,6 +227,9 @@ export interface TaskStatusView {
   childSessionPath?: string;
   reportPath?: string;
   followUps: number;
+  unackedFollowUps: number;
+  reviveCount: number;
+  revivedFrom?: RevivedFrom;
   reconciled: boolean;
   reconciledAt?: string;
   report?: string;
@@ -173,11 +243,15 @@ export interface TaskBoard {
     status: Extract<TaskStatus, "starting" | "running" | "retrying">;
     phase: string;
     activeForSeconds: number;
+    followUps: number;
+    unackedFollowUps: number;
+    reviveCount: number;
   }>;
   queued: Array<{
     taskId: string;
     role: SigmaRole;
     title: string;
+    reviveCount: number;
   }>;
   unreconciled: Array<{
     taskId: string;
@@ -185,6 +259,9 @@ export interface TaskBoard {
     title: string;
     status: Extract<TaskStatus, "completed" | "failed" | "cancelled" | "orphaned">;
     reportPath?: string;
+    followUps: number;
+    unackedFollowUps: number;
+    reviveCount: number;
   }>;
 }
 
@@ -218,6 +295,9 @@ export interface ChildRunOptions {
   signal: AbortSignal;
   onStarted?: (pid: number | undefined, sessionPath: string | undefined) => void;
   onProgress?: (update: ProgressUpdate) => void;
+  onFollowUpReady?: (sender: ChildFollowUpSender) => void;
+  onFollowUpAcknowledged?: (requestId: string, ackedAt: string) => void;
+  onFollowUpClosed?: () => void;
 }
 
 export interface ChildRunResult {

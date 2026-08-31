@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { unlinkSync } from "node:fs";
+import { existsSync, unlinkSync } from "node:fs";
 import { kill } from "node:process";
 import { dirname, join } from "node:path";
 import { readTextIfExists, writeTextAtomically, StateStore } from "./storage.ts";
@@ -13,13 +13,19 @@ import {
   resolveAuthorizedReadRoots,
   resolveAuthorizedRoots,
 } from "./path-policy.ts";
-import { CHILD_CONTEXT_SOURCES, createAttemptId, makeChildPrompt, makeChildSessionName, makeSystemSnapshot, runPiChild } from "./runner.ts";
+import { CHILD_CONTEXT_SOURCES, createAttemptId, findSessionFile, makeChildPrompt, makeChildSessionName, makeRevivePrompt, makeSystemSnapshot, runPiChild } from "./runner.ts";
 import type {
   AttemptRecord,
+  ChildFollowUpResult,
+  ChildFollowUpSender,
   ChildProviderBridge,
   ChildRunOptions,
   ChildRunResult,
+  FollowUpDelivery,
+  FollowUpRecord,
+  PendingRevive,
   ProgressUpdate,
+  ReviveRequest,
   SigmaRole,
   TaskBoard,
   TaskRecord,
@@ -27,11 +33,16 @@ import type {
   TaskResult,
   TaskStatusView,
 } from "./types.ts";
-import { MAX_ACTIVE_CHILDREN, MAX_ATTEMPTS } from "./types.ts";
+import { MAX_ACTIVE_CHILDREN, MAX_ATTEMPTS, MAX_REVIVES } from "./types.ts";
 
 interface SubmitOptions {
   allowedReadRoots?: string[];
   allowedWriteRoots?: string[];
+  providerBridge?: ChildProviderBridge;
+  onUpdate?: (task: TaskRecord, update: ProgressUpdate) => void;
+}
+
+interface ReviveOptions {
   providerBridge?: ChildProviderBridge;
   onUpdate?: (task: TaskRecord, update: ProgressUpdate) => void;
 }
@@ -56,6 +67,11 @@ interface DuplicateFingerprint {
   duplicateKey: string;
 }
 
+interface ActiveFollowUpChannel {
+  attemptId: string;
+  send: ChildFollowUpSender;
+}
+
 /**
  * Owns the bounded task queue for one parent session.
  *
@@ -69,6 +85,7 @@ export class TaskManager {
   private readonly active = new Map<string, AbortController>();
   private readonly taskOptions = new Map<string, SubmitOptions>();
   private readonly waiters = new Map<string, Waiter>();
+  private readonly followUpChannels = new Map<string, ActiveFollowUpChannel>();
   private pumping = false;
 
   constructor(options: TaskManagerOptions) {
@@ -108,7 +125,7 @@ export class TaskManager {
     if (includeReport && report !== undefined && isTaskTerminal(task.status)) {
       this.reconcile(task.taskId);
     }
-    const followUps = (task as TaskRecord & { followUps?: unknown[] }).followUps?.length ?? 0;
+    const followUps = task.followUps ?? [];
     return {
       taskId: task.taskId,
       status: task.status,
@@ -121,7 +138,10 @@ export class TaskManager {
       securityWarnings: [...(task.securityWarnings ?? [])],
       childSessionPath: task.childSessionPath,
       reportPath: task.reportPath,
-      followUps,
+      followUps: followUps.length,
+      unackedFollowUps: followUps.filter((followUp) => !followUp.ackedAt).length,
+      reviveCount: task.reviveCount ?? 0,
+      revivedFrom: task.revivedFrom,
       reconciled: task.reconciled === true,
       reconciledAt: task.reconciledAt,
       ...(report !== undefined ? { report } : {}),
@@ -140,10 +160,18 @@ export class TaskManager {
           status: task.status as "starting" | "running" | "retrying",
           phase: task.currentPhase ?? "unknown",
           activeForSeconds: elapsedSeconds(task.startedAt ?? task.createdAt, now),
+          followUps: task.followUps?.length ?? 0,
+          unackedFollowUps: task.followUps?.filter((followUp) => !followUp.ackedAt).length ?? 0,
+          reviveCount: task.reviveCount ?? 0,
         })),
       queued: tasks
         .filter((task) => task.status === "queued")
-        .map((task) => ({ taskId: task.taskId, role: task.role, title: task.taskTitle })),
+        .map((task) => ({
+          taskId: task.taskId,
+          role: task.role,
+          title: task.taskTitle,
+          reviveCount: task.reviveCount ?? 0,
+        })),
       unreconciled: tasks
         .filter((task) => isTaskTerminal(task.status) && task.reconciled !== true)
         .map((task) => ({
@@ -152,6 +180,9 @@ export class TaskManager {
           title: task.taskTitle,
           status: task.status as "completed" | "failed" | "cancelled" | "orphaned",
           reportPath: task.reportPath,
+          followUps: task.followUps?.length ?? 0,
+          unackedFollowUps: task.followUps?.filter((followUp) => !followUp.ackedAt).length ?? 0,
+          reviveCount: task.reviveCount ?? 0,
         })),
     };
   }
@@ -164,6 +195,56 @@ export class TaskManager {
     task.reconciledAt = new Date().toISOString();
     this.persist(task);
     return true;
+  }
+
+  async sendMessage(idOrPrefix: string, message: string): Promise<FollowUpDelivery> {
+    const task = this.resolveTask(idOrPrefix);
+    if (!task) throw new Error(`Pi Sigma task not found: ${idOrPrefix}`);
+    if (task.status !== "running" && task.status !== "retrying") {
+      throw new Error(`task ${task.taskId} is ${task.status}; use subagent for a new task or subagent_revive for failed/cancelled/orphaned work`);
+    }
+    const normalizedMessage = message.trim();
+    if (!normalizedMessage) throw new Error("follow-up message must not be empty");
+    if (normalizedMessage.length > 20_000) throw new Error("follow-up message exceeds the 20,000 character limit");
+
+    const channel = this.followUpChannels.get(task.taskId);
+    const attempt = task.attempts.at(-1);
+    if (!channel || !attempt || channel.attemptId !== attempt.attemptId) {
+      throw new Error(`task ${task.taskId} has no active child follow-up channel; its attempt may be starting, retrying, or settling`);
+    }
+
+    const followUp: FollowUpRecord = {
+      followUpId: randomUUID(),
+      sentAt: new Date().toISOString(),
+      message: normalizedMessage,
+      attemptId: attempt.attemptId,
+    };
+    task.followUps ??= [];
+    task.followUps.push(followUp);
+    task.updatedAt = followUp.sentAt;
+    this.persist(task);
+
+    let delivery: ChildFollowUpResult;
+    try {
+      delivery = await channel.send(normalizedMessage);
+    } catch (error) {
+      delivery = {
+        requestId: `pi-sigma-follow-up-error-${randomUUID()}`,
+        queued: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+    followUp.requestId = delivery.requestId;
+    followUp.ackedAt = delivery.ackedAt;
+    followUp.warning = delivery.warning;
+    followUp.error = delivery.error;
+    task.updatedAt = new Date().toISOString();
+    this.persist(task);
+    return {
+      ...delivery,
+      followUpId: followUp.followUpId,
+      deliveredToAttempt: attempt.attemptId,
+    };
   }
 
   /** The native session directory used by child RPC sessions. */
@@ -205,25 +286,189 @@ export class TaskManager {
     return completed;
   }
 
+  async revive(
+    request: ReviveRequest,
+    signal: AbortSignal,
+    reviveOptions: ReviveOptions = {},
+  ): Promise<TaskResult> {
+    const task = this.resolveTask(request.taskId);
+    if (!task) throw new Error(`Pi Sigma task not found: ${request.taskId}`);
+    if (task.status === "completed") {
+      throw new Error(`task ${task.taskId} completed successfully; continuation reuse belongs to Phase 3, so dispatch a new task for now`);
+    }
+    if (task.status !== "failed" && task.status !== "cancelled" && task.status !== "orphaned") {
+      throw new Error(`task ${task.taskId} is ${task.status}; only failed, cancelled, or orphaned tasks can be revived`);
+    }
+    if (this.active.has(task.taskId)) {
+      throw new Error(`task ${task.taskId} is still shutting down its previous child process; wait for terminal settlement before reviving`);
+    }
+    if ((task.reviveCount ?? 0) >= MAX_REVIVES) {
+      throw new Error(`task ${task.taskId} reached the revive limit (${MAX_REVIVES})`);
+    }
+    const message = request.message.trim();
+    if (!message) throw new Error("revive message must not be empty");
+    if (message.length > 20_000) throw new Error("revive message exceeds the 20,000 character limit");
+
+    let sourceAttempt: AttemptRecord | undefined;
+    let sessionPath: string | undefined;
+    for (const candidate of [...task.attempts].reverse()) {
+      const candidatePath = [
+        candidate.sessionPath,
+        candidate.sessionId === task.childSessionId ? task.childSessionPath : undefined,
+        findSessionFile(this.options.sessionDir, candidate.sessionId),
+      ].find((path): path is string => Boolean(path && existsSync(path)));
+      if (candidatePath) {
+        sourceAttempt = candidate;
+        sessionPath = candidatePath;
+        break;
+      }
+    }
+    if (!sourceAttempt || !sessionPath) {
+      throw new Error(`task ${task.taskId} has no preserved child session to revive`);
+    }
+    sourceAttempt.sessionPath = sessionPath;
+    const sessionId = sourceAttempt.sessionId;
+
+    const permissionRoots = this.permissionRootsForTask(task);
+    const currentFingerprint = makeDuplicateFingerprint(
+      task.role,
+      task.prompt,
+      permissionRoots.workspaceRoot,
+      permissionRoots.readRoots,
+      permissionRoots.writeRoots,
+    );
+    if (task.duplicateKey && currentFingerprint.duplicateKey !== task.duplicateKey) {
+      throw new Error(`task ${task.taskId} permission envelope no longer matches its original fingerprint; dispatch a new task instead`);
+    }
+
+    const priorReport = this.reportBody(task);
+    if (priorReport && (!sourceAttempt.reportPath || !existsSync(sourceAttempt.reportPath))) {
+      this.writeAttemptReportArtifact(task, sourceAttempt, priorReport);
+    }
+
+    const stoppedStatus = task.status;
+    const stoppedReasonRaw = [
+      stoppedStatus,
+      sourceAttempt.failureKind,
+      task.error,
+    ].filter(Boolean).join(": ");
+    const stoppedReason = stoppedReasonRaw.length > 2_000
+      ? `${stoppedReasonRaw.slice(0, 1_997)}...`
+      : stoppedReasonRaw;
+    const revivedAt = new Date().toISOString();
+    const nextReviveCount = (task.reviveCount ?? 0) + 1;
+    const previousScratchRoot = task.scratchRoot;
+    const revivedScratchRoot = createTaskScratchRoot(
+      `${task.taskId}-revive-${nextReviveCount}-${randomUUID().slice(0, 8)}`,
+    );
+    const pendingRevive: PendingRevive = {
+      sourceAttemptId: sourceAttempt.attemptId,
+      sessionId,
+      sessionPath,
+      reason: stoppedReason,
+      message,
+      revivedAt,
+    };
+    task.reviveCount = nextReviveCount;
+    task.revivedFrom = {
+      taskId: task.taskId,
+      attemptId: sourceAttempt.attemptId,
+      reason: stoppedReason,
+    };
+    task.reviveHistory ??= [];
+    task.reviveHistory.push({
+      revivedAt,
+      sourceAttemptId: sourceAttempt.attemptId,
+      sessionId,
+      sessionPath,
+      reason: stoppedReason,
+      message,
+    });
+    task.pendingRevive = pendingRevive;
+    task.childSessionId = sessionId;
+    task.childSessionPath = sessionPath;
+    task.timeoutSeconds = clampTimeout(request.timeoutSeconds ?? task.timeoutSeconds);
+    task.idleTimeoutSeconds = clampIdleTimeout(
+      request.idleTimeoutSeconds ?? task.idleTimeoutSeconds,
+      task.timeoutSeconds,
+    );
+    task.status = "queued";
+    task.currentPhase = "waiting for a child slot to revive the preserved session";
+    task.finishedAt = undefined;
+    task.updatedAt = revivedAt;
+    task.lastActivityAt = undefined;
+    task.error = undefined;
+    task.pid = undefined;
+    task.finalReport = undefined;
+    task.partialReport = undefined;
+    task.reportPath = undefined;
+    task.reconciled = false;
+    task.reconciledAt = undefined;
+    task.scratchRoot = revivedScratchRoot;
+    task.scratchExpiresAt = undefined;
+    task.readRoots = uniqueRoots([...permissionRoots.readRoots, task.scratchRoot]);
+    task.writeRoots = task.role === "fixer"
+      ? uniqueRoots([...permissionRoots.writeRoots, task.scratchRoot])
+      : undefined;
+
+    this.taskOptions.set(task.taskId, {
+      allowedReadRoots: permissionRoots.readRoots,
+      allowedWriteRoots: permissionRoots.writeRoots,
+      providerBridge: reviveOptions.providerBridge,
+      onUpdate: reviveOptions.onUpdate,
+    });
+    this.persist(task);
+    if (previousScratchRoot && previousScratchRoot !== revivedScratchRoot) {
+      try {
+        removeTaskScratchRoot(previousScratchRoot);
+      } catch {
+        // Stale scratch cleanup is best effort; the new root is already persisted.
+      }
+    }
+    this.queue.push(task.taskId);
+
+    const result = new Promise<TaskResult>((resolveResult) => {
+      this.waiters.set(task.taskId, { resolve: resolveResult });
+    });
+    const abortHandler = () => {
+      void this.cancel(task.taskId, "revive cancelled by parent tool");
+    };
+    if (signal.aborted) abortHandler();
+    else signal.addEventListener("abort", abortHandler, { once: true });
+
+    void this.pump().catch((error) => {
+      this.failQueuedTasks(error instanceof Error ? error.message : String(error));
+    });
+
+    const completed = await result;
+    signal.removeEventListener("abort", abortHandler);
+    return completed;
+  }
+
   async cancel(taskId: string, reason = "cancelled by user"): Promise<boolean> {
     const task = this.records.get(taskId);
     if (!task) return false;
-    if (task.status === "completed" || task.status === "failed" || task.status === "cancelled") return false;
+    if (task.status === "completed" || task.status === "failed" || task.status === "cancelled" || task.status === "orphaned") return false;
 
     const queuedIndex = this.queue.indexOf(taskId);
     if (queuedIndex >= 0) this.queue.splice(queuedIndex, 1);
     this.taskOptions.delete(taskId);
+    this.followUpChannels.delete(taskId);
     const controller = this.active.get(taskId);
     task.status = "cancelled";
     task.error = reason;
     task.currentPhase = "cancelled";
     task.finishedAt = new Date().toISOString();
     task.updatedAt = task.finishedAt;
+    task.pendingRevive = undefined;
     task.finalReport = cancellationReport(task, reason);
     this.writeReportArtifact(task, task.finalReport);
-    this.scheduleScratchCleanup(task);
-    if (controller) controller.abort();
-    else if (task.pid) terminatePid(task.pid);
+    if (controller) {
+      controller.abort();
+    } else {
+      if (task.pid) terminatePid(task.pid);
+      this.scheduleScratchCleanup(task);
+    }
     this.persist(task);
 
     if (!controller) this.resolveWaiter(task, this.resultFor(task));
@@ -250,11 +495,12 @@ export class TaskManager {
     for (const task of this.list()) {
       const owned = [task.childSessionPath, ...task.attempts.map((attempt) => attempt.sessionPath)].filter(Boolean) as string[];
       if (owned.some((path) => targets.has(normalizeSessionPath(path))) && !this.active.has(task.taskId)) {
-        if (task.reportPath) {
+        const reportPaths = [task.reportPath, ...task.attempts.map((attempt) => attempt.reportPath)].filter(Boolean) as string[];
+        for (const reportPath of reportPaths) {
           try {
-            unlinkSync(task.reportPath);
+            unlinkSync(reportPath);
           } catch {
-            // The session may still be recoverable even when its report is gone.
+            // The session may still be recoverable even when a report is gone.
           }
         }
         if (task.scratchRoot) {
@@ -264,6 +510,7 @@ export class TaskManager {
             // Scratch cleanup is best effort; the persisted task is still removable.
           }
         }
+        this.followUpChannels.delete(task.taskId);
         this.records.delete(task.taskId);
         this.options.store.remove(task.taskId);
       }
@@ -273,13 +520,19 @@ export class TaskManager {
 
   private initializePersistedRecords(): void {
     for (const task of this.records.values()) {
-      if (task.reconciled !== undefined) continue;
-      // Before Job Board existed, terminal synchronous calls normally returned
-      // their report immediately. Preserve that behavior without flooding the
-      // new board; orphaned work is the exception because no report was returned.
-      task.reconciled = task.status !== "orphaned" && !isTaskActive(task.status);
-      task.reconciledAt = task.reconciled ? task.finishedAt ?? task.updatedAt : undefined;
-      this.options.store.upsert(task);
+      let changed = false;
+      if (!task.followUps) { task.followUps = []; changed = true; }
+      if (task.reviveCount === undefined) { task.reviveCount = 0; changed = true; }
+      if (!task.reviveHistory) { task.reviveHistory = []; changed = true; }
+      if (task.reconciled === undefined) {
+        // Before Job Board existed, terminal synchronous calls normally returned
+        // their report immediately. Preserve that behavior without flooding the
+        // new board; orphaned work is the exception because no report was returned.
+        task.reconciled = task.status !== "orphaned" && !isTaskActive(task.status);
+        task.reconciledAt = task.reconciled ? task.finishedAt ?? task.updatedAt : undefined;
+        changed = true;
+      }
+      if (changed) this.options.store.upsert(task);
     }
   }
 
@@ -300,6 +553,15 @@ export class TaskManager {
     if (task.objectiveHash && task.duplicateKey) {
       return { objectiveHash: task.objectiveHash, duplicateKey: task.duplicateKey };
     }
+    const roots = this.permissionRootsForTask(task);
+    return makeDuplicateFingerprint(task.role, task.prompt, roots.workspaceRoot, roots.readRoots, roots.writeRoots);
+  }
+
+  private permissionRootsForTask(task: TaskRecord): {
+    workspaceRoot: string;
+    readRoots: string[];
+    writeRoots: string[];
+  } {
     const workspaceRoot = task.workspaceRoot
       ? resolveAccessRoot(task.workspaceRoot, task.parentCwd)
       : resolveAccessRoot(task.parentCwd, task.parentCwd, "current working directory");
@@ -313,7 +575,7 @@ export class TaskManager {
         task.scratchRoot,
       )
       : [];
-    return makeDuplicateFingerprint(task.role, task.prompt, workspaceRoot, readRoots, writeRoots);
+    return { workspaceRoot, readRoots: stableRoots(readRoots), writeRoots: stableRoots(writeRoots) };
   }
 
   private findUnreconciledDuplicate(fingerprint: DuplicateFingerprint): TaskRecord | undefined {
@@ -366,6 +628,9 @@ export class TaskManager {
       duplicateKey: fingerprint.duplicateKey,
       duplicateOverride: request.allowDuplicate === true ? true : undefined,
       reconciled: false,
+      followUps: [],
+      reviveCount: 0,
+      reviveHistory: [],
       scratchRoot: createTaskScratchRoot(taskId),
     };
   }
@@ -382,7 +647,8 @@ export class TaskManager {
         const controller = new AbortController();
         this.active.set(taskId, controller);
         const submitOptions = this.taskOptions.get(taskId) ?? {};
-        void this.runTask(task, controller.signal, submitOptions)
+        const pendingRevive = task.pendingRevive ? { ...task.pendingRevive } : undefined;
+        void this.runTask(task, controller.signal, submitOptions, pendingRevive)
           .catch((error) => this.markUnexpectedFailure(task, error))
           .finally(() => {
             this.active.delete(taskId);
@@ -396,22 +662,38 @@ export class TaskManager {
     }
   }
 
-  private async runTask(task: TaskRecord, signal: AbortSignal, submitOptions: SubmitOptions): Promise<void> {
-    const scratchRoot = createTaskScratchRoot(task.taskId);
+  private async runTask(
+    task: TaskRecord,
+    signal: AbortSignal,
+    submitOptions: SubmitOptions,
+    pendingRevive?: PendingRevive,
+  ): Promise<void> {
+    const scratchRoot = task.scratchRoot ?? createTaskScratchRoot(task.taskId);
     task.scratchRoot = scratchRoot;
+    const isRevive = Boolean(pendingRevive);
+    const maxRunAttempts = isRevive ? 1 : MAX_ATTEMPTS;
+    let runAttempt = 0;
     let lastTransientPersistAt = 0;
-    while (task.attemptNumber < MAX_ATTEMPTS && task.status !== "cancelled") {
+
+    while (runAttempt < maxRunAttempts && task.status !== "cancelled") {
+      runAttempt += 1;
       task.attemptNumber += 1;
       const attempt: AttemptRecord = {
         attemptId: createAttemptId(),
-        sessionId: randomUUID(),
+        sessionId: pendingRevive?.sessionId ?? randomUUID(),
         status: "starting",
+        resumed: isRevive || undefined,
+        resumedFromAttemptId: pendingRevive?.sourceAttemptId,
       };
+      this.followUpChannels.delete(task.taskId);
       task.attempts.push(attempt);
+      if (pendingRevive) task.pendingRevive = undefined;
       task.childSessionId = attempt.sessionId;
       task.status = "starting";
       task.startedAt ??= new Date().toISOString();
-      task.currentPhase = `starting attempt ${task.attemptNumber}/${MAX_ATTEMPTS}`;
+      task.currentPhase = isRevive
+        ? `starting revived attempt ${task.attemptNumber}`
+        : `starting automatic attempt ${runAttempt}/${MAX_ATTEMPTS}`;
       task.updatedAt = new Date().toISOString();
       this.persist(task);
       this.emitProgress(task, { phase: task.currentPhase }, submitOptions);
@@ -434,15 +716,26 @@ export class TaskManager {
       task.readRoots = allowedReadRoots;
       task.writeRoots = task.role === "fixer" ? allowedRoots : undefined;
       const childName = makeChildSessionName(task.role, task.taskTitle, attempt.sessionId);
-      task.childPrompt = makeChildPrompt(task.role, task.prompt, allowedRoots, allowedReadRoots, scratchRoot);
-      task.systemSnapshot = makeSystemSnapshot(task.childPrompt ?? "", [
+      task.childPrompt = pendingRevive
+        ? makeRevivePrompt(
+          task.role,
+          task.prompt,
+          pendingRevive.reason,
+          pendingRevive.message,
+          allowedRoots,
+          allowedReadRoots,
+          scratchRoot,
+        )
+        : makeChildPrompt(task.role, task.prompt, allowedRoots, allowedReadRoots, scratchRoot);
+      task.systemSnapshot = makeSystemSnapshot(task.childPrompt, [
         ...CHILD_CONTEXT_SOURCES,
+        ...(pendingRevive ? ["pi-sigma:revive-envelope"] : []),
         ...(submitOptions.providerBridge ? ["pi-sigma:provider-bridge"] : []),
       ]);
       attempt.status = "running";
       attempt.startedAt = new Date().toISOString();
       task.status = "running";
-      task.currentPhase = "child is working";
+      task.currentPhase = isRevive ? "revived child is working" : "child is working";
       task.updatedAt = new Date().toISOString();
       this.persist(task);
       this.emitProgress(task, { phase: task.currentPhase }, submitOptions);
@@ -453,7 +746,7 @@ export class TaskManager {
         name: childName,
         cwd: task.parentCwd,
         parentSessionPath: task.parentSessionPath,
-        sessionDir: this.options.sessionDir,
+        sessionDir: pendingRevive?.sessionPath ? dirname(pendingRevive.sessionPath) : this.options.sessionDir,
         sessionId: attempt.sessionId,
         model: task.model,
         providerBridge: submitOptions.providerBridge,
@@ -480,8 +773,6 @@ export class TaskManager {
           if (update.activityAt) task.lastActivityAt = update.activityAt;
           const now = Date.now();
           task.updatedAt = new Date(now).toISOString();
-          // Token-stream and heartbeat updates keep /live current without
-          // synchronously rewriting the complete ledger for every delta.
           if (!update.transient || now - lastTransientPersistAt >= 10_000) {
             this.persist(task);
             if (update.transient) lastTransientPersistAt = now;
@@ -490,29 +781,57 @@ export class TaskManager {
           }
           this.emitProgress(task, update, submitOptions);
         },
+        onFollowUpReady: (send) => {
+          const latestAttempt = task.attempts.at(-1);
+          if (latestAttempt?.attemptId !== attempt.attemptId || task.status !== "running") return;
+          this.followUpChannels.set(task.taskId, { attemptId: attempt.attemptId, send });
+          task.currentPhase = `${isRevive ? "revived child" : "child"} is working; follow-up channel ready`;
+          task.updatedAt = new Date().toISOString();
+          this.persist(task);
+        },
+        onFollowUpAcknowledged: (requestId, ackedAt) => {
+          const followUp = task.followUps?.find((record) => record.requestId === requestId);
+          if (!followUp) return;
+          followUp.ackedAt = ackedAt;
+          followUp.warning = undefined;
+          followUp.error = undefined;
+          task.updatedAt = ackedAt;
+          this.persist(task);
+        },
+        onFollowUpClosed: () => {
+          const channel = this.followUpChannels.get(task.taskId);
+          if (channel?.attemptId === attempt.attemptId) this.followUpChannels.delete(task.taskId);
+        },
       });
 
-      attempt.sessionPath = result.sessionPath;
-      task.childSessionPath = result.sessionPath;
+      const activeChannel = this.followUpChannels.get(task.taskId);
+      if (activeChannel?.attemptId === attempt.attemptId) this.followUpChannels.delete(task.taskId);
+      attempt.sessionPath = result.sessionPath ?? attempt.sessionPath;
+      task.childSessionPath = result.sessionPath ?? task.childSessionPath;
       task.pid = undefined;
       attempt.finishedAt = result.finishedAt;
       attempt.exitCode = result.exitCode;
       attempt.failureKind = result.failureKind;
       attempt.retryable = result.retryable;
       attempt.report = result.report || undefined;
+      if (result.report.trim()) this.writeAttemptReportArtifact(task, attempt, result.report);
       if (result.securityWarnings?.length) {
         attempt.securityWarnings = [...result.securityWarnings];
         task.securityWarnings = uniqueStrings([...(task.securityWarnings ?? []), ...result.securityWarnings]);
       }
+
       if (result.cancelled || signal.aborted || (task.status as string) === "cancelled") {
         attempt.status = "cancelled";
         task.status = "cancelled";
-        task.error = result.error ?? "cancelled";
+        task.error = result.error ?? task.error ?? "cancelled";
         task.partialReport = result.report || undefined;
-        task.finalReport = result.report || task.finalReport || cancellationReport(task, result.error);
+        const report = result.report || cancellationReport(task, result.error ?? task.error);
+        task.finalReport = report;
+        task.pendingRevive = undefined;
         task.finishedAt = result.finishedAt;
         task.currentPhase = "cancelled";
-        this.writeReportArtifact(task, result.report || cancellationReport(task, result.error));
+        if (!attempt.reportPath) this.writeAttemptReportArtifact(task, attempt, report);
+        this.writeReportArtifact(task, report);
         this.scheduleScratchCleanup(task);
         this.persist(task);
         this.resolveWaiter(task, this.resultFor(task));
@@ -522,7 +841,10 @@ export class TaskManager {
       if (!result.infraFailure && result.report.trim()) {
         attempt.status = "completed";
         task.status = "completed";
+        task.error = undefined;
+        task.partialReport = undefined;
         task.finalReport = result.report;
+        task.pendingRevive = undefined;
         task.finishedAt = result.finishedAt;
         task.currentPhase = "completed";
         this.writeReportArtifact(task, result.report);
@@ -536,32 +858,48 @@ export class TaskManager {
       attempt.error = result.error ?? (result.stderr || `child exited with code ${result.exitCode}`);
       task.error = attempt.error;
       task.partialReport = result.report || task.partialReport;
-      const canRetry = result.infraFailure
+      const canRetry = !isRevive
+        && result.infraFailure
         && result.retryable
-        && task.attemptNumber < MAX_ATTEMPTS
+        && runAttempt < maxRunAttempts
         && !signal.aborted;
       if (canRetry) {
         task.status = "retrying";
-        task.currentPhase = `retryable ${result.failureKind ?? "infrastructure"} failure; starting a new sibling (${task.attemptNumber + 1}/${MAX_ATTEMPTS})`;
+        task.currentPhase = `retryable ${result.failureKind ?? "infrastructure"} failure; starting a new sibling (${runAttempt + 1}/${MAX_ATTEMPTS})`;
         task.updatedAt = new Date().toISOString();
         this.persist(task);
         this.emitProgress(task, { phase: task.currentPhase }, submitOptions);
-        await delay(retryDelay(task.attemptNumber), signal);
+        await delay(retryDelay(runAttempt), signal);
         continue;
       }
 
-      // Only explicit user/parent aborts are "cancelled". Timeouts, rejected
-      // prompts, exhausted startup retries, and post-accept failures are
-      // terminal failures and must not be silently multiplied by retries.
       task.status = "failed";
+      task.pendingRevive = undefined;
       task.finishedAt = result.finishedAt;
       task.currentPhase = result.failureKind ? `failed: ${result.failureKind}` : "failed";
       task.finalReport = failureReport(task);
+      if (!attempt.reportPath) this.writeAttemptReportArtifact(task, attempt, task.finalReport);
       this.writeReportArtifact(task, task.finalReport);
       this.scheduleScratchCleanup(task);
       this.persist(task);
       this.resolveWaiter(task, this.resultFor(task));
       return;
+    }
+
+    // Cancellation can arrive during the backoff between automatic attempts,
+    // when no child runner exists to produce the usual cancelled result.
+    if (task.status === "cancelled" || signal.aborted) {
+      task.status = "cancelled";
+      task.pendingRevive = undefined;
+      task.error ??= "cancelled";
+      task.finishedAt ??= new Date().toISOString();
+      task.updatedAt = new Date().toISOString();
+      task.currentPhase = "cancelled";
+      task.finalReport ??= cancellationReport(task, task.error);
+      this.writeReportArtifact(task, task.finalReport);
+      this.scheduleScratchCleanup(task);
+      this.persist(task);
+      this.resolveWaiter(task, this.resultFor(task));
     }
   }
 
@@ -574,6 +912,8 @@ export class TaskManager {
       this.resolveWaiter(task, this.resultFor(task));
       return;
     }
+    this.followUpChannels.delete(task.taskId);
+    task.pendingRevive = undefined;
     task.status = "failed";
     task.error = message;
     task.finishedAt = new Date().toISOString();
@@ -589,6 +929,8 @@ export class TaskManager {
     for (const task of this.records.values()) {
       if (task.status === "queued") this.queue.push(task.taskId);
       else if ((task.status === "starting" || task.status === "running" || task.status === "retrying") && !isPidAlive(task.pid)) {
+        this.followUpChannels.delete(task.taskId);
+        task.pendingRevive = undefined;
         task.status = "orphaned";
         task.error = "Pi Sigma was restarted before this task reached a terminal state";
         task.currentPhase = "orphaned";
@@ -623,6 +965,11 @@ export class TaskManager {
   }
 
   private resolveWaiter(task: TaskRecord, result: TaskResult): void {
+    if (isTaskTerminal(task.status)) {
+      this.active.delete(task.taskId);
+      this.taskOptions.delete(task.taskId);
+      this.followUpChannels.delete(task.taskId);
+    }
     const waiter = this.waiters.get(task.taskId);
     if (!waiter) return;
     this.waiters.delete(task.taskId);
@@ -635,11 +982,19 @@ export class TaskManager {
     task.reportPath = reportPath;
   }
 
+  private writeAttemptReportArtifact(task: TaskRecord, attempt: AttemptRecord, report: string): void {
+    const reportPath = join(this.options.store.dir, "reports", task.taskId, `${attempt.attemptId}.md`);
+    writeTextAtomically(reportPath, report.endsWith("\n") ? report : `${report}\n`);
+    attempt.reportPath = reportPath;
+  }
+
   private failQueuedTasks(message: string): void {
     for (const taskId of this.queue.splice(0)) {
       const task = this.records.get(taskId);
       if (!task) continue;
       this.taskOptions.delete(taskId);
+      this.followUpChannels.delete(taskId);
+      task.pendingRevive = undefined;
       task.status = "failed";
       task.error = message;
       task.finishedAt = new Date().toISOString();
@@ -655,12 +1010,19 @@ export class TaskManager {
   private scheduleScratchCleanup(task: TaskRecord): void {
     if (!task.scratchRoot || task.scratchExpiresAt) return;
     const expiresAt = Date.now() + SIGMA_SCRATCH_TTL_MS;
-    task.scratchExpiresAt = new Date(expiresAt).toISOString();
+    const scheduledExpiry = new Date(expiresAt).toISOString();
+    const scheduledScratchRoot = task.scratchRoot;
+    task.scratchExpiresAt = scheduledExpiry;
     const timer = setTimeout(() => {
       const current = this.records.get(task.taskId);
-      if (!current || isTaskActive(current.status) || current.scratchExpiresAt !== task.scratchExpiresAt) return;
+      if (
+        !current
+        || isTaskActive(current.status)
+        || current.scratchExpiresAt !== scheduledExpiry
+        || current.scratchRoot !== scheduledScratchRoot
+      ) return;
       try {
-        removeTaskScratchRoot(current.scratchRoot!);
+        removeTaskScratchRoot(scheduledScratchRoot);
       } catch {
         // A later manager startup can retry cleanup from the persisted record.
       }
@@ -787,18 +1149,25 @@ function failureReport(task: TaskRecord): string {
     const classification = attempt.failureKind
       ? `${attempt.failureKind}; retryable=${attempt.retryable === true ? "yes" : "no"}`
       : `unclassified; retryable=${attempt.retryable === true ? "yes" : "no"}`;
-    return `${index + 1}. attempt \`${attempt.attemptId}\` / session \`${attempt.sessionId}\` [${classification}]: ${error}`;
+    const lineage = attempt.resumed ? `; revived from ${attempt.resumedFromAttemptId ?? "unknown attempt"}` : "";
+    return `${index + 1}. attempt \`${attempt.attemptId}\` / session \`${attempt.sessionId}\` [${classification}${lineage}]: ${error}`;
   });
+  const unackedFollowUps = (task.followUps ?? []).filter((followUp) => !followUp.ackedAt);
+  const hasPreservedSession = [task.childSessionPath, ...task.attempts.map((attempt) => attempt.sessionPath)]
+    .some((path) => Boolean(path && existsSync(path)));
   return [
     "# Pi Sigma task report",
     "",
     "## Conclusion",
     "",
-    `Task \`${task.taskId}\` failed after ${task.attempts.length} attempt(s).`,
+    `Task \`${task.taskId}\` failed after ${task.attempts.length} attempt(s), including ${task.reviveCount ?? 0} revive attempt(s).`,
     "",
     "## Evidence / sources",
     "",
     ...(attempts.length > 0 ? attempts.map((line) => `- ${line}`) : ["- No child attempt record was produced."]),
+    ...(unackedFollowUps.length > 0
+      ? unackedFollowUps.map((followUp) => `- Unacknowledged parent follow-up \`${followUp.followUpId}\` sent to attempt \`${followUp.attemptId}\`: ${followUp.warning ?? followUp.error ?? followUp.message}`)
+      : ["- All recorded parent follow-ups were acknowledged, or no follow-up was sent."]),
     "",
     "## Findings or implementation details",
     "",
@@ -806,15 +1175,21 @@ function failureReport(task: TaskRecord): string {
     `Task: ${task.taskTitle}`,
     `Wall timeout: ${task.timeoutSeconds}s`,
     `Idle timeout: ${task.idleTimeoutSeconds ?? Math.min(120, task.timeoutSeconds)}s`,
+    `Follow-ups: ${task.followUps?.length ?? 0} total; ${unackedFollowUps.length} unacknowledged`,
     task.lastActivityAt ? `Last RPC activity: ${task.lastActivityAt}` : "Last RPC activity: none recorded",
     "",
     "## Uncertainty and risks",
     "",
-    "The child did not return a complete report. A timeout or post-accept failure is terminal and is not automatically retried because doing so can duplicate cost and work.",
+    "The child did not return a complete report. A timeout or post-accept failure is terminal; automatic siblings are bounded, and a revived attempt is never multiplied by automatic retry.",
     "",
     "## Next steps",
     "",
-    "Inspect the preserved attempt metadata and child sessions with subagent_status, /tasks, or /live before retrying manually.",
+    "Inspect the preserved attempt metadata and child sessions with subagent_status, /tasks, or /live before continuing.",
+    hasPreservedSession && (task.reviveCount ?? 0) < MAX_REVIVES
+      ? "If the failure or cancellation cause is now understood, use subagent_revive to continue the preserved child session without changing role or permissions."
+      : (task.reviveCount ?? 0) >= MAX_REVIVES
+        ? `The task has reached its revive limit (${MAX_REVIVES}); dispatch materially revised work as a new task.`
+        : "No preserved child session is available; dispatch materially revised work as a new task.",
     "Re-dispatch rules: an identical unreconciled re-dispatch will be suppressed by the duplicate guard. Adjust the task scope, evidence, role, or permissions before retrying; use allowDuplicate only when an external failure has been fixed and a clean rerun is intentional.",
     "",
   ].join("\n");
@@ -834,6 +1209,9 @@ function duplicateSuppressedReport(task: TaskRecord, report: string): string {
 }
 
 function cancellationReport(task: TaskRecord, reason?: string): string {
+  const unackedFollowUps = (task.followUps ?? []).filter((followUp) => !followUp.ackedAt);
+  const preservedSessionPath = [task.childSessionPath, ...task.attempts.map((attempt) => attempt.sessionPath)]
+    .find((path): path is string => Boolean(path && existsSync(path)));
   return [
     "# Pi Sigma task report",
     "",
@@ -846,10 +1224,25 @@ function cancellationReport(task: TaskRecord, reason?: string): string {
     `- Role: ${task.role}`,
     `- Task: ${task.taskTitle}`,
     `- Attempts started: ${task.attempts.length}`,
+    preservedSessionPath ? `- Preserved child session: ${preservedSessionPath}` : "- No persisted child session artifact is currently available.",
+    `- Follow-ups: ${task.followUps?.length ?? 0} total; ${unackedFollowUps.length} unacknowledged`,
+    ...unackedFollowUps.map((followUp) => `- Unacknowledged follow-up \`${followUp.followUpId}\` for attempt \`${followUp.attemptId}\`: ${followUp.warning ?? followUp.error ?? followUp.message}`),
     "",
     "## Findings or implementation details",
     "",
-    "Any child transcript and partial output remain available for inspection.",
+    "The child transcript, prior attempt reports, and partial output remain available for inspection.",
+    "",
+    "## Uncertainty and risks",
+    "",
+    "An unacknowledged follow-up may not have been incorporated before cancellation.",
+    "",
+    "## Next steps",
+    "",
+    preservedSessionPath && (task.reviveCount ?? 0) < MAX_REVIVES
+      ? "Use subagent_revive only when there is a concrete reason the preserved child session can now continue."
+      : (task.reviveCount ?? 0) >= MAX_REVIVES
+        ? `The task has reached its revive limit (${MAX_REVIVES}); dispatch materially revised work as a new task.`
+        : "No preserved child session is available; dispatch materially revised work as a new task.",
     "",
   ].join("\n");
 }

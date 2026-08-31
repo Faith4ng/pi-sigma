@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -360,6 +360,407 @@ test("terminal failure report explains duplicate-safe re-dispatch", async () => 
     assert.match(result.report, /identical unreconciled re-dispatch will be suppressed/);
     assert.match(result.report, /use allowDuplicate only when an external failure has been fixed/);
   } finally {
+    cleanup(harness);
+  }
+});
+
+test("running task accepts, persists, and acknowledges parent follow-ups", async () => {
+  const harness = createHarness();
+  let release: (() => void) | undefined;
+  let ready: (() => void) | undefined;
+  const finishGate = new Promise<void>((resolve) => { release = resolve; });
+  const readyGate = new Promise<void>((resolve) => { ready = resolve; });
+  const received: string[] = [];
+  harness.manager = new TaskManager({
+    parentSessionPath: harness.parentSessionPath,
+    parentCwd: harness.workspace,
+    sessionDir: harness.sessionDir,
+    store: harness.store as never,
+    runChild: async (options: ChildRunOptions): Promise<ChildRunResult> => {
+      options.onFollowUpReady?.(async (message) => {
+        received.push(message);
+        if (message.includes("without ack")) {
+          return { requestId: "follow-up-2", queued: true, warning: "ack timeout" };
+        }
+        return {
+          requestId: "follow-up-1",
+          queued: true,
+          ackedAt: new Date().toISOString(),
+        };
+      });
+      ready?.();
+      await finishGate;
+      options.onFollowUpClosed?.();
+      const now = new Date().toISOString();
+      return {
+        sessionId: options.sessionId,
+        report: "follow-ups incorporated",
+        stderr: "",
+        exitCode: 0,
+        cancelled: false,
+        infraFailure: false,
+        retryable: false,
+        promptAccepted: true,
+        startedAt: now,
+        finishedAt: now,
+      };
+    },
+  });
+
+  let pending: Promise<unknown> | undefined;
+  try {
+    pending = harness.manager.submit(request(harness), new AbortController().signal);
+    await readyGate;
+    const taskId = harness.manager.list()[0].taskId;
+    const acknowledged = await harness.manager.sendMessage(taskId.slice(0, 8), "  Use the corrected path.  ");
+    const unacknowledged = await harness.manager.sendMessage(taskId, "Continue without ack");
+
+    assert.equal(acknowledged.queued, true);
+    assert.ok(acknowledged.ackedAt);
+    assert.equal(unacknowledged.warning, "ack timeout");
+    assert.deepEqual(received, ["Use the corrected path.", "Continue without ack"]);
+    const task = harness.manager.get(taskId)!;
+    assert.equal(task.followUps?.length, 2);
+    assert.equal(task.followUps?.[0].attemptId, acknowledged.deliveredToAttempt);
+    assert.equal(task.followUps?.[0].requestId, "follow-up-1");
+    assert.equal(task.followUps?.[1].warning, "ack timeout");
+    assert.equal(harness.manager.status(taskId).followUps, 2);
+    assert.equal(harness.manager.status(taskId).unackedFollowUps, 1);
+
+    release?.();
+    await pending;
+    await assert.rejects(
+      harness.manager.sendMessage(taskId, "too late"),
+      /is completed/,
+    );
+  } finally {
+    release?.();
+    await pending?.catch(() => undefined);
+    cleanup(harness);
+  }
+});
+
+test("running task without a ready RPC channel rejects follow-up clearly", async () => {
+  const harness = createHarness();
+  let release: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  harness.manager = new TaskManager({
+    parentSessionPath: harness.parentSessionPath,
+    parentCwd: harness.workspace,
+    sessionDir: harness.sessionDir,
+    store: harness.store as never,
+    runChild: async (options: ChildRunOptions): Promise<ChildRunResult> => {
+      await gate;
+      const now = new Date().toISOString();
+      return {
+        sessionId: options.sessionId,
+        report: "done",
+        stderr: "",
+        exitCode: 0,
+        cancelled: false,
+        infraFailure: false,
+        retryable: false,
+        promptAccepted: true,
+        startedAt: now,
+        finishedAt: now,
+      };
+    },
+  });
+
+  let pending: Promise<unknown> | undefined;
+  try {
+    pending = harness.manager.submit(request(harness), new AbortController().signal);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const task = harness.manager.list()[0];
+    assert.equal(task.status, "running");
+    await assert.rejects(
+      harness.manager.sendMessage(task.taskId, "correction"),
+      /no active child follow-up channel/,
+    );
+  } finally {
+    release?.();
+    await pending?.catch(() => undefined);
+    cleanup(harness);
+  }
+});
+
+test("failed task revives the same child session and preserves prior attempt artifacts", async () => {
+  const harness = createHarness();
+  const childSessionPath = join(harness.sessionDir, "preserved-child.jsonl");
+  mkdirSync(harness.sessionDir, { recursive: true });
+  writeFileSync(childSessionPath, "{}\n", "utf8");
+  const sessionIds: string[] = [];
+  const childPrompts: string[] = [];
+  const readRoots: string[][] = [];
+  let calls = 0;
+  harness.manager = new TaskManager({
+    parentSessionPath: harness.parentSessionPath,
+    parentCwd: harness.workspace,
+    sessionDir: harness.sessionDir,
+    store: harness.store as never,
+    runChild: async (options: ChildRunOptions): Promise<ChildRunResult> => {
+      calls += 1;
+      sessionIds.push(options.sessionId);
+      childPrompts.push(options.childPrompt ?? "");
+      readRoots.push([...(options.allowedReadRoots ?? [])]);
+      options.onStarted?.(1234, childSessionPath);
+      const now = new Date().toISOString();
+      if (calls === 1) {
+        return {
+          sessionId: options.sessionId,
+          sessionPath: childSessionPath,
+          report: "partial source report",
+          stderr: "child exceeded wall clock",
+          exitCode: 124,
+          cancelled: false,
+          infraFailure: true,
+          retryable: false,
+          failureKind: "wall_timeout",
+          promptAccepted: true,
+          error: "child exceeded wall clock",
+          startedAt: now,
+          finishedAt: now,
+        };
+      }
+      return {
+        sessionId: options.sessionId,
+        sessionPath: childSessionPath,
+        report: "revived complete report",
+        stderr: "",
+        exitCode: 0,
+        cancelled: false,
+        infraFailure: false,
+        retryable: false,
+        promptAccepted: true,
+        startedAt: now,
+        finishedAt: now,
+      };
+    },
+  });
+
+  try {
+    const failed = await harness.manager.submit(request(harness, "Inspect preserved state"), new AbortController().signal);
+    assert.equal(failed.task.status, "failed");
+    const sourceAttemptId = failed.task.attempts[0].attemptId;
+    const sourceReportPath = failed.task.attempts[0].reportPath;
+    assert.ok(sourceReportPath && existsSync(sourceReportPath));
+    assert.equal(readFileSync(sourceReportPath, "utf8").trim(), "partial source report");
+
+    const revived = await harness.manager.revive({
+      taskId: failed.task.taskId.slice(0, 8),
+      message: "Resume using the preserved evidence",
+    }, new AbortController().signal);
+
+    assert.equal(revived.task.taskId, failed.task.taskId);
+    assert.equal(revived.task.status, "completed");
+    assert.equal(revived.report, "revived complete report");
+    assert.deepEqual(sessionIds, [sessionIds[0], sessionIds[0]]);
+    assert.equal(revived.task.attemptNumber, 2);
+    assert.equal(revived.task.reviveCount, 1);
+    assert.equal(revived.task.attempts[1].resumed, true);
+    assert.equal(revived.task.attempts[1].resumedFromAttemptId, sourceAttemptId);
+    assert.equal(revived.task.revivedFrom?.attemptId, sourceAttemptId);
+    assert.equal(revived.task.reviveHistory?.[0].message, "Resume using the preserved evidence");
+    assert.ok(sourceReportPath && existsSync(sourceReportPath));
+    assert.equal(readFileSync(sourceReportPath, "utf8").trim(), "partial source report");
+    assert.match(childPrompts[1], /\[Pi Sigma revive — resuming your previous session\]/);
+    assert.match(childPrompts[1], /Original task: Inspect preserved state/);
+    assert.match(childPrompts[1], /Continue with: Resume using the preserved evidence/);
+    const withoutScratch = (roots: string[]) => roots.filter((root) => !root.includes("/pi-sigma/"));
+    assert.deepEqual(withoutScratch(readRoots[1]).sort(), withoutScratch(readRoots[0]).sort());
+    await assert.rejects(
+      harness.manager.revive({ taskId: revived.task.taskId, message: "continue again" }, new AbortController().signal),
+      /completed successfully/,
+    );
+  } finally {
+    cleanup(harness);
+  }
+});
+
+test("revive attempts are bounded and do not trigger automatic sibling retries", async () => {
+  const harness = createHarness();
+  const childSessionPath = join(harness.sessionDir, "bounded-revive.jsonl");
+  mkdirSync(harness.sessionDir, { recursive: true });
+  writeFileSync(childSessionPath, "{}\n", "utf8");
+  let calls = 0;
+  harness.manager = new TaskManager({
+    parentSessionPath: harness.parentSessionPath,
+    parentCwd: harness.workspace,
+    sessionDir: harness.sessionDir,
+    store: harness.store as never,
+    runChild: async (options: ChildRunOptions): Promise<ChildRunResult> => {
+      calls += 1;
+      options.onStarted?.(2000 + calls, childSessionPath);
+      const now = new Date().toISOString();
+      return {
+        sessionId: options.sessionId,
+        sessionPath: childSessionPath,
+        report: "",
+        stderr: "still unavailable",
+        exitCode: 1,
+        cancelled: false,
+        infraFailure: true,
+        retryable: calls > 1,
+        failureKind: "process_error",
+        promptAccepted: true,
+        error: "still unavailable",
+        startedAt: now,
+        finishedAt: now,
+      };
+    },
+  });
+
+  try {
+    let result = await harness.manager.submit(request(harness, "Bounded revive"), new AbortController().signal);
+    const originalSessionId = result.task.childSessionId;
+    for (let index = 1; index <= 3; index += 1) {
+      result = await harness.manager.revive({
+        taskId: result.task.taskId,
+        message: `revive ${index}`,
+      }, new AbortController().signal);
+      assert.equal(result.task.status, "failed");
+      assert.equal(calls, index + 1, "a revive failure must not spawn an automatic sibling");
+      assert.equal(result.task.childSessionId, originalSessionId);
+    }
+    assert.equal(result.task.attemptNumber, 4);
+    assert.equal(result.task.attempts.length, 4);
+    assert.equal(result.task.reviveCount, 3);
+    assert.ok(result.task.attempts.slice(1).every((attempt) => attempt.resumed === true));
+    await assert.rejects(
+      harness.manager.revive({ taskId: result.task.taskId, message: "revive 4" }, new AbortController().signal),
+      /reached the revive limit \(3\)/,
+    );
+    assert.equal(calls, 4);
+  } finally {
+    cleanup(harness);
+  }
+});
+
+test("revive rejects a terminal task whose child session artifact is missing", async () => {
+  const harness = createHarness();
+  const missingSessionPath = join(harness.sessionDir, "missing-child.jsonl");
+  harness.manager = new TaskManager({
+    parentSessionPath: harness.parentSessionPath,
+    parentCwd: harness.workspace,
+    sessionDir: harness.sessionDir,
+    store: harness.store as never,
+    runChild: async (options: ChildRunOptions): Promise<ChildRunResult> => {
+      const now = new Date().toISOString();
+      return {
+        sessionId: options.sessionId,
+        sessionPath: missingSessionPath,
+        report: "",
+        stderr: "failed before session persistence",
+        exitCode: 1,
+        cancelled: false,
+        infraFailure: true,
+        retryable: false,
+        failureKind: "startup_timeout",
+        promptAccepted: false,
+        error: "failed before session persistence",
+        startedAt: now,
+        finishedAt: now,
+      };
+    },
+  });
+
+  try {
+    const failed = await harness.manager.submit(request(harness, "Missing session"), new AbortController().signal);
+    assert.equal(failed.task.status, "failed");
+    await assert.rejects(
+      harness.manager.revive({ taskId: failed.task.taskId, message: "continue" }, new AbortController().signal),
+      /no preserved child session to revive/,
+    );
+  } finally {
+    cleanup(harness);
+  }
+});
+
+test("follow-ups stay bound to their attempt and are not replayed on an automatic retry", async () => {
+  const harness = createHarness();
+  let releaseFirst: (() => void) | undefined;
+  let readyFirst: (() => void) | undefined;
+  let enteredRetry: (() => void) | undefined;
+  const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  const readyGate = new Promise<void>((resolve) => { readyFirst = resolve; });
+  const retryGate = new Promise<void>((resolve) => { enteredRetry = resolve; });
+  const messagesByAttempt: string[][] = [];
+  let calls = 0;
+  harness.manager = new TaskManager({
+    parentSessionPath: harness.parentSessionPath,
+    parentCwd: harness.workspace,
+    sessionDir: harness.sessionDir,
+    store: harness.store as never,
+    runChild: async (options: ChildRunOptions): Promise<ChildRunResult> => {
+      const index = calls;
+      calls += 1;
+      messagesByAttempt[index] = [];
+      options.onFollowUpReady?.(async (message) => {
+        messagesByAttempt[index].push(message);
+        return { requestId: `retry-follow-up-${index}`, queued: true, ackedAt: new Date().toISOString() };
+      });
+      if (index === 0) {
+        readyFirst?.();
+        await firstGate;
+      }
+      const now = new Date().toISOString();
+      if (index === 0) {
+        return {
+          sessionId: options.sessionId,
+          report: "",
+          stderr: "temporary startup failure",
+          exitCode: 1,
+          cancelled: false,
+          infraFailure: true,
+          retryable: true,
+          failureKind: "process_error",
+          promptAccepted: false,
+          error: "temporary startup failure",
+          startedAt: now,
+          finishedAt: now,
+        };
+      }
+      return {
+        sessionId: options.sessionId,
+        report: "second attempt complete",
+        stderr: "",
+        exitCode: 0,
+        cancelled: false,
+        infraFailure: false,
+        retryable: false,
+        promptAccepted: true,
+        startedAt: now,
+        finishedAt: now,
+      };
+    },
+  });
+
+  let pending: Promise<Awaited<ReturnType<TaskManager["submit"]>>> | undefined;
+  try {
+    pending = harness.manager.submit(request(harness, "Retry without replay"), new AbortController().signal, {
+      onUpdate: (_task, update) => {
+        if (update.phase.startsWith("retryable ")) enteredRetry?.();
+      },
+    });
+    await readyGate;
+    const taskId = harness.manager.list()[0].taskId;
+    const delivery = await harness.manager.sendMessage(taskId, "only for the first attempt");
+    releaseFirst?.();
+    await retryGate;
+    await assert.rejects(
+      harness.manager.sendMessage(taskId, "do not guess a retry target"),
+      /no active child follow-up channel/,
+    );
+    const completed = await pending;
+    assert.equal(completed.task.status, "completed");
+    assert.equal(calls, 2);
+    assert.deepEqual(messagesByAttempt, [["only for the first attempt"], []]);
+    assert.equal(completed.task.followUps?.length, 1);
+    assert.equal(completed.task.followUps?.[0].attemptId, completed.task.attempts[0].attemptId);
+    assert.equal(delivery.deliveredToAttempt, completed.task.attempts[0].attemptId);
+  } finally {
+    releaseFirst?.();
+    await pending?.catch(() => undefined);
     cleanup(harness);
   }
 });
