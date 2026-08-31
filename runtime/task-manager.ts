@@ -13,7 +13,7 @@ import {
   resolveAuthorizedReadRoots,
   resolveAuthorizedRoots,
 } from "./path-policy.ts";
-import { CHILD_CONTEXT_SOURCES, createAttemptId, findSessionFile, makeChildPrompt, makeChildSessionName, makeRevivePrompt, makeSystemSnapshot, runPiChild } from "./runner.ts";
+import { CHILD_CONTEXT_SOURCES, createAttemptId, findSessionFile, makeChildPrompt, makeChildSessionName, makeContinuationPrompt, makeRevivePrompt, makeSystemSnapshot, runPiChild } from "./runner.ts";
 import type {
   AttemptRecord,
   ChildFollowUpResult,
@@ -21,19 +21,23 @@ import type {
   ChildProviderBridge,
   ChildRunOptions,
   ChildRunResult,
+  CollectItem,
+  CollectResult,
   FollowUpDelivery,
   FollowUpRecord,
   PendingRevive,
   ProgressUpdate,
   ReviveRequest,
+  ReuseConfig,
   SigmaRole,
+  SpawnResult,
   TaskBoard,
   TaskRecord,
   TaskRequest,
   TaskResult,
   TaskStatusView,
 } from "./types.ts";
-import { MAX_ACTIVE_CHILDREN, MAX_ATTEMPTS, MAX_REVIVES } from "./types.ts";
+import { DEFAULT_REUSE_CONFIG, MAX_ACTIVE_CHILDREN, MAX_ATTEMPTS, MAX_REVIVES } from "./types.ts";
 
 interface SubmitOptions {
   allowedReadRoots?: string[];
@@ -54,6 +58,8 @@ interface TaskManagerOptions {
   store: StateStore;
   onChange?: (tasks: readonly TaskRecord[]) => void;
   runChild?: ChildRunner;
+  /** Session reuse pool settings (E6); defaults to DEFAULT_REUSE_CONFIG. */
+  reuse?: ReuseConfig;
 }
 
 type ChildRunner = (options: ChildRunOptions) => Promise<ChildRunResult>;
@@ -84,12 +90,12 @@ export class TaskManager {
   private readonly queue: string[] = [];
   private readonly active = new Map<string, AbortController>();
   private readonly taskOptions = new Map<string, SubmitOptions>();
-  private readonly waiters = new Map<string, Waiter>();
+  private readonly waiters = new Map<string, Waiter[]>();
   private readonly followUpChannels = new Map<string, ActiveFollowUpChannel>();
   private pumping = false;
 
   constructor(options: TaskManagerOptions) {
-    this.options = options;
+    this.options = { reuse: DEFAULT_REUSE_CONFIG, ...options };
     for (const task of options.store.list(options.parentSessionPath)) this.records.set(task.taskId, task);
     this.initializePersistedRecords();
     this.recoverStaleTasks();
@@ -142,6 +148,7 @@ export class TaskManager {
       unackedFollowUps: followUps.filter((followUp) => !followUp.ackedAt).length,
       reviveCount: task.reviveCount ?? 0,
       revivedFrom: task.revivedFrom,
+      reusable: this.isReusable(task),
       reconciled: task.reconciled === true,
       reconciledAt: task.reconciledAt,
       ...(report !== undefined ? { report } : {}),
@@ -183,6 +190,7 @@ export class TaskManager {
           followUps: task.followUps?.length ?? 0,
           unackedFollowUps: task.followUps?.filter((followUp) => !followUp.ackedAt).length ?? 0,
           reviveCount: task.reviveCount ?? 0,
+          reusable: this.isReusable(task),
         })),
     };
   }
@@ -252,11 +260,41 @@ export class TaskManager {
     return this.options.sessionDir;
   }
 
+  /** E6: whether the task is currently eligible for revive/continuation reuse. */
+  reusable(taskId: string): boolean {
+    const task = this.records.get(taskId);
+    return task ? this.isReusable(task) : false;
+  }
+
   async submit(request: TaskRequest, signal: AbortSignal, submitOptions: SubmitOptions = {}): Promise<TaskResult> {
+    const spawned = this.spawn(request, submitOptions);
+    if (spawned.duplicateSuppressed) return this.duplicateResult(spawned.task);
+
+    const abortHandler = () => {
+      void this.cancel(spawned.task.taskId, "cancelled by parent tool");
+    };
+    if (signal.aborted) abortHandler();
+    else signal.addEventListener("abort", abortHandler, { once: true });
+
+    try {
+      const completed = await this.awaitTerminal(spawned.task.taskId, signal);
+      if (!completed) return this.resultFor(spawned.task);
+      return completed;
+    } finally {
+      signal.removeEventListener("abort", abortHandler);
+    }
+  }
+
+  /**
+   * E4: enqueue a child task and return immediately. The caller can later
+   * block with {@link awaitTerminal} or {@link collect}. Auto-starts the
+   * queue pump; duplicate guard runs before a record is created.
+   */
+  spawn(request: TaskRequest, submitOptions: SubmitOptions = {}): SpawnResult {
     const fingerprint = this.fingerprintForRequest(request, submitOptions);
     if (!request.allowDuplicate) {
       const duplicate = this.findUnreconciledDuplicate(fingerprint);
-      if (duplicate) return this.duplicateResult(duplicate);
+      if (duplicate) return { task: duplicate, duplicateSuppressed: true };
     }
 
     const task = this.createTask(request, fingerprint);
@@ -266,24 +304,96 @@ export class TaskManager {
     this.taskOptions.set(task.taskId, submitOptions);
     this.persist(task);
     this.queue.push(task.taskId);
-
-    const result = new Promise<TaskResult>((resolveResult) => {
-      this.waiters.set(task.taskId, { resolve: resolveResult });
-    });
-
-    const abortHandler = () => {
-      void this.cancel(task.taskId, "cancelled by parent tool");
-    };
-    if (signal.aborted) abortHandler();
-    else signal.addEventListener("abort", abortHandler, { once: true });
-
     void this.pump().catch((error) => {
       this.failQueuedTasks(error instanceof Error ? error.message : String(error));
     });
+    return { task, duplicateSuppressed: false };
+  }
+
+  /**
+   * E4: block until one task reaches a terminal state (or the optional
+   * timeout / abort elapses, in which case the task keeps running and
+   * `undefined` is returned). Multiple waiters may attach to the same task.
+   */
+  async awaitTerminal(taskId: string, signal: AbortSignal, timeoutSeconds?: number): Promise<TaskResult | undefined> {
+    const task = this.records.get(taskId);
+    if (!task) throw new Error(`Pi Sigma task not found: ${taskId}`);
+    if (isTaskTerminal(task.status)) return this.resultFor(task);
+
+    let timer: NodeJS.Timeout | undefined;
+    let abortHandler: (() => void) | undefined;
+    const result = new Promise<TaskResult | undefined>((resolveResult) => {
+      const waiter: Waiter = { resolve: resolveResult };
+      const list = this.waiters.get(taskId) ?? [];
+      list.push(waiter);
+      this.waiters.set(taskId, list);
+
+      const detach = () => {
+        const current = this.waiters.get(taskId);
+        if (!current) return;
+        const index = current.indexOf(waiter);
+        if (index >= 0) current.splice(index, 1);
+        if (current.length === 0) this.waiters.delete(taskId);
+      };
+
+      if (timeoutSeconds !== undefined && Number.isFinite(timeoutSeconds)) {
+        timer = setTimeout(() => {
+          detach();
+          resolveResult(undefined);
+        }, Math.max(1, timeoutSeconds) * 1_000);
+        timer.unref();
+      }
+
+      abortHandler = () => {
+        clearTimeout(timer);
+        detach();
+        resolveResult(undefined);
+      };
+      if (signal.aborted) abortHandler();
+      else signal.addEventListener("abort", abortHandler, { once: true });
+    });
 
     const completed = await result;
-    signal.removeEventListener("abort", abortHandler);
+    if (timer) clearTimeout(timer);
+    if (abortHandler) signal.removeEventListener("abort", abortHandler);
     return completed;
+  }
+
+  /**
+   * E4: wait for the given tasks (or all currently active tasks when
+   * `taskIds` is omitted) to reach terminal states. Timeout or abort returns
+   * an intermediate snapshot; tasks are never cancelled by collection.
+   */
+  async collect(taskIds: readonly string[] | undefined, signal: AbortSignal, options: { timeoutSeconds?: number } = {}): Promise<CollectResult> {
+    const targets = taskIds && taskIds.length > 0
+      ? taskIds.map((id) => this.resolveTask(id)).filter((task): task is TaskRecord => Boolean(task))
+      : this.list().filter((task) => isTaskActive(task.status));
+    const uniqueIds = [...new Set(targets.map((task) => task.taskId))];
+
+    const settled = await Promise.all(uniqueIds.map(async (taskId) => {
+      const outcome = await this.awaitTerminal(taskId, signal, options.timeoutSeconds);
+      return { taskId, outcome };
+    }));
+
+    const items: CollectItem[] = [];
+    const unfinished: string[] = [];
+    for (const { taskId, outcome } of settled) {
+      if (!outcome) {
+        unfinished.push(taskId);
+        continue;
+      }
+      this.reconcile(taskId);
+      items.push({
+        taskId: outcome.task.taskId,
+        status: outcome.task.status,
+        role: outcome.task.role,
+        title: outcome.task.taskTitle,
+        report: outcome.report || undefined,
+        error: outcome.task.error,
+      });
+    }
+    const timedOut = unfinished.length > 0 && !signal.aborted;
+    return { items, unfinished, board: this.board(), timedOut, aborted: signal.aborted };
   }
 
   async revive(
@@ -293,11 +403,9 @@ export class TaskManager {
   ): Promise<TaskResult> {
     const task = this.resolveTask(request.taskId);
     if (!task) throw new Error(`Pi Sigma task not found: ${request.taskId}`);
-    if (task.status === "completed") {
-      throw new Error(`task ${task.taskId} completed successfully; continuation reuse belongs to Phase 3, so dispatch a new task for now`);
-    }
-    if (task.status !== "failed" && task.status !== "cancelled" && task.status !== "orphaned") {
-      throw new Error(`task ${task.taskId} is ${task.status}; only failed, cancelled, or orphaned tasks can be revived`);
+    const isContinuation = task.status === "completed";
+    if (!isContinuation && task.status !== "failed" && task.status !== "cancelled" && task.status !== "orphaned") {
+      throw new Error(`task ${task.taskId} is ${task.status}; only failed, cancelled, orphaned, or completed tasks can be revived or continued`);
     }
     if (this.active.has(task.taskId)) {
       throw new Error(`task ${task.taskId} is still shutting down its previous child process; wait for terminal settlement before reviving`);
@@ -347,11 +455,9 @@ export class TaskManager {
     }
 
     const stoppedStatus = task.status;
-    const stoppedReasonRaw = [
-      stoppedStatus,
-      sourceAttempt.failureKind,
-      task.error,
-    ].filter(Boolean).join(": ");
+    const stoppedReasonRaw = isContinuation
+      ? "completed"
+      : [stoppedStatus, sourceAttempt.failureKind, task.error].filter(Boolean).join(": ");
     const stoppedReason = stoppedReasonRaw.length > 2_000
       ? `${stoppedReasonRaw.slice(0, 1_997)}...`
       : stoppedReasonRaw;
@@ -368,6 +474,8 @@ export class TaskManager {
       reason: stoppedReason,
       message,
       revivedAt,
+      kind: isContinuation ? "continuation" : "revive",
+      previousConclusion: isContinuation && priorReport ? extractConclusion(priorReport) : undefined,
     };
     task.reviveCount = nextReviveCount;
     task.revivedFrom = {
@@ -383,6 +491,7 @@ export class TaskManager {
       sessionPath,
       reason: stoppedReason,
       message,
+      kind: isContinuation ? "continuation" : "revive",
     });
     task.pendingRevive = pendingRevive;
     task.childSessionId = sessionId;
@@ -428,7 +537,9 @@ export class TaskManager {
     this.queue.push(task.taskId);
 
     const result = new Promise<TaskResult>((resolveResult) => {
-      this.waiters.set(task.taskId, { resolve: resolveResult });
+      const reviveWaiters = this.waiters.get(task.taskId) ?? [];
+      reviveWaiters.push({ resolve: resolveResult });
+      this.waiters.set(task.taskId, reviveWaiters);
     });
     const abortHandler = () => {
       void this.cancel(task.taskId, "revive cancelled by parent tool");
@@ -717,19 +828,30 @@ export class TaskManager {
       task.writeRoots = task.role === "fixer" ? allowedRoots : undefined;
       const childName = makeChildSessionName(task.role, task.taskTitle, attempt.sessionId);
       task.childPrompt = pendingRevive
-        ? makeRevivePrompt(
-          task.role,
-          task.prompt,
-          pendingRevive.reason,
-          pendingRevive.message,
-          allowedRoots,
-          allowedReadRoots,
-          scratchRoot,
-        )
+        ? pendingRevive.kind === "continuation"
+          ? makeContinuationPrompt(
+            task.role,
+            task.prompt,
+            pendingRevive.previousConclusion ?? "",
+            pendingRevive.message,
+            allowedRoots,
+            allowedReadRoots,
+            scratchRoot,
+          )
+          : makeRevivePrompt(
+            task.role,
+            task.prompt,
+            pendingRevive.reason,
+            pendingRevive.message,
+            allowedRoots,
+            allowedReadRoots,
+            scratchRoot,
+          )
         : makeChildPrompt(task.role, task.prompt, allowedRoots, allowedReadRoots, scratchRoot);
       task.systemSnapshot = makeSystemSnapshot(task.childPrompt, [
         ...CHILD_CONTEXT_SOURCES,
-        ...(pendingRevive ? ["pi-sigma:revive-envelope"] : []),
+        ...(pendingRevive?.kind === "continuation" ? ["pi-sigma:continuation-envelope"] : []),
+        ...(pendingRevive && pendingRevive.kind !== "continuation" ? ["pi-sigma:revive-envelope"] : []),
         ...(submitOptions.providerBridge ? ["pi-sigma:provider-bridge"] : []),
       ]);
       attempt.status = "running";
@@ -970,10 +1092,29 @@ export class TaskManager {
       this.taskOptions.delete(task.taskId);
       this.followUpChannels.delete(task.taskId);
     }
-    const waiter = this.waiters.get(task.taskId);
-    if (!waiter) return;
+    const waiters = this.waiters.get(task.taskId);
+    if (!waiters || waiters.length === 0) return;
     this.waiters.delete(task.taskId);
-    waiter.resolve(result);
+    for (const waiter of waiters) waiter.resolve(result);
+  }
+
+  /**
+   * E6: whether a terminal task is currently eligible for revive/continuation
+   * reuse: within the reuse window, below the per-role pool cap, and below
+   * the explicit reuse budget (MAX_REVIVES).
+   */
+  private isReusable(task: TaskRecord): boolean {
+    if (!isTaskTerminal(task.status)) return false;
+    if ((task.reviveCount ?? 0) >= MAX_REVIVES) return false;
+    const finishedAt = Date.parse(task.finishedAt ?? task.updatedAt);
+    if (!Number.isFinite(finishedAt)) return false;
+    const windowMs = this.options.reuse.windowMinutes * 60_000;
+    if (Date.now() - finishedAt > windowMs) return false;
+    const roleSiblings = this.list()
+      .filter((candidate) => candidate.role === task.role && isTaskTerminal(candidate.status))
+      .sort((a, b) => Date.parse(b.finishedAt ?? b.updatedAt) - Date.parse(a.finishedAt ?? a.updatedAt));
+    const rank = roleSiblings.indexOf(task);
+    return rank >= 0 && rank < this.options.reuse.maxSessionsPerRole;
   }
 
   private writeReportArtifact(task: TaskRecord, report: string): void {
@@ -1141,6 +1282,25 @@ async function delay(milliseconds: number, signal: AbortSignal): Promise<void> {
     };
     signal.addEventListener("abort", abort, { once: true });
   });
+}
+
+/** Extract the Conclusion section of a five-section child report for E6 continuation envelopes. */
+function extractConclusion(report: string): string | undefined {
+  const lines = report.split(/\r?\n/);
+  let capturing = false;
+  const collected: string[] = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^#{1,3}\s*(?:\d+\.\s*)?Conclusion\s*$/i.test(trimmed)) {
+      capturing = true;
+      continue;
+    }
+    if (capturing && /^#{1,3}\s/.test(trimmed)) break;
+    if (capturing && trimmed) collected.push(trimmed);
+  }
+  const text = collected.join(" ").trim();
+  if (!text) return undefined;
+  return text.length > 600 ? `${text.slice(0, 597)}...` : text;
 }
 
 function failureReport(task: TaskRecord): string {

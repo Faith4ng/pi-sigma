@@ -1,0 +1,543 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
+import { TaskManager } from "../runtime/task-manager.ts";
+import type {
+  ChildRunOptions,
+  ChildRunResult,
+  PersistedState,
+  TaskRecord,
+} from "../runtime/types.ts";
+
+class MemoryStore {
+  readonly dir: string;
+  readonly legacyDir: string;
+  private readonly tasks = new Map<string, TaskRecord>();
+
+  constructor(root: string) {
+    this.dir = join(root, "state");
+    this.legacyDir = join(root, "legacy");
+  }
+
+  load(): PersistedState {
+    return { version: 1, tasks: Object.fromEntries(this.list().map((task) => [task.taskId, task])) };
+  }
+
+  upsert(task: TaskRecord): void {
+    const copy = structuredClone(task);
+    delete copy.finalReport;
+    delete copy.partialReport;
+    copy.attempts = copy.attempts.map((attempt) => {
+      const attemptCopy = { ...attempt };
+      delete attemptCopy.report;
+      return attemptCopy;
+    });
+    this.tasks.set(task.taskId, copy);
+  }
+
+  remove(taskId: string): void {
+    this.tasks.delete(taskId);
+  }
+
+  list(parentSessionPath?: string): TaskRecord[] {
+    const tasks = [...this.tasks.values()].map((task) => structuredClone(task));
+    return parentSessionPath ? tasks.filter((task) => task.parentSessionPath === parentSessionPath) : tasks;
+  }
+
+  seed(task: TaskRecord): void {
+    this.tasks.set(task.taskId, structuredClone(task));
+  }
+}
+
+interface Harness {
+  root: string;
+  workspace: string;
+  parentSessionPath: string;
+  sessionDir: string;
+  store: MemoryStore;
+  calls: { count: number };
+  manager: TaskManager;
+}
+
+function createHarness(): Harness {
+  const root = mkdtempSync(join(tmpdir(), "pi-sigma-phase3-test-"));
+  const workspace = join(root, "workspace");
+  const sessionDir = join(root, "sessions");
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(sessionDir, { recursive: true });
+  const parentSessionPath = join(root, "parent.jsonl");
+  const store = new MemoryStore(root);
+  const calls = { count: 0 };
+  const manager = new TaskManager({
+    parentSessionPath,
+    parentCwd: workspace,
+    sessionDir,
+    store: store as never,
+    runChild: successfulRunner(calls),
+  });
+  return { root, workspace, parentSessionPath, sessionDir, store, calls, manager };
+}
+
+function successfulRunner(calls: { count: number }) {
+  return async (options: ChildRunOptions): Promise<ChildRunResult> => {
+    calls.count += 1;
+    const now = new Date().toISOString();
+    return {
+      sessionId: options.sessionId,
+      sessionPath: join(options.sessionDir, `${options.sessionId}.jsonl`),
+      report: `complete report ${calls.count}`,
+      stderr: "",
+      exitCode: 0,
+      cancelled: false,
+      infraFailure: false,
+      retryable: false,
+      promptAccepted: true,
+      startedAt: now,
+      finishedAt: now,
+    };
+  };
+}
+
+function request(harness: Harness, task = "Inspect the workspace") {
+  return {
+    role: "explorer" as const,
+    task,
+    workspaceRoot: harness.workspace,
+    authorizedPaths: [],
+  };
+}
+
+function cleanup(harness: Harness): void {
+  for (const task of harness.store.list()) {
+    if (!task.scratchRoot) continue;
+    try {
+      removeTaskScratchRoot(task.scratchRoot);
+    } catch {
+      // Best effort scratch cleanup.
+    }
+  }
+  rmSync(harness.root, { recursive: true, force: true });
+}
+
+test("spawn returns immediately and collect waits for the terminal report", async () => {
+  const harness = createHarness();
+  let release: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  harness.manager = new TaskManager({
+    parentSessionPath: harness.parentSessionPath,
+    parentCwd: harness.workspace,
+    sessionDir: harness.sessionDir,
+    store: harness.store as never,
+    runChild: async (options: ChildRunOptions): Promise<ChildRunResult> => {
+      await gate;
+      const now = new Date().toISOString();
+      return {
+        sessionId: options.sessionId,
+        report: "spawned report",
+        stderr: "",
+        exitCode: 0,
+        cancelled: false,
+        infraFailure: false,
+        retryable: false,
+        promptAccepted: true,
+        startedAt: now,
+        finishedAt: now,
+      };
+    },
+  });
+
+  try {
+    const spawned = harness.manager.spawn(request(harness, "Spawn task"));
+    assert.equal(spawned.duplicateSuppressed, false);
+    assert.ok(spawned.task.taskId);
+    assert.ok(
+      ["queued", "starting", "running"].includes(spawned.task.status),
+      `spawn returned synchronously in an active state, got ${spawned.task.status}`,
+    );
+
+    const collecting = harness.manager.collect([spawned.task.taskId], new AbortController().signal);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(harness.manager.status(spawned.task.taskId).status, "running", "child is still working while the parent continues");
+
+    release?.();
+    const result = await collecting;
+    assert.equal(result.unfinished.length, 0);
+    assert.equal(result.timedOut, false);
+    assert.equal(result.items.length, 1);
+    assert.equal(result.items[0].taskId, spawned.task.taskId);
+    assert.equal(result.items[0].status, "completed");
+    assert.equal(result.items[0].report, "spawned report");
+    // E7: collected terminal reports are reconciled.
+    const status = harness.manager.status(spawned.task.taskId);
+    assert.equal(status.reconciled, true);
+    assert.equal(harness.manager.status(spawned.task.taskId).status, "completed");
+  } finally {
+    release?.();
+    cleanup(harness);
+  }
+});
+
+test("collect waits only for the specified tasks", async () => {
+  const harness = createHarness();
+  let releaseSecond: (() => void) | undefined;
+  const secondGate = new Promise<void>((resolve) => { releaseSecond = resolve; });
+  let calls = 0;
+  harness.manager = new TaskManager({
+    parentSessionPath: harness.parentSessionPath,
+    parentCwd: harness.workspace,
+    sessionDir: harness.sessionDir,
+    store: harness.store as never,
+    runChild: async (options: ChildRunOptions): Promise<ChildRunResult> => {
+      calls += 1;
+      if (calls === 2) await secondGate;
+      const now = new Date().toISOString();
+      return {
+        sessionId: options.sessionId,
+        report: `report ${calls}`,
+        stderr: "",
+        exitCode: 0,
+        cancelled: false,
+        infraFailure: false,
+        retryable: false,
+        promptAccepted: true,
+        startedAt: now,
+        finishedAt: now,
+      };
+    },
+  });
+
+  let firstTaskId: string | undefined;
+  let secondTaskId: string | undefined;
+  try {
+    const first = harness.manager.spawn(request(harness, "First task"));
+    const second = harness.manager.spawn(request(harness, "Second task"));
+    firstTaskId = first.task.taskId;
+    secondTaskId = second.task.taskId;
+
+    // Collect only the first task; the second is still gated and must not block us.
+    const collected = await harness.manager.collect([firstTaskId], new AbortController().signal);
+    assert.equal(collected.items.length, 1);
+    assert.equal(collected.items[0].taskId, firstTaskId);
+    assert.equal(harness.manager.status(secondTaskId).status, "running");
+
+    // Omit taskIds: wait for all remaining active tasks.
+    releaseSecond?.();
+    const all = await harness.manager.collect(undefined, new AbortController().signal);
+    assert.equal(all.items.length, 1);
+    assert.equal(all.items[0].taskId, secondTaskId);
+  } finally {
+    releaseSecond?.();
+    cleanup(harness);
+  }
+});
+
+test("collect timeout returns an intermediate snapshot without cancelling children", async () => {
+  const harness = createHarness();
+  let release: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  harness.manager = new TaskManager({
+    parentSessionPath: harness.parentSessionPath,
+    parentCwd: harness.workspace,
+    sessionDir: harness.sessionDir,
+    store: harness.store as never,
+    runChild: async (options: ChildRunOptions): Promise<ChildRunResult> => {
+      await gate;
+      const now = new Date().toISOString();
+      return {
+        sessionId: options.sessionId,
+        report: "late report",
+        stderr: "",
+        exitCode: 0,
+        cancelled: false,
+        infraFailure: false,
+        retryable: false,
+        promptAccepted: true,
+        startedAt: now,
+        finishedAt: now,
+      };
+    },
+  });
+
+  try {
+    const spawned = harness.manager.spawn(request(harness, "Slow task"));
+    const snapshot = await harness.manager.collect([spawned.task.taskId], new AbortController().signal, { timeoutSeconds: 1 });
+    assert.equal(snapshot.timedOut, true);
+    assert.deepEqual(snapshot.unfinished, [spawned.task.taskId]);
+    assert.equal(snapshot.items.length, 0);
+    // The child is still running; it must NOT have been cancelled by the collect timeout.
+    assert.equal(harness.manager.status(spawned.task.taskId).status, "running");
+
+    release?.();
+    const collected = await harness.manager.collect([spawned.task.taskId], new AbortController().signal, { timeoutSeconds: 10 });
+    assert.equal(collected.unfinished.length, 0);
+    assert.equal(collected.items[0].report, "late report");
+  } finally {
+    release?.();
+    cleanup(harness);
+  }
+});
+
+test("multiple waiters on the same task all receive the terminal result", async () => {
+  const harness = createHarness();
+  let release: (() => void) | undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  harness.manager = new TaskManager({
+    parentSessionPath: harness.parentSessionPath,
+    parentCwd: harness.workspace,
+    sessionDir: harness.sessionDir,
+    store: harness.store as never,
+    runChild: async (options: ChildRunOptions): Promise<ChildRunResult> => {
+      await gate;
+      const now = new Date().toISOString();
+      return {
+        sessionId: options.sessionId,
+        report: "shared report",
+        stderr: "",
+        exitCode: 0,
+        cancelled: false,
+        infraFailure: false,
+        retryable: false,
+        promptAccepted: true,
+        startedAt: now,
+        finishedAt: now,
+      };
+    },
+  });
+
+  try {
+    const spawned = harness.manager.spawn(request(harness, "Shared task"));
+    const signal = new AbortController().signal;
+    const waiterA = harness.manager.collect([spawned.task.taskId], signal);
+    const waiterB = harness.manager.collect([spawned.task.taskId], signal);
+    release?.();
+    const [a, b] = await Promise.all([waiterA, waiterB]);
+    assert.equal(a.items.length, 1);
+    assert.equal(b.items.length, 1);
+    assert.equal(a.items[0].report, "shared report");
+    assert.equal(b.items[0].report, "shared report");
+    assert.equal(harness.manager.status(spawned.task.taskId).reconciled, true);
+  } finally {
+    release?.();
+    cleanup(harness);
+  }
+});
+
+test("completed tasks continue in the same session with a continuation envelope", async () => {
+  const harness = createHarness();
+  const childSessionPath = join(harness.sessionDir, "continued-child.jsonl");
+  mkdirSync(harness.sessionDir, { recursive: true });
+  writeFileSync(childSessionPath, "{}\n", "utf8");
+  const sessionIds: string[] = [];
+  const childPrompts: string[] = [];
+  let calls = 0;
+  harness.manager = new TaskManager({
+    parentSessionPath: harness.parentSessionPath,
+    parentCwd: harness.workspace,
+    sessionDir: harness.sessionDir,
+    store: harness.store as never,
+    runChild: async (options: ChildRunOptions): Promise<ChildRunResult> => {
+      calls += 1;
+      sessionIds.push(options.sessionId);
+      childPrompts.push(options.childPrompt ?? "");
+      options.onStarted?.(1234, childSessionPath);
+      const now = new Date().toISOString();
+      if (calls === 1) {
+        return {
+          sessionId: options.sessionId,
+          sessionPath: childSessionPath,
+          report: [
+            "# Pi Sigma task report",
+            "",
+            "## Conclusion",
+            "",
+            "The workspace is understood and the fix is prepared.",
+            "",
+            "## Evidence / sources",
+            "",
+            "- DESIGN.md reviewed",
+            "",
+          ].join("\n"),
+          stderr: "",
+          exitCode: 0,
+          cancelled: false,
+          infraFailure: false,
+          retryable: false,
+          promptAccepted: true,
+          startedAt: now,
+          finishedAt: now,
+        };
+      }
+      return {
+        sessionId: options.sessionId,
+        sessionPath: childSessionPath,
+        report: "continued complete report",
+        stderr: "",
+        exitCode: 0,
+        cancelled: false,
+        infraFailure: false,
+        retryable: false,
+        promptAccepted: true,
+        startedAt: now,
+        finishedAt: now,
+      };
+    },
+  });
+
+  try {
+    const completed = await harness.manager.submit(request(harness, "Inspect and prepare"), new AbortController().signal);
+    assert.equal(completed.task.status, "completed");
+
+    const continued = await harness.manager.revive({
+      taskId: completed.task.taskId,
+      message: "Tests failed on line 42; fix it now.",
+    }, new AbortController().signal);
+
+    assert.equal(continued.task.taskId, completed.task.taskId);
+    assert.equal(continued.task.status, "completed");
+    assert.equal(continued.report, "continued complete report");
+    assert.equal(sessionIds[1], sessionIds[0], "continuation must reuse the same native session");
+    assert.match(childPrompts[1], /\[Pi Sigma continuation — building on your completed task\]/);
+    assert.match(childPrompts[1], /Your previous report concluded: The workspace is understood and the fix is prepared\./);
+    assert.match(childPrompts[1], /New requirements \/ feedback: Tests failed on line 42; fix it now\./);
+    assert.equal(continued.task.reviveCount, 1);
+    assert.equal(continued.task.reviveHistory?.[0].kind, "continuation");
+    assert.equal(continued.task.attempts[1].resumed, true);
+  } finally {
+    cleanup(harness);
+  }
+});
+
+test("cancel-based revive keeps the revive envelope kind", async () => {
+  const harness = createHarness();
+  const childSessionPath = join(harness.sessionDir, "revive-kind.jsonl");
+  mkdirSync(harness.sessionDir, { recursive: true });
+  writeFileSync(childSessionPath, "{}\n", "utf8");
+  const childPrompts: string[] = [];
+  let calls = 0;
+  harness.manager = new TaskManager({
+    parentSessionPath: harness.parentSessionPath,
+    parentCwd: harness.workspace,
+    sessionDir: harness.sessionDir,
+    store: harness.store as never,
+    runChild: async (options: ChildRunOptions): Promise<ChildRunResult> => {
+      calls += 1;
+      childPrompts.push(options.childPrompt ?? "");
+      options.onStarted?.(3000, childSessionPath);
+      const now = new Date().toISOString();
+      if (calls === 1) {
+        return {
+          sessionId: options.sessionId,
+          sessionPath: childSessionPath,
+          report: "",
+          stderr: "provider stopped",
+          exitCode: 1,
+          cancelled: false,
+          infraFailure: true,
+          retryable: false,
+          failureKind: "process_error",
+          promptAccepted: true,
+          error: "provider stopped",
+          startedAt: now,
+          finishedAt: now,
+        };
+      }
+      return {
+        sessionId: options.sessionId,
+        sessionPath: childSessionPath,
+        report: "revived ok",
+        stderr: "",
+        exitCode: 0,
+        cancelled: false,
+        infraFailure: false,
+        retryable: false,
+        promptAccepted: true,
+        startedAt: now,
+        finishedAt: now,
+      };
+    },
+  });
+
+  try {
+    const failed = await harness.manager.submit(request(harness, "Revive kind"), new AbortController().signal);
+    const revived = await harness.manager.revive({ taskId: failed.task.taskId, message: "try again" }, new AbortController().signal);
+    assert.match(childPrompts[1], /\[Pi Sigma revive — resuming your previous session\]/);
+    assert.equal(revived.task.reviveHistory?.[0].kind, "revive");
+    assert.equal(revived.task.status, "completed");
+  } finally {
+    cleanup(harness);
+  }
+});
+
+test("reuse eligibility respects window, per-role cap, and revive budget", () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-sigma-phase3-reuse-"));
+  const workspace = join(root, "workspace");
+  const sessionDir = join(root, "sessions");
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(sessionDir, { recursive: true });
+  const parentSessionPath = join(root, "parent.jsonl");
+  const store = new MemoryStore(root);
+  try {
+    const makeTerminal = (role: "explorer" | "fixer", hoursAgo: number, reviveCount = 0, status = "completed"): TaskRecord => {
+      const taskId = crypto.randomUUID();
+      const finishedAt = new Date(Date.now() - hoursAgo * 60 * 60 * 1_000).toISOString();
+      const task: TaskRecord = {
+        taskId,
+        parentSessionPath,
+        parentCwd: workspace,
+        role,
+        taskTitle: `task ${taskId.slice(0, 4)}`,
+        prompt: "seed",
+        status: status as TaskRecord["status"],
+        createdAt: finishedAt,
+        updatedAt: finishedAt,
+        finishedAt,
+        attemptNumber: 1,
+        attempts: [],
+        timeoutSeconds: 1800,
+        authorizedPaths: [],
+        reviveCount,
+        followUps: [],
+        reviveHistory: [],
+        reconciled: true,
+      };
+      store.seed(task);
+      return task;
+    };
+
+    const recent = makeTerminal("explorer", 0.1);
+    const stale = makeTerminal("explorer", 3);
+    const overBudget = makeTerminal("explorer", 0.1, 3);
+    const fixerA = makeTerminal("fixer", 0.1);
+    const fixerB = makeTerminal("fixer", 0.2);
+    const fixerC = makeTerminal("fixer", 0.3);
+
+    // The manager must observe the seeded records, so construct it after seeding.
+    const manager = new TaskManager({
+      parentSessionPath,
+      parentCwd: workspace,
+      sessionDir,
+      store: store as never,
+      runChild: successfulRunner({ count: 0 }),
+    });
+
+    assert.equal(manager.reusable(recent.taskId), true, "fresh terminal task is reusable");
+    assert.equal(manager.reusable(stale.taskId), false, "outside the 120m window is not reusable");
+    assert.equal(manager.reusable(overBudget.taskId), false, "revive budget exhausted is not reusable");
+    assert.equal(manager.reusable(fixerA.taskId), true, "newest fixer session is reusable");
+    assert.equal(manager.reusable(fixerB.taskId), true, "second-newest fixer session is within maxSessionsPerRole=2");
+    assert.equal(manager.reusable(fixerC.taskId), false, "third-newest fixer session exceeds maxSessionsPerRole=2");
+  } finally {
+    for (const task of store.list()) {
+      if (!task.scratchRoot) continue;
+      try {
+        removeTaskScratchRoot(task.scratchRoot);
+      } catch {
+        // Best effort scratch cleanup.
+      }
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});

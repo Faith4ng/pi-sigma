@@ -8,11 +8,11 @@
 
 - **Phase 1：已实现**（E7、E3、E5、E8 拒绝/重派纪律）
 - **Phase 2：已实现**（E1 `subagent_message`、E2 `subagent_revive`）
+- **Phase 3：已实现**（E4 `subagent_spawn`/`subagent_collect`、E6 completed 会话延续复用）
 - Runtime source：`runtime/`（Git source of truth）
 - Live deployment：`~/.pi/agent/extensions/pi-sigma-runtime` → 本仓库 `runtime/` symlink
-- Tests：`npm test`（Node.js native test runner，16 tests）
+- Tests：`npm test`（Node.js native test runner，含 Phase 3 用例）
 - Real RPC verification：`npm run test:rpc:e1`、`npm run test:rpc:e2`（调用 provider）
-- Phase 3：未开始
 
 ## 0. 背景与架构事实
 
@@ -20,11 +20,11 @@
 
 | 维度 | omo-slim | pi-sigma 现状 |
 |---|---|---|
-| 派发 | 原生 `task(..., background: true)`，非阻塞、回合结束即返回 | `subagent` 阻塞到 child 完成；E4 非阻塞 spawn/collect 尚未实现 |
+| 派发 | 原生 `task(..., background: true)`，非阻塞、回合结束即返回 | `subagent_spawn` 立即返回 + `subagent_collect` 按需阻塞；`subagent` 同步等价保留 |
 | 运行中交互 | `task_status` 查状态、`task_message` 传话、`task_cancel`/`task_revive` 取消与复活 | 已有 `subagent_status`、`subagent_message`、`subagent_revive`；用户可 `/live` 观察/取消 |
-| 会话复用 | 复用池（`maxSessionsPerAgent` 默认 2）+ 短别名 | 失败/取消/orphaned 可原 session revive；completed-session reuse 留待 E6 |
+| 会话复用 | 复用池（`maxSessionsPerAgent` 默认 2）+ 短别名 | `subagent_revive` 支持失败复活与 completed 延续；角色池上限 + 窗口 + REUSABLE 标记 |
 | 防重复派发 | `tool.execute.before` 守卫，拒绝同 objective 重复 spawn | permission-aware duplicate guard 已实现，可显式 `allowDuplicate` |
-| 对账 | Background Job Board 三区（active / unreconciled / reusable）system-reminder 注入 | active / queued / unreconciled Job Board 与显式 report reconciliation 已实现 |
+| 对账 | Background Job Board 三区（active / unreconciled / reusable）system-reminder 注入 | active / queued / unreconciled Job Board、`reusable` 标记与显式 reconciliation 已实现 |
 
 ### 0.2 已验证的 pi-sigma 架构事实（可行性依据）
 
@@ -41,8 +41,8 @@
 3. **TaskRecord 已携带稳定去重键**：`objectiveHash` 规范化 role/workspace/task，
    `duplicateKey` 再纳入稳定 read/write roots，并排除每任务 scratch；`systemSnapshot.sha256`
    继续记录每次实际 child prompt envelope。
-4. **等待者机制现成**：`TaskManager.waiters: Map<taskId, Waiter>` + `resolveWaiter()`，
-   spawn/collect 分离只需复用此机制。
+4. **等待者机制现成**：`TaskManager.waiters: Map<taskId, Waiter[]>` + `resolveWaiter()` 逐个兑现——
+   E4 的多 waiter（并发 collect/同步 subagent 挂同一任务）直接复用。
 5. **失败分类完备**：`CHILD_FAILURE_KINDS` 九类 + `retryable` 标记；仅基础设施失败自动重试
    （`MAX_ATTEMPTS=3`），超时/接受后失败为终态——这是本设计多项机制的动机。
 6. **并发硬上限**：`MAX_ACTIVE_CHILDREN = 3`，`pump()` 队列泵送；`cancel()` 保留
@@ -244,7 +244,7 @@ cancelled / failed / orphaned ──revive──▶ queued ──slot──▶ s
 - [x] 取消的任务可复活，续跑保留取消前的全部上下文（真实 native transcript 连续性已验证）
 - [x] `wall_timeout` / 其他终态失败保留 attempt report，可用新的预算显式复活
 - [x] 复活不改变角色与授权根；`revivedFrom` / `reviveHistory` 链完整持久化
-- [x] `reviveCount` 超限拒绝；completed 任务明确拒绝并提示 E6 尚未实现
+- [x] `reviveCount` 超限拒绝；completed 任务走 E6 continuation（延续 envelope + 前轮 Conclusion）
 - [x] 单元测试：状态机、累计 attempt 编号、预算上限、permission envelope、missing session
 
 真实实验先在 child 完成一次 `read` 后取消，再调用 revive；结果保持同一 `taskId`、
@@ -314,7 +314,7 @@ pi-sigma 阻塞语义的结构性缺陷：一波并行中最慢的 lane 拖住�
 任何独立工作（跑验证命令、准备下一波输入）。目前只能靠编排纪律（"同波时长要相近"）
 缓解。
 
-### 5.3 设计
+### 5.3 设计（已实现）
 
 **不引入"注入回合"魔法**（那是 opencode 实验 API 的能力，且伴随唤醒调度器防自激的
 复杂度）。用纯工具架构实现等价能力：**派发与收集分离，父自己决定何时阻塞**。
@@ -332,24 +332,26 @@ subagent                   → 保留，等价于 spawn + collect 组合（向�
 
 **实现要点**：
 
-- `TaskManager.submit()` 拆为 `createAndEnqueue(request) → taskId`（同步返回，
-  触发 `pump()`）与 `awaitTerminal(taskId, signal, timeout) → TaskResult`
-  （复用 `waiters` Map；支持多 waiter 挂同一任务）
-- `subagent_spawn` 的 `executionMode` 设为并行无阻塞；`subagent_collect` 阻塞等待
-- **收集超时语义**：`collect` 超时不等于任务失败——返回当前 board 快照 +
-  "仍在运行"清单，父可继续干别的再 collect，或显式取消
+- `TaskManager.submit()` 拆为 `spawn(request) → SpawnResult`（同步返回，触发 `pump()`）
+  与 `awaitTerminal(taskId, signal, timeout?) → TaskResult | undefined`（`waiters`
+  已改为 `Map<taskId, Waiter[]>`，支持多 waiter 挂同一任务）
+- `subagent_spawn` / `subagent_collect` 的 `executionMode` 均为并行；`subagent` 内部
+  改为 spawn + awaitTerminal，行为与报告格式不变
+- **收集超时语义**：`collect` 超时/中断不等于任务失败——返回当前 items + unfinished
+  清单 + `board` 快照，任务继续运行，父可稍后再 collect 或显式取消
+- **abort 语义**：collect 期间用户中断 → 任务不随 collect 取消；同步 `subagent` 的
+  abort 仍等价于 `cancel()`（返回 cancelled 报告）
 - **idle 超时交互**：父不再阻塞后，child 的 `idleTimeoutSeconds` 语义不变
-  （它度量的是 child 自身的 RPC 活动，与父是否等待无关）——文档需写明，避免误调
+  （它度量的是 child 自身的 RPC 活动，与父是否等待无关）
 
-**编排模式变化**（写入编排规约）：
+**编排模式**（能力内嵌于工具面，不依赖外部 SKILL）：
 
 ```
 spawn A, spawn B, spawn C          （一波，立即返回）
 父自己跑验证命令 / 读文件 / 准备依赖输入
-collect [A, B, C]                  （一次阻塞收齐）
+collect [A, B]                      （按需部分收齐）
+用 A/B 结论推进；稍后 collect [C]
 ```
-
-慢 lane 不再拖波：父可以先 `collect [A, B]`，用 A/B 的结论继续推进，C 稍后再收。
 
 ### 5.4 边界
 
@@ -361,11 +363,12 @@ collect [A, B, C]                  （一次阻塞收齐）
 
 ### 5.5 验收标准
 
-- [ ] spawn 立即返回且任务正常进入队列/运行；board 状态实时正确
-- [ ] collect 精确等待指定任务；部分指定时不被其他任务阻塞
-- [ ] 原有 `subagent` 同步语义与报告格式完全不变（回归测试）
-- [ ] 收集超时返回中间快照而非杀任务
-- [ ] 集成测试：spawn×3 → 父侧独立工作 → 分批 collect 的典型编排流
+- [x] spawn 立即返回且任务正常进入队列/运行；board 状态实时正确
+- [x] collect 精确等待指定任务；部分指定时不被其他任务阻塞；省略时等待全部活动任务
+- [x] 原有 `subagent` 同步语义与报告格式完全不变（回归测试）
+- [x] 收集超时返回中间快照而非杀任务；中断同理
+- [x] 同一任务多 waiter 并发等待全部正确兑现；收集到的终态报告自动 reconcile
+- [x] 单元测试覆盖上述流程（`test/task-manager.phase3.test.ts`）
 
 ---
 
@@ -437,43 +440,45 @@ fixer 迭代环（改 → 父跑测试 → 带失败证据再改）每一轮都�
 失败/取消，E6 面向成功的延续）。统一走 `subagent_revive` 工具，按源任务终态
 选择 envelope 措辞：
 
-- 源任务 `failed/cancelled` → 复活措辞（E2）
-- 源任务 `completed` → 延续措辞：
+- 源任务 `failed/cancelled/orphaned` → 复活措辞（E2）
+- 源任务 `completed` → 延续措辞（`makeContinuationPrompt`）：
   ```
   [Pi Sigma continuation — building on your completed task]
-  Your previous report: <结论摘要>
+  Original task: <原 task>
+  Your previous report concluded: <提取的 Conclusion 段，≤600 字符>
   New requirements / feedback: <message，通常含测试失败证据>
+  ...（提示旧 scratch 可能已清理）
   Produce a new complete report covering the full accumulated task.
   ```
 
-**复用池策略**（`backgroundJobs` 风格配置）：
+**复用池策略**（`DEFAULT_REUSE_CONFIG`，可用环境变量覆盖）：
 
 ```
 sigma.reuse = {
-  maxSessionsPerRole: 2,        // 每角色保留的可复用终态会话上限
-  windowMinutes: 120,           // 超出窗口的终态任务不再提供复用（上下文过时）
+  maxSessionsPerRole: 2,        // PI_SIGMA_REUSE_MAX_PER_ROLE
+  windowMinutes: 120,           // PI_SIGMA_REUSE_WINDOW_MINUTES
 }
 ```
 
-- 选择策略：父在 `subagent_revive` 显式指定 `taskId`（不做自动匹配——自动匹配的
-  语义歧义太大）；池上限只约束"哪些终态任务在 `/tasks` 中标记为 reusable"
+- 选择策略：父在 `subagent_revive` 显式指定 `taskId`（不做自动匹配）；池上限约束
+  "哪些终态任务在 `/tasks`、`/live`、board 标记为 REUSABLE"（`TaskManager.reusable()`：
+  窗口内 + 每角色最近终态 ≤ 上限 + `reviveCount < MAX_REVIVES`）
 - board（E3/E7）中终态任务附 `reusable: true/false`，供父选择
 
 **安全边界**：
 
-- 权限信封不变才允许复用（`systemSnapshot` 比对）；父如需更换授权根 → 拒绝复用，
-  走新任务
-- **scratch root 续期**：复用时重置 `scratchExpiresAt`（重新计时 1h TTL）；
-  原 scratch 已被清理则透明重建（fixer 需知道"旧草稿可能已不在"——写入延续
-  envelope）
-- 上下文增长：复用轮次上限（默认 3 轮）后强制新任务，防止超长上下文劣化
+- 权限信封不变才允许复用（duplicateKey 比对）；父如需更换授权根 → 拒绝，走新任务
+- **scratch root 续期**：revive/continuation 复用统一创建 fresh scratch（旧 scratch 清理），
+  `scratchExpiresAt` 重置重新计时；原 scratch 已清理时 continuation envelope 明示 fixer
+- 上下文增长：复用轮次上限 = `MAX_REVIVES`（3），达到后拒绝（防止超长上下文劣化）
 
 ### 7.4 验收标准
 
-- [ ] fixer 迭代环第二轮复用原 session，报告体现对第一轮工作的记忆
-- [ ] 授权根变化时复用被拒绝且理由明确
-- [ ] 池上限与窗口生效；超窗口任务不再标记 reusable
-- [ ] scratch TTL 续期行为正确（终态清理计时器不复发）
+- [x] fixer 迭代环第二轮复用原 session，报告体现对第一轮工作的记忆（continuation envelope 含前轮 Conclusion）
+- [x] 授权根变化时复用被拒绝且理由明确（沿用 E2 的 duplicateKey 比对）
+- [x] 池上限与窗口生效（`reusable()`：角色排名、120m 窗口、revive 预算）
+- [x] scratch TTL 续期行为正确（复用创建 fresh scratch，旧清理计时器不复发）
+- [x] 单元测试覆盖（`test/task-manager.phase3.test.ts`）
 
 ---
 
@@ -534,9 +539,15 @@ tools, stop early and report the reason. Do not attempt partial work that
 pretends to satisfy the task.
 ```
 
-配套：父侧纪律写入编排规约——**被拒绝的任务不得原样重发**，必须调整范围或换角色
+配套：父侧纪律内嵌在 `subagent` / `subagent_spawn` 的 `promptGuidelines` 中——
+**被拒绝的任务不得原样重发**，必须调整范围或换角色
 （omo-slim 原文纪律："Never reissue an unchanged task to the same specialist after
 a rejection"）；E5 的守卫在机制层兜底。
+
+**编排职责的去 SKILL 化**：本项目的核心目标是把 orchestrator 从外部 SKILL 文件
+里解放出来（`~/.pi/agent/skills/orchestrator/SKILL.md` 已删除，备份于 /tmp）——编排纪律、
+波并行语义、重派/复活/复用规则全部内嵌在 pi-sigma 工具的 `promptGuidelines` 与
+工具面设计中，模型只要会调用工具即获得编排能力，不再依赖人肉加载的规约文本。
 
 ### 9.2 失败报告的重派纪律
 
@@ -555,9 +566,10 @@ E1 的 follow-up envelope 与角色指令更新（见 2.3），确保 child 把�
 
 ---
 
-### 9.4 Phase 1 / Phase 2 验证覆盖
+### 9.4 Phase 1 / Phase 2 / Phase 3 验证覆盖
 
-`test/task-manager.phase1.test.ts` 与 `test/runner.phase1.test.ts` 覆盖：
+`test/task-manager.phase1.test.ts`、`test/runner.phase1.test.ts`、
+`test/task-manager.phase3.test.ts` 覆盖：
 
 - Job Board active / unreconciled 状态与 status 查询不产生新任务
 - report artifact 跨 manager 重建读取、显式对账及幂等性
@@ -567,6 +579,9 @@ E1 的 follow-up envelope 与角色指令更新（见 2.3），确保 child 把�
 - follow-up persistence、correlated ack/warning、非活动态拒绝、attempt 切换不自动重放
 - revive 同 task/session、attempt artifact 保留、fresh scratch、累计 attempt/revive 上限
 - completed/missing-session 拒绝、权限信封不变、revive failure 不进入自动 retry
+- spawn 同步返回与队列/运行状态；collect 精确等待、全量等待、超时中间快照不杀任务
+- 同一任务多 waiter 兑现；collect 自动 reconcile；completed 延续 envelope 与前轮 Conclusion
+- reuse 窗口 / 角色池上限 / revive 预算的 REUSABLE 判定
 
 额外 opt-in 集成脚本：`scripts/verify-e1-steer.ts` 与
 `scripts/verify-e2-revive.ts`。它们调用真实 provider，因此不并入默认 `npm test`。
@@ -590,9 +605,10 @@ E1 的 follow-up envelope 与角色指令更新（见 2.3），确保 child 把�
    保持 request pending 并在 late ack 时回写状态，最终仍受 idle/wall timeout 兜底。
 2. **复活后的 session 版本兼容**：当前同版本取消→revive 已真实验证；pi 升级后旧 session
    可能格式不兼容，加载失败会成为明确 terminal error，不会降级为隐式新 session。
-3. **多 waiter 竞态**（E4）：同一任务被多个 collect/`subagent` 等待时，
-   `waiters` Map 需从单 waiter 扩展为列表；`resolveWaiter` 逐个兑现。
-4. **上下文膨胀**：E6 多轮复用的累积上下文可能触发压缩；复用轮次上限 +
+3. **多 waiter 竞态**（E4）：`waiters` 已扩展为 `Map<taskId, Waiter[]>`，`resolveWaiter`
+   逐个兑现；多个并发 collect / 同步 subagent 挂同一任务均正确。
+4. **上下文膨胀**：E6 多轮复用的累积上下文可能触发压缩；复用轮次上限（`MAX_REVIVES=3`）+
    报告要求"覆盖全量任务"是对冲，需在真实迭代环中调参。
-5. **编排规约同步**：E4 落地后 `~/.pi/agent/skills/orchestrator/` 的
-   "阻塞语义、同波时长相近"等表述需同步更新为 spawn/collect 模式。
+5. **编排规约的去 SKILL 化**：编排纪律与 spawn/collect / REUSABLE / continuation 语义
+   已内嵌于工具 `promptGuidelines`；外部 `orchestrator` SKILL 已从 `~/.pi/agent/skills/`
+   移除（备份在 /tmp）。后续新增编排语义一律进工具面而非 SKILL。

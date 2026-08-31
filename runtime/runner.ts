@@ -129,6 +129,29 @@ export function makeRevivePrompt(
   return makeChildPrompt(role, reviveTask, allowedWriteRoots, allowedReadRoots, scratchRoot);
 }
 
+export function makeContinuationPrompt(
+  role: SigmaRole,
+  originalTask: string,
+  previousConclusion: string,
+  message: string,
+  allowedWriteRoots: readonly string[] = [],
+  allowedReadRoots: readonly string[] = [],
+  scratchRoot?: string,
+): string {
+  const continuationTask = [
+    "[Pi Sigma continuation — building on your completed task]",
+    `Original task: ${originalTask.trim()}`,
+    previousConclusion.trim()
+      ? `Your previous report concluded: ${previousConclusion.trim()}`
+      : "Your previous report is not available in the parent runtime.",
+    `New requirements / feedback: ${message.trim()}`,
+    "Your role and authorization roots are unchanged.",
+    "Note: your previous scratch root may have been cleaned up; re-create any transient files you still need.",
+    "Produce a new complete report covering the full accumulated task, using the five report sections.",
+  ].join("\n");
+  return makeChildPrompt(role, continuationTask, allowedWriteRoots, allowedReadRoots, scratchRoot);
+}
+
 export function makeSystemSnapshot(content: string, sources: readonly string[] = CHILD_CONTEXT_SOURCES): SystemSnapshot {
   return {
     length: Buffer.byteLength(content, "utf8"),

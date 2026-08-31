@@ -21,6 +21,42 @@ import { openLiveViewer } from "./live-viewer.ts";
 import { StateStore } from "./storage.ts";
 import { TaskManager } from "./task-manager.ts";
 import { ROLES, type SigmaRole, type TaskRecord } from "./types.ts";
+import type { ChildProviderBridge } from "./types.ts";
+
+interface SpawnParams {
+  role: SigmaRole;
+  workspaceRoot?: string;
+  authorizedPaths?: string[];
+  model?: string;
+}
+
+interface SpawnContext {
+  workspaceRoot: string;
+  authorizedReadRoots?: string[];
+  authorizedWriteRoots?: string[];
+  model: string | undefined;
+  providerBridge: ChildProviderBridge | undefined;
+}
+
+async function resolveSpawnContext(ctx: ExtensionContext, params: SpawnParams): Promise<SpawnContext> {
+  const workspaceRoot = params.role === "fixer"
+    ? resolveWorkspaceRoot(params.workspaceRoot, ctx.cwd)
+    : params.workspaceRoot?.trim()
+      ? resolveAccessRoot(params.workspaceRoot, ctx.cwd)
+      : resolveDefaultAccessRoot(ctx.cwd);
+  const authorizedReadRoots = await authorizeChildPaths(ctx, workspaceRoot, params.authorizedPaths ?? [], params.role === "fixer" ? "read/write" : "read");
+  const authorizedWriteRoots = params.role === "fixer"
+    ? resolveAuthorizedRoots(ctx.cwd, workspaceRoot, params.authorizedPaths ?? [])
+    : undefined;
+  const model = params.model ?? (ctx.model ? `${(ctx.model as any).provider}/${(ctx.model as any).id}` : undefined);
+  return {
+    workspaceRoot,
+    authorizedReadRoots,
+    authorizedWriteRoots,
+    model,
+    providerBridge: captureProviderBridge(ctx, model),
+  };
+}
 
 interface RuntimeEntry {
   key: string;
@@ -106,19 +142,9 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         };
       }
 
-      let workspaceRoot: string | undefined;
-      let authorizedReadRoots: string[] | undefined;
-      let authorizedWriteRoots: string[] | undefined;
+      let spawnContext: SpawnContext;
       try {
-        workspaceRoot = params.role === "fixer"
-          ? resolveWorkspaceRoot(params.workspaceRoot, ctx.cwd)
-          : params.workspaceRoot?.trim()
-            ? resolveAccessRoot(params.workspaceRoot, ctx.cwd)
-            : resolveDefaultAccessRoot(ctx.cwd);
-        authorizedReadRoots = await authorizeChildPaths(ctx, workspaceRoot, params.authorizedPaths ?? [], params.role === "fixer" ? "read/write" : "read");
-        authorizedWriteRoots = params.role === "fixer"
-          ? resolveAuthorizedRoots(ctx.cwd, workspaceRoot, params.authorizedPaths ?? [])
-          : undefined;
+        spawnContext = await resolveSpawnContext(ctx, params);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         return {
@@ -128,8 +154,6 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       }
 
       const controller = signal ? undefined : new AbortController();
-      const model = params.model ?? (ctx.model ? `${(ctx.model as any).provider}/${(ctx.model as any).id}` : undefined);
-      const providerBridge = captureProviderBridge(ctx, model);
       try {
         const result = await runtime.manager.submit({
           role: params.role,
@@ -137,14 +161,14 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
           title: params.title,
           timeoutSeconds: params.timeoutSeconds,
           idleTimeoutSeconds: params.idleTimeoutSeconds,
-          model,
-          workspaceRoot,
+          model: spawnContext.model,
+          workspaceRoot: spawnContext.workspaceRoot,
           authorizedPaths: params.authorizedPaths ?? [],
           allowDuplicate: params.allowDuplicate,
         }, signal ?? controller!.signal, {
-          allowedReadRoots: authorizedReadRoots,
-          allowedWriteRoots: authorizedWriteRoots,
-          providerBridge,
+          allowedReadRoots: spawnContext.authorizedReadRoots,
+          allowedWriteRoots: spawnContext.authorizedWriteRoots,
+          providerBridge: spawnContext.providerBridge,
           onUpdate: (task, update) => {
             const activity = task.lastActivityAt
               ? ` · active ${formatRelativeSeconds(task.lastActivityAt)}`
@@ -219,6 +243,139 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
   });
 
   pi.registerTool({
+    name: "subagent_spawn",
+    label: "Pi Sigma Spawn",
+    description: "Dispatch a Pi Sigma child and return immediately with its task id; collect its report later with subagent_collect. Same parameters and guardrails as subagent.",
+    promptSnippet: "Spawn a Pi Sigma child without blocking the parent turn",
+    promptGuidelines: [
+      "Spawn returns immediately; the child runs in the background queue (max 3 concurrent, the rest queued).",
+      "Do not immediately wait after spawning independent background tasks; do parent work next, then subagent_collect.",
+      "Use subagent_status to inspect progress and subagent_message to steer the child while it runs.",
+      "An identical unreconciled task is suppressed and returns the existing task id; read it with subagent_status includeReport or collect it.",
+    ],
+    executionMode: "parallel",
+    parameters: Type.Object({
+      role: Type.Union(ROLES.map((role) => Type.Literal(role))),
+      task: Type.String({ description: "The complete task for the child" }),
+      title: Type.Optional(Type.String({ description: "Deterministic display title; otherwise derived from task" })),
+      timeoutSeconds: Type.Optional(Type.Number({ description: "Child wall-clock timeout, default 1800 seconds" })),
+      idleTimeoutSeconds: Type.Optional(Type.Number({ description: "No-valid-RPC-activity timeout, default 120 seconds and capped by timeoutSeconds" })),
+      model: Type.Optional(Type.String({ description: "Optional provider/model or model id override" })),
+      workspaceRoot: Type.Optional(Type.String({ description: "Child local-read workspace; required for fixer and otherwise defaults to the parent cwd" })),
+      authorizedPaths: Type.Optional(Type.Array(Type.String(), { description: "Additional local read roots, or fixer write roots, requiring visible authorization" })),
+      allowDuplicate: Type.Optional(Type.Boolean({ description: "Explicitly bypass duplicate suppression for an intentional clean rerun" })),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const runtime = getRuntime(ctx);
+      if (!runtime) {
+        return {
+          content: [{ type: "text", text: "Pi Sigma cannot spawn a child from an in-memory parent session. Start a persisted session first." }],
+          details: { status: "failed", reason: "parent session is not persisted" },
+        };
+      }
+      let spawnContext: SpawnContext;
+      try {
+        spawnContext = await resolveSpawnContext(ctx, params);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return {
+          content: [{ type: "text", text: `Pi Sigma child request rejected: ${message}` }],
+          details: { status: "cancelled", reason: message },
+        };
+      }
+      const spawned = runtime.manager.spawn({
+        role: params.role,
+        task: params.task,
+        title: params.title,
+        timeoutSeconds: params.timeoutSeconds,
+        idleTimeoutSeconds: params.idleTimeoutSeconds,
+        model: spawnContext.model,
+        workspaceRoot: spawnContext.workspaceRoot,
+        authorizedPaths: params.authorizedPaths ?? [],
+        allowDuplicate: params.allowDuplicate,
+      }, {
+        allowedReadRoots: spawnContext.authorizedReadRoots,
+        allowedWriteRoots: spawnContext.authorizedWriteRoots,
+        providerBridge: spawnContext.providerBridge,
+      });
+      const text = spawned.duplicateSuppressed
+        ? `Pi Sigma duplicate spawn suppressed: existing ${spawned.task.status} task ${spawned.task.taskId} (${spawned.task.role} · ${spawned.task.taskTitle}) has the same objective and authorization envelope. Use subagent_status with includeReport: true to read its report, or subagent_collect to wait for it.`
+        : `Pi Sigma child spawned: ${spawned.task.taskId} · ${spawned.task.role} · ${spawned.task.taskTitle} · status ${spawned.task.status}. Collect later with subagent_collect({ taskIds: ["${spawned.task.taskId}"] }).`;
+      return {
+        content: [{ type: "text", text }],
+        details: taskDetails(spawned.task, { duplicateSuppressed: spawned.duplicateSuppressed }),
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "subagent_collect",
+    label: "Pi Sigma Collect",
+    description: "Block until the given Pi Sigma tasks (or all currently active tasks) reach terminal states, then return their reports and a board snapshot. Timeout or abort never cancels the children.",
+    promptSnippet: "Collect results from previously spawned Pi Sigma children",
+    promptGuidelines: [
+      "Omit taskIds to wait for all currently active tasks; specify ids to wait only for those.",
+      "A collect timeout (default 1800s) returns an intermediate snapshot with the still-running tasks listed; they keep running and can be collected again later.",
+      "Terminal reports returned by collect are marked reconciled (E7).",
+    ],
+    executionMode: "parallel",
+    parameters: Type.Object({
+      taskIds: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Exact task ids or unambiguous prefixes; omit to wait for all active tasks" })),
+      timeoutSeconds: Type.Optional(Type.Number({ minimum: 1, maximum: 86_400, description: "Collect wait limit, default 1800 seconds" })),
+    }),
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+      const runtime = getRuntime(ctx);
+      if (!runtime) {
+        return {
+          content: [{ type: "text", text: "Pi Sigma collect requires a persisted parent session." }],
+          details: { status: "failed", reason: "parent session is not persisted" },
+        };
+      }
+      const controller = signal ? undefined : new AbortController();
+      try {
+        const targetCount = params.taskIds?.length ?? "all active";
+        ctx.ui.setStatus("pi-sigma", `collecting ${targetCount} Pi Sigma task(s) · /live`);
+        onUpdate?.({
+          content: [{ type: "text", text: `Pi Sigma collect: waiting for ${targetCount} task(s) to reach a terminal state` }],
+          details: { taskIds: params.taskIds ?? null },
+        });
+        const result = await runtime.manager.collect(params.taskIds, signal ?? controller!.signal, {
+          timeoutSeconds: params.timeoutSeconds ?? 1800,
+        });
+        const parts = ["# Pi Sigma collect results", ""];
+        if (result.items.length === 0) parts.push("No terminal tasks were collected.", "");
+        for (const item of result.items) {
+          parts.push(`## ${item.taskId} · ${item.status} · ${item.role} · ${item.title}`, "");
+          parts.push(item.report ?? "(no report artifact)", "");
+        }
+        if (result.unfinished.length > 0) {
+          parts.push("## Still running", "");
+          const reason = result.timedOut
+            ? `collect timed out after ${params.timeoutSeconds ?? 1800}s`
+            : "collect was interrupted";
+          parts.push(
+            `${reason}; task(s) ${result.unfinished.join(", ")} are still active and were NOT cancelled. `
+            + "Collect again later or cancel explicitly if needed.",
+            "",
+          );
+        }
+        return {
+          content: [{ type: "text", text: parts.join("\n") }],
+          details: result,
+        };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return {
+          content: [{ type: "text", text: `Pi Sigma collect failed: ${message}` }],
+          details: { status: "failed", reason: message },
+        };
+      } finally {
+        ctx.ui.setStatus("pi-sigma", undefined);
+      }
+    },
+  });
+
+  pi.registerTool({
     name: "subagent_message",
     label: "Pi Sigma Message",
     description: "Send a correction or additional context to one active Pi Sigma child. This continues the same task and does not create a child.",
@@ -268,12 +425,12 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent_revive",
     label: "Pi Sigma Revive",
-    description: "Resume a failed, cancelled, or orphaned Pi Sigma task in its preserved child session. The task id, role, and permission envelope remain unchanged.",
-    promptSnippet: "Revive preserved failed, cancelled, or orphaned Pi Sigma work in the same child session",
+    description: "Resume a failed, cancelled, or orphaned Pi Sigma task in its preserved child session, or continue a completed task's session with new requirements (E6 reuse). The task id, role, and permission envelope remain unchanged.",
+    promptSnippet: "Revive preserved failed/cancelled work or continue a completed Pi Sigma session",
     promptGuidelines: [
-      "Use only after subagent_status shows a failed, cancelled, or orphaned task and there is a concrete reason continuation can now succeed.",
-      "A revive reuses the exact child session and permissions, creates one cumulative attempt, and never starts an automatic sibling retry.",
-      "Do not use revive for completed work; dispatch a new task until Phase 3 continuation reuse is implemented.",
+      "Use only after subagent_status shows a failed, cancelled, orphaned, or reusable completed task and there is a concrete reason continuation can succeed.",
+      "A revived attempt reuses the exact child session and permissions, creates one cumulative attempt, and never starts an automatic sibling retry; budget is MAX_REVIVES=3 total revives per task.",
+      "For completed tasks this is E6 warm continuation: the child sees its previous report conclusion plus your new requirements; the previous scratch root may have been cleaned up.",
     ],
     executionMode: "parallel",
     parameters: Type.Object({
@@ -437,12 +594,13 @@ async function showTasks(ctx: ExtensionCommandContext, manager: TaskManager | un
       isUnreconciled(task) ? "UNRECONCILED" : "",
       task.reviveCount ? `REVIVED ${task.reviveCount}` : "",
       followUps ? `FOLLOW-UPS ${followUps}` : "",
+      manager.reusable(task.taskId) ? "REUSABLE" : "",
     ].filter(Boolean).join(" · ");
     return `${task.status}${indicators ? ` · ${indicators}` : ""} · ${task.role} · ${task.taskTitle} · ${task.taskId.slice(0, 8)}`;
   }));
   if (!selected) return;
   const task = tasks.find((candidate) => selected.endsWith(candidate.taskId.slice(0, 8)));
-  if (task) ctx.ui.notify(formatTask(task), "info");
+  if (task) ctx.ui.notify(formatTask(task, manager.reusable(task.taskId)), "info");
 }
 
 function formatRelativeSeconds(iso: string): string {
@@ -453,9 +611,9 @@ function formatRelativeSeconds(iso: string): string {
   return `${Math.floor(seconds / 60)}m ${seconds % 60}s ago`;
 }
 
-function formatTask(task: TaskRecord): string {
+function formatTask(task: TaskRecord, reusable = false): string {
   return [
-    `${task.status}: ${task.role} · ${task.taskTitle}`,
+    `${task.status}: ${task.role} · ${task.taskTitle}${reusable ? " · REUSABLE" : ""}`,
     `Task: ${task.taskId}`,
     `Attempts: ${task.attempts.length} total · ${task.reviveCount ?? 0} revive(s)`,
     `Follow-ups: ${task.followUps?.length ?? 0} total · ${task.followUps?.filter((followUp) => !followUp.ackedAt).length ?? 0} unacked`,

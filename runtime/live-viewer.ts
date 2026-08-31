@@ -426,8 +426,9 @@ export class SigmaLiveViewer implements Component, Focusable {
     const followUps = task.followUps?.length ?? 0;
     const unacked = task.followUps?.filter((followUp) => !followUp.ackedAt).length ?? 0;
     const revive = task.reviveCount ? ` · REVIVED ${task.reviveCount}/${MAX_REVIVES}` : "";
+    const reusable = this.manager.reusable(task.taskId) ? " · REUSABLE" : "";
     const messages = followUps ? ` · FOLLOW-UPS ${followUps}${unacked ? ` (${unacked} unacked)` : ""}` : "";
-    const suffix = `${task.status}${isUnreconciled(task) ? " · UNRECONCILED" : ""}${revive}${messages} · ${task.role} · ${model.provider}/${model.model} · ${formatElapsed(task.startedAt, task.finishedAt)} · attempt ${task.attemptNumber} · ${task.taskId.slice(0, 8)}`;
+    const suffix = `${task.status}${isUnreconciled(task) ? " · UNRECONCILED" : ""}${revive}${reusable}${messages} · ${task.role} · ${model.provider}/${model.model} · ${formatElapsed(task.startedAt, task.finishedAt)} · attempt ${task.attemptNumber} · ${task.taskId.slice(0, 8)}`;
     const text = `${icon} ${task.taskTitle}  ${suffix}`;
     return selected ? this.theme.fg("accent", `› ${text}`) : `  ${text}`;
   }

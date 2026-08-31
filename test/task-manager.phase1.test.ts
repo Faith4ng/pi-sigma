@@ -568,10 +568,15 @@ test("failed task revives the same child session and preserves prior attempt art
     assert.match(childPrompts[1], /Continue with: Resume using the preserved evidence/);
     const withoutScratch = (roots: string[]) => roots.filter((root) => !root.includes("/pi-sigma/"));
     assert.deepEqual(withoutScratch(readRoots[1]).sort(), withoutScratch(readRoots[0]).sort());
-    await assert.rejects(
-      harness.manager.revive({ taskId: revived.task.taskId, message: "continue again" }, new AbortController().signal),
-      /completed successfully/,
-    );
+    // E6: completed tasks continue in the same session instead of being rejected.
+    const continued = await harness.manager.revive({
+      taskId: revived.task.taskId,
+      message: "continue again",
+    }, new AbortController().signal);
+    assert.equal(continued.task.status, "completed");
+    assert.equal(continued.task.reviveCount, 2);
+    assert.equal(continued.task.attemptNumber, 3);
+    assert.match(childPrompts[2], /\[Pi Sigma continuation — building on your completed task\]/);
   } finally {
     cleanup(harness);
   }

@@ -101,6 +101,7 @@ export interface ReviveHistoryRecord {
   sessionPath?: string;
   reason: string;
   message: string;
+  kind?: "revive" | "continuation";
 }
 
 export interface PendingRevive {
@@ -110,6 +111,9 @@ export interface PendingRevive {
   reason: string;
   message: string;
   revivedAt: string;
+  kind?: "revive" | "continuation";
+  /** For continuation reuse: extracted Conclusion section of the prior report. */
+  previousConclusion?: string;
 }
 
 export interface SystemSnapshot {
@@ -214,6 +218,39 @@ export interface ReviveRequest {
   idleTimeoutSeconds?: number;
 }
 
+export interface SpawnResult {
+  task: TaskRecord;
+  duplicateSuppressed: boolean;
+}
+
+export interface CollectItem {
+  taskId: string;
+  status: TaskStatus;
+  role: SigmaRole;
+  title: string;
+  report?: string;
+  error?: string;
+}
+
+export interface CollectResult {
+  items: CollectItem[];
+  /** Task ids that were still active when collection timed out or was aborted. */
+  unfinished: string[];
+  board: TaskBoard;
+  timedOut: boolean;
+  aborted: boolean;
+}
+
+export interface ReuseConfig {
+  maxSessionsPerRole: number;
+  windowMinutes: number;
+}
+
+export const DEFAULT_REUSE_CONFIG: ReuseConfig = {
+  maxSessionsPerRole: Number(process.env.PI_SIGMA_REUSE_MAX_PER_ROLE ?? 2),
+  windowMinutes: Number(process.env.PI_SIGMA_REUSE_WINDOW_MINUTES ?? 120),
+};
+
 export interface TaskStatusView {
   taskId: string;
   status: TaskStatus;
@@ -230,6 +267,8 @@ export interface TaskStatusView {
   unackedFollowUps: number;
   reviveCount: number;
   revivedFrom?: RevivedFrom;
+  /** Whether this terminal task is currently eligible for revive/continuation reuse. */
+  reusable?: boolean;
   reconciled: boolean;
   reconciledAt?: string;
   report?: string;
@@ -262,6 +301,7 @@ export interface TaskBoard {
     followUps: number;
     unackedFollowUps: number;
     reviveCount: number;
+    reusable: boolean;
   }>;
 }
 
