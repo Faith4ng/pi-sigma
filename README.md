@@ -38,6 +38,7 @@ npm run verify:runtime
 ```bash
 npm run test:rpc:e1  # streaming 中 steer + correlated ack
 npm run test:rpc:e2  # cancel 后以同 task/session id revive
+npm run test:rpc:e4e6  # spawn×2 → 部分 collect → completed 会话 continuation
 ```
 
 `install:runtime` 不会删除已有 runtime；如目标不是正确 symlink，会先移动到 `/tmp` 备份。

@@ -12,7 +12,7 @@
 - Runtime source：`runtime/`（Git source of truth）
 - Live deployment：`~/.pi/agent/extensions/pi-sigma-runtime` → 本仓库 `runtime/` symlink
 - Tests：`npm test`（Node.js native test runner，含 Phase 3 用例）
-- Real RPC verification：`npm run test:rpc:e1`、`npm run test:rpc:e2`（调用 provider）
+- Real RPC verification：`npm run test:rpc:e1`、`npm run test:rpc:e2`、`npm run test:rpc:e4e6`（调用 provider）
 
 ## 0. 背景与架构事实
 
@@ -583,8 +583,9 @@ E1 的 follow-up envelope 与角色指令更新（见 2.3），确保 child 把�
 - 同一任务多 waiter 兑现；collect 自动 reconcile；completed 延续 envelope 与前轮 Conclusion
 - reuse 窗口 / 角色池上限 / revive 预算的 REUSABLE 判定
 
-额外 opt-in 集成脚本：`scripts/verify-e1-steer.ts` 与
-`scripts/verify-e2-revive.ts`。它们调用真实 provider，因此不并入默认 `npm test`。
+额外 opt-in 集成脚本：`scripts/verify-e1-steer.ts`、
+`scripts/verify-e2-revive.ts` 与 `scripts/verify-e4-e6.ts`。它们调用真实 provider，
+因此不并入默认 `npm test`。
 
 ## 10. 明确不借鉴的项
 

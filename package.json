@@ -6,6 +6,7 @@
     "test": "node --test --test-concurrency=1 test/*.test.ts",
     "test:rpc:e1": "node scripts/verify-e1-steer.ts",
     "test:rpc:e2": "node scripts/verify-e2-revive.ts",
+    "test:rpc:e4e6": "node scripts/verify-e4-e6.ts",
     "install:runtime": "bash scripts/link-runtime.sh",
     "verify:runtime": "bash scripts/verify-runtime-link.sh"
   }
