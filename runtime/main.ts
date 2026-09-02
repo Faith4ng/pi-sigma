@@ -21,7 +21,7 @@ import { openLiveViewer } from "./live-viewer.ts";
 import { runnerFor, selectBackend, type SigmaBackend } from "./backend.ts";
 import { Herdr, detectContext } from "./herdr.ts";
 import { StateStore } from "./storage.ts";
-import { TaskManager } from "./task-manager.ts";
+import { TaskManager, attemptDurationSeconds } from "./task-manager.ts";
 import { ROLES, type SigmaRole, type TaskRecord } from "./types.ts";
 import type { ChildProviderBridge } from "./types.ts";
 
@@ -140,9 +140,10 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
           return;
         }
         const task = result.task;
-        const seconds = task.startedAt && task.finishedAt
-          ? Math.max(0, Math.round((Date.parse(task.finishedAt) - Date.parse(task.startedAt)) / 1000))
-          : undefined;
+        // Per-attempt, not per-task: a resumed child must not report the idle
+        // time between its two rounds as if it had been working (measured: a
+        // ~30s continuation pushed as `completed (51m01s)`).
+        const seconds = attemptDurationSeconds(task);
         const outcome = task.status === "completed" ? "completed" : task.status;
         const head = `Pi Sigma ${task.role} ${task.taskId} ${outcome}${seconds !== undefined ? ` (${formatElapsedSeconds(seconds)})` : ""}.`;
         const followUp = task.childSessionPath

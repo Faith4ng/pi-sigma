@@ -166,7 +166,8 @@ export class TaskManager {
           title: task.taskTitle,
           status: task.status as "starting" | "running" | "retrying",
           phase: task.currentPhase ?? "unknown",
-          activeForSeconds: elapsedSeconds(task.startedAt ?? task.createdAt, now),
+          // Resumed tasks would otherwise show the gap between rounds as runtime.
+          activeForSeconds: attemptDurationSeconds(task, now) ?? elapsedSeconds(task.startedAt ?? task.createdAt, now),
           followUps: task.followUps?.length ?? 0,
           unackedFollowUps: task.followUps?.filter((followUp) => !followUp.ackedAt).length ?? 0,
           reviveCount: task.reviveCount ?? 0,
@@ -1233,6 +1234,28 @@ function withoutScratchRoot(roots: readonly string[], scratchRoot: string | unde
   if (!scratchRoot) return [...roots];
   const scratch = canonicalExistingAncestor(scratchRoot);
   return roots.filter((root) => canonicalExistingAncestor(root) !== scratch);
+}
+
+/**
+ * Wall time of the *latest attempt*, not of the task's whole life.
+ *
+ * Measured on a live resumed turn: a continuation that took ~30s was pushed as
+ * `completed (51m01s)`, because `task.startedAt` is assigned once with `??=`
+ * and is never reset by revive — so the idle gap between two rounds got billed
+ * to the second one. Any "how long did this take" surface must go through here
+ * (the result push and the Job Board's activeForSeconds both did).
+ */
+export function attemptDurationSeconds(
+  task: Pick<TaskRecord, "startedAt" | "finishedAt" | "attempts">,
+  now?: number,
+): number | undefined {
+  const attempt = task.attempts?.[task.attempts.length - 1];
+  const startedAt = attempt?.startedAt ?? task.startedAt;
+  if (!startedAt) return undefined;
+  const endedAt = attempt?.finishedAt ?? task.finishedAt;
+  const end = endedAt ? Date.parse(endedAt) : (now ?? Date.now());
+  if (!Number.isFinite(end)) return undefined;
+  return Math.max(0, Math.round((end - Date.parse(startedAt)) / 1000));
 }
 
 function elapsedSeconds(startedAt: string, now: number): number {

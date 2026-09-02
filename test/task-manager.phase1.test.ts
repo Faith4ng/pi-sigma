@@ -822,3 +822,33 @@ test("follow-ups stay bound to their attempt and are not replayed on an automati
     cleanup(harness);
   }
 });
+
+// A resumed turn is timed on its own attempt. Regression caught in the live
+// path: a ~30s continuation was pushed as `completed (51m01s)` because the
+// task's single `startedAt` (assigned with ??=, never reset by revive) spans the
+// idle gap between rounds.
+test("attemptDurationSeconds times the latest attempt, not the task's life", async () => {
+  const { attemptDurationSeconds } = await import("../runtime/task-manager.ts");
+  const t = (over: any = {}) => ({
+    startedAt: "2026-09-02T22:49:19.000Z",
+    finishedAt: "2026-09-02T23:40:20.000Z",
+    attempts: [
+      { startedAt: "2026-09-02T22:49:19.000Z", finishedAt: "2026-09-02T22:51:55.000Z" },
+      { startedAt: "2026-09-02T23:39:50.000Z", finishedAt: "2026-09-02T23:40:20.000Z" },
+    ],
+    ...over,
+  });
+  // 51m01s would be the wrong answer the old code produced; 30s is the resume.
+  assert.equal(attemptDurationSeconds(t() as never), 30);
+  // A single-attempt task is unchanged by this.
+  assert.equal(
+    attemptDurationSeconds(t({ attempts: [{ startedAt: "2026-09-02T22:49:19.000Z", finishedAt: "2026-09-02T22:51:55.000Z" }] }) as never),
+    156,
+  );
+  // An attempt still running is timed against `now`.
+  assert.equal(
+    attemptDurationSeconds({ startedAt: t().startedAt, finishedAt: undefined, attempts: [{ startedAt: "2026-09-02T23:39:50.000Z", finishedAt: undefined }] } as never, Date.parse("2026-09-02T23:40:00.000Z")),
+    10,
+  );
+  assert.equal(attemptDurationSeconds({ startedAt: undefined, finishedAt: undefined, attempts: [] } as never), undefined);
+});
