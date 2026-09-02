@@ -918,7 +918,9 @@ export class HerdrSocket extends EventEmitter {
         socket.removeListener("error", onConnectError);
         this.socket = socket;
         this.closed = false;
-        socket.on("data", (chunk) => this.consume(chunk));
+        // No encoding is set on the socket, so flowing-mode chunks are Buffers;
+        // the cast only says so (node's types widen it to string | Buffer).
+        socket.on("data", (chunk) => this.consume(chunk as Buffer));
         socket.on("error", (error) => this.emit("socket_error", error));
         socket.on("close", () => this.handleClose());
         if (this.subscriptions.length) {

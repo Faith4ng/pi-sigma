@@ -12,6 +12,11 @@
     "probe:agent-state": "node scripts/probe-agent-state.ts",
     "probe:herdr:plumb": "node scripts/probe-herdr.ts --no-prompt",
     "install:runtime": "bash scripts/link-runtime.sh",
-    "verify:runtime": "bash scripts/verify-runtime-link.sh"
+    "verify:runtime": "bash scripts/verify-runtime-link.sh",
+    "typecheck": "bash scripts/typecheck.sh"
+  },
+  "devDependencies": {
+    "@types/node": "^26.4.1",
+    "typescript": "^7.0.2"
   }
 }

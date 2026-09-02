@@ -91,7 +91,7 @@ async function main(): Promise<void> {
     cwd: "/tmp",
     env: { PI_SIGMA_TASK_ID: taskId, PI_SIGMA_ROLE: "explorer" },
   });
-  check("tab create", Boolean(tab.tab_id && pane.pane_id), `tab=${tab.tab_id} pane=${pane.pane_id} focused=${pane.focused}`);
+  check("tab create", Boolean(tab.tab_id && pane.pane_id), `tab=${tab.tab_id} pane=${pane.pane_id} focused=${(pane as unknown as { focused?: boolean }).focused}`);
 
   // `focused_tab_id` from the snapshot is the only trustworthy UI-focus signal;
   // the per-pane `focused` field means "focused within its own tab" (修正④).

@@ -24,7 +24,7 @@ const defaultPaneGate = () => paneBackendAvailable();
 
 export function selectBackend(
   env: NodeJS.ProcessEnv = process.env,
-  gate: () => { available: boolean; reason: string } = defaultPaneGate,
+  gate: () => { available: boolean; reason?: string } = defaultPaneGate,
 ): BackendChoice {
   const requested = (env.PI_SIGMA_BACKEND ?? "auto").trim().toLowerCase();
   if (requested === "rpc" || requested === "headless") {
@@ -35,7 +35,7 @@ export function selectBackend(
   if (requested === "pane") {
     return probed.available
       ? { backend: "pane", reason: "PI_SIGMA_BACKEND=pane" }
-      : { backend: "rpc", reason: `pane requested but unavailable: ${probed.reason}` };
+      : { backend: "rpc", reason: `pane requested but unavailable: ${probed.reason ?? "no reason given"}` };
   }
   if (requested !== "auto") {
     // A typo must degrade to detection, never to a backend that cannot run.
@@ -44,11 +44,11 @@ export function selectBackend(
     // on a bare SSH session broke every child spawn instead of falling back.
     return probed.available
       ? { backend: "pane", reason: `unknown PI_SIGMA_BACKEND="${requested}"; auto-detected pane` }
-      : { backend: "rpc", reason: `unknown PI_SIGMA_BACKEND="${requested}" and no usable herdr: ${probed.reason}` };
+      : { backend: "rpc", reason: `unknown PI_SIGMA_BACKEND="${requested}" and no usable herdr: ${probed.reason ?? "no reason given"}` };
   }
   return probed.available
     ? { backend: "pane", reason: "herdr detected" }
-    : { backend: "rpc", reason: `no usable herdr session: ${probed.reason}` };
+    : { backend: "rpc", reason: `no usable herdr session: ${probed.reason ?? "no reason given"}` };
 }
 
 export function runnerFor(backend: SigmaBackend): ChildRunner {

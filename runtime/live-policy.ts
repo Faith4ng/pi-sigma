@@ -4,7 +4,11 @@
  */
 import type { TaskRecord, TaskStatus } from "./types.ts";
 
-const LIVE_STATUSES: readonly TaskStatus[] = ["queued", "starting", "running", "retrying", "blocked"];
+// `blocked` is deliberately absent: it is a herdr *agent* state, not a
+// TaskStatus (the blocked-routing work in §9/H5 is still undone). Listing it
+// here only made the reader believe blocked children were treated as live —
+// tsc caught it as a literal outside the union.
+const LIVE_STATUSES: readonly TaskStatus[] = ["queued", "starting", "running", "retrying"];
 const TERMINAL_STATUSES: readonly TaskStatus[] = ["completed", "failed", "cancelled", "orphaned"];
 
 export function isActiveTask(status: TaskStatus): boolean {

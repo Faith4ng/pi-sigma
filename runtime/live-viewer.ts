@@ -610,7 +610,11 @@ export async function openLiveViewer(
   };
 
   if (options.preferTab) {
-    const { target: solo } = resolveLiveJump(tasks, taskId);
+    // `alive` is not decoration: the branch below reports *why* there is no
+    // single target (several children vs none). Dropping it made `/live` throw
+    // `alive is not defined` for every case except exactly one active child —
+    // which is also why it passed unnoticed: the 1-child path returns early.
+    const { target: solo, alive } = resolveLiveJump(tasks, taskId);
     if (solo) {
       const jumped = await jumpToTab(solo);
       if (jumped.ok) return;

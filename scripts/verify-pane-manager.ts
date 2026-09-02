@@ -154,7 +154,7 @@ if (!again.duplicateSuppressed) {
 console.log(`[duplicate guard] suppressed=${again.duplicateSuppressed} sameTask=${again.task.taskId === spawned.task.taskId}`);
 
 const board = manager.board();
-console.log(`[board] active=${board.active.length} unreconciled=${board.unreconciled.length} reusable=${board.reusable?.length ?? 0}`);
+console.log(`[board] active=${board.active.length} unreconciled=${board.unreconciled.length} reusable=${board.unreconciled.filter((entry) => entry.reusable).length}`);
 manager.reconcile(spawned.task.taskId);
 console.log(`[after reconcile] unreconciled=${manager.board().unreconciled.length}`);
 
