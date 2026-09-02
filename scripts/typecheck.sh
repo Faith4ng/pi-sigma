@@ -11,7 +11,34 @@
 # live in the global install and resolve at runtime; vendoring their .d.ts here
 # would freeze the tree against one pi version. Everything else is a hard failure.
 set -uo pipefail
-out="$(node_modules/.bin/tsc -p tsconfig.json --noEmit 2>&1 || true)"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+
+# A missing compiler must never read as a clean tree. This happened for real:
+# `rm -rf node_modules` took tsc with it, the command produced no output at all,
+# `grep -c` returned 0, and the script printed "0 real error(s)" and exited 0 —
+# the same vacuous-pass class this file exists to catch.
+if [ ! -x node_modules/.bin/tsc ]; then
+  echo "typecheck: FAIL — node_modules/.bin/tsc is missing; run \`npm install\`" >&2
+  exit 1
+fi
+if [ ! -d node_modules/@earendil-works/pi-coding-agent ]; then
+  echo "typecheck: FAIL — pi types are not linked; run \`npm run link-pi-types\` (unresolved @earendil-works/* hides real errors)" >&2
+  exit 1
+fi
+
+set +e
+out="$(node_modules/.bin/tsc -p tsconfig.json --noEmit 2>&1)"
+status=$?
+set -e
+if ! printf '%s\n' "$out" | grep -qE 'error TS|^(runtime|scripts|test)/'; then
+  # Silence is only acceptable when tsc itself says it is.
+  if [ "$status" -ne 0 ]; then
+    printf '%s\n' "$out"
+    echo "typecheck: FAIL — tsc exited $status without a parseable report (compiler did not run normally)" >&2
+    exit 1
+  fi
+fi
 total=$(printf '%s\n' "$out" | grep -c 'error TS' || true)
 noise=$(printf '%s\n' "$out" | grep 'error TS2307' | grep -c '@earendil-works/' || true)
 real=$((total - noise))
