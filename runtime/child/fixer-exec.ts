@@ -27,13 +27,38 @@ const parameters = Type.Object({
   timeoutSeconds: Type.Optional(Type.Number({ description: `Wall limit, default ${DEFAULT_TIMEOUT_SECONDS}s, max ${MAX_TIMEOUT_SECONDS}s` })),
 });
 
+/**
+ * The single result shape of `run`. Both branches (blocked / executed) must
+ * return exactly this, or pi's `AgentTool` generic infers a union of two
+ * different `details` objects and the tool no longer type-checks — tsc caught
+ * that as an assignment failure on the whole `execute`. One shape also means a
+ * consumer never has to guess which keys exist.
+ */
+interface ExecDetails {
+  status: string;
+  reason?: string;
+  // readonly, because that is what the policy layer hands back (`ExecDecision`)
+  // — widening it here would only hide the real shape from consumers.
+  requested?: readonly string[];
+  argv?: readonly string[];
+  exitCode?: number | null;
+  // a signal *name* (`SIGTERM`, …), not a number: this comes from the spawned
+  // child's exit, and tsc caught me guessing.
+  signal?: string | null;
+  durationMs?: number;
+  timedOut?: boolean;
+  aborted?: boolean;
+  truncated?: boolean;
+  spawnError?: string;
+}
+
 const runTool = defineTool({
   name: "run",
   label: "Run Verification Command",
   description:
     "Run one allowlisted verification command (npm test, a repo probe/verify script, read-only git, or herdr status reads) and return its exit code and output. Not a shell: argv only, allowlisted programs, no writes to git state, no spawning agents.",
   parameters,
-  async execute(_toolCallId, params, signal) {
+  async execute(_toolCallId, params, signal): Promise<{ content: Array<{ type: "text"; text: string }>; details: ExecDetails }> {
     const context = { cwd: process.cwd() };
     const decision = validateExecRequest(params.command, context);
     if (!decision.ok || !decision.argv) {

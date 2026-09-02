@@ -73,7 +73,15 @@ export function installAutoName(pi: ExtensionAPI): void {
 
     let excerpt: string;
     try {
-      excerpt = buildAutoNameExcerpt(ctx.sessionManager.buildSessionContext().messages);
+      // `buildSessionContext` exists on pi's concrete session manager but is not
+      // part of the `ReadonlySessionManager` type extensions receive. The
+      // try/catch below already assumed it might be absent; say so in types too
+      // instead of silencing the whole call site (tsc flagged the blind access).
+      const manager = ctx.sessionManager as unknown as {
+        buildSessionContext?: () => { messages: Parameters<typeof buildAutoNameExcerpt>[0] };
+      };
+      if (typeof manager.buildSessionContext !== "function") return;
+      excerpt = buildAutoNameExcerpt(manager.buildSessionContext().messages);
     } catch {
       return;
     }

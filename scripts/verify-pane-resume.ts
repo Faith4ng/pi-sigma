@@ -100,7 +100,11 @@ const revived = await manager.revive(
     timeoutSeconds: 180,
   },
   signal,
-  options,
+  // ⚠ Previously this passed `options` (spawn permission roots) into the
+  // `ReviveOptions` slot, where it type-checked only because the object had no
+  // properties in common with the expected type. A resumed child inherits the
+  // roots persisted on its task record, so the correct call is the two-argument
+  // form — and this script was measuring the wrong thing until now.
 );
 const sessionTwo = revived.task.childSessionPath;
 console.log(`[step 2] status=${revived.task.status}`);

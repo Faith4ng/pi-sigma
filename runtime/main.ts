@@ -471,14 +471,18 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
             .filter((id): id is string => Boolean(id))
           : runtime.manager.board().active.map((task) => task.taskId);
         suppressPush(targetIds);
-        const controller = signal ?? new AbortController();
+        // ⚠ This used to be `signal ?? new AbortController()` followed by
+        // `controller.signal`: when a caller passed a real AbortSignal the
+        // union had no `.signal`, so `collect()` received `undefined` and the
+        // wait could not be cancelled at all. tsc found it; the union is gone.
+        const controller = signal ?? new AbortController().signal;
         try {
           ctx.ui.setStatus("pi-sigma", `waiting for ${targetIds.length || "all active"} Pi Sigma task(s) · /live`);
           onUpdate?.({
             content: [{ type: "text", text: `Pi Sigma: waiting for ${targetIds.length || "all active"} task(s) to settle` }],
             details: { taskIds: targetIds },
           });
-          const result = await runtime.manager.collect(targetIds, controller.signal, {
+          const result = await runtime.manager.collect(targetIds, controller, {
             timeoutSeconds: params.timeoutSeconds ?? 1800,
           });
           const parts = ["# Pi Sigma reports", ""];

@@ -5,6 +5,7 @@
  * answered yet, and an assistant message that merely ends on a tool call.
  */
 import assert from "node:assert/strict";
+import type { ChildRunOptions } from "../runtime/types.ts";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -97,17 +98,22 @@ test("a missing or blank envelope falls back to the raw task", () => {
 });
 
 test("a fresh child names a new session, a resumed child continues the file (D16/D17)", () => {
-  const base = {
+  // A typed fixture, not `as never`: the cast disabled checking for this whole
+  // call site (and made the spreads below illegal), which is precisely how the
+  // launch-argument tests could pass while asserting nothing.
+  const base: ChildRunOptions = {
     role: "explorer",
     prompt: "do it",
     name: "explorer: do it",
+    cwd: "/tmp/pi-sigma-unit",
+    parentSessionPath: "/tmp/pi-sigma-unit/parent.jsonl",
     sessionId: "016c70c0-ce03-4adc-bbff-69756c5edec5",
     sessionDir: "/tmp/pi-sigma-unit-sessions",
     attemptId: "d977bc19-dc25-454b-bd63-d530f911448a",
     timeoutSeconds: 60,
     idleTimeoutSeconds: 60,
     signal: new AbortController().signal,
-  } as never;
+  };
   const transcript = "/tmp/pi-sigma-unit-sessions/016c70c0.jsonl";
   const fresh = buildPaneChildArgs(base, "/tmp/pi-sigma-unit-agent", "/tmp/pi-sigma-unit-src");
   assert.ok(fresh.includes("--session-id"));
