@@ -217,6 +217,7 @@ function taskForDisk(task: TaskRecord): TaskRecord {
   const copy = JSON.parse(JSON.stringify(task)) as TaskRecord;
   delete copy.finalReport;
   delete copy.partialReport;
+  delete copy.liveOutput;
   copy.attempts = (Array.isArray(copy.attempts) ? copy.attempts : []).map((attempt) => {
     const attemptCopy = { ...attempt } as AttemptRecord;
     delete attemptCopy.report;

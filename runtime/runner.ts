@@ -5,12 +5,14 @@ import { homedir, platform } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StringDecoder } from "node:string_decoder";
+import { appendLiveOutputDelta } from "./live-output.ts";
 import {
   ROLE_TOOLS,
   type ChildFailureKind,
   type ChildFollowUpResult,
   type ChildRunOptions,
   type ChildRunResult,
+  type LiveOutputSnapshot,
   type SigmaRole,
   type SystemSnapshot,
 } from "./types.ts";
@@ -63,6 +65,9 @@ const ROLE_INSTRUCTIONS: Record<SigmaRole, string> = {
     "The filesystem guard is authoritative for both reads and writes.",
     "If the task is outside your role or cannot be completed with your available tools, stop early and report the reason. Do not attempt partial work that pretends to satisfy the task.",
     "You may receive parent follow-up messages during the task. Treat them as corrections to the current task, incorporate them, and ensure the final report still covers the original request.",
+    "Use the `run` tool for verification. It executes allowlisted commands only — `npm test`, `npm run probe:*|verify:*`, `node scripts/<file>.ts`, read-only git, and herdr status reads. It is not a shell: argv only, no redirects, no arbitrary programs.",
+    "When the task asks you to prove something works, run it with `run` and paste the raw output into your report. Code you did not execute must be labeled as unverified.",
+    "If `run` blocks a command, do not work around the policy: report the blocked reason and hand the exact command back to the parent to execute.",
     "Do not use bash or powershell. Do not create another subagent.",
   ].join("\n"),
 };
@@ -179,9 +184,9 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
   const sourceDir = dirname(extensionPath);
   const childExtensions = [
     ...(options.providerBridge ? [join(sourceDir, "child", "provider-bridge.ts")] : []),
-    join(sourceDir, "child", "session-lineage.ts"),
     join(sourceDir, "child", "access-guard.ts"),
     ...(options.role === "librarian" ? [join(sourceDir, "child", "librarian-tools.ts")] : []),
+    ...(options.role === "fixer" ? [join(sourceDir, "child", "fixer-exec.ts")] : []),
   ];
 
   const args = [
@@ -267,6 +272,7 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
     let forcedRetryable: boolean | undefined;
     let finished = false;
     let currentPhase = "starting child process";
+    let liveOutput: LiveOutputSnapshot | undefined;
     let lastActivityAt = Date.now();
     let lastProgressAt = 0;
     let lastProgressKey = "";
@@ -295,7 +301,7 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
     const progress = (
       phase: string,
       detail?: string,
-      settings: { force?: boolean; transient?: boolean } = {},
+      settings: { force?: boolean; transient?: boolean; liveOutput?: LiveOutputSnapshot | null } = {},
     ) => {
       currentPhase = phase;
       const now = Date.now();
@@ -308,6 +314,7 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
         detail,
         activityAt: new Date(lastActivityAt).toISOString(),
         transient: settings.transient,
+        ...(settings.liveOutput !== undefined ? { liveOutput: settings.liveOutput } : {}),
       });
     };
 
@@ -598,10 +605,13 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
       if (event.type === "message_end" && event.message?.role === "assistant") {
         const text = extractMessageText(event.message);
         if (text.trim()) lastAssistantText = text;
-        progress("assistant response complete", undefined, { force: true });
+        liveOutput = undefined;
+        progress("assistant response complete", undefined, { force: true, liveOutput: null });
       } else if (event.type === "message_start") {
-        if (event.message?.role === "assistant") progress("model response started", undefined, { force: true });
-        else if (event.message?.role === "user") {
+        if (event.message?.role === "assistant") {
+          liveOutput = undefined;
+          progress("model response started", undefined, { force: true, liveOutput: null });
+        } else if (event.message?.role === "user") {
           continuationExpected = false;
           settledWhileFollowUpPending = false;
           progress("prompt persisted", undefined, { force: true });
@@ -610,8 +620,18 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
         const updateType = String(event.assistantMessageEvent?.type ?? "");
         if (updateType.startsWith("thinking_")) {
           progress("model thinking", undefined, { transient: true });
+        } else if (updateType === "text_delta") {
+          const delta = event.assistantMessageEvent?.delta;
+          if (typeof delta === "string" && delta) {
+            liveOutput = appendLiveOutputDelta(
+              liveOutput,
+              delta,
+              new Date(lastActivityAt).toISOString(),
+            );
+          }
+          progress("model responding", undefined, { transient: true, liveOutput });
         } else if (updateType.startsWith("text_")) {
-          progress("model responding", undefined, { transient: true });
+          progress("model responding", undefined, { transient: true, liveOutput });
         } else if (updateType.startsWith("toolcall_")) {
           const toolName = event.assistantMessageEvent?.toolName;
           progress("model preparing tool", toolName ? String(toolName) : undefined, { transient: true });

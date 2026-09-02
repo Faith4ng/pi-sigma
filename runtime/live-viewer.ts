@@ -8,6 +8,9 @@ import {
 } from "@earendil-works/pi-tui";
 import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
+import { findTaskById, isActiveTask, resolveLiveJump } from "./live-policy.ts";
+import { mergeTranscriptWithLiveOutput } from "./live-output.ts";
+import { focusChildTab, openSessionTab } from "./pane-runner.ts";
 import { findSessionFile } from "./runner.ts";
 import type { TaskManager } from "./task-manager.ts";
 import { MAX_REVIVES, type TaskRecord, type TaskStatus } from "./types.ts";
@@ -119,9 +122,7 @@ export function taskSessionPath(task: TaskRecord, sessionDir: string): string | 
 }
 
 export function findTask(tasks: readonly TaskRecord[], idOrPrefix: string): TaskRecord | undefined {
-  const value = idOrPrefix.trim();
-  if (!value) return undefined;
-  return tasks.find((task) => task.taskId === value) ?? tasks.find((task) => task.taskId.startsWith(value));
+  return findTaskById(tasks, idOrPrefix);
 }
 
 /**
@@ -138,6 +139,10 @@ export class SigmaLiveViewer implements Component, Focusable {
   private readonly tui: { requestRender: () => void };
   private readonly done: (result: LiveViewerResult) => void;
   private readonly directTask: boolean;
+  /** Pane backend: the list doubles as a tab switcher. */
+  private readonly onJumpToTab: ((task: TaskRecord) => Promise<{ ok: boolean; label?: string; reason?: string }>) | undefined;
+  private readonly chooser: boolean;
+  private jumpError: string | undefined;
   private selectedTaskId: string | undefined;
   private mode: "tasks" | "transcript";
   private detailPane: "transcript" | "prompt" = "transcript";
@@ -160,6 +165,8 @@ export class SigmaLiveViewer implements Component, Focusable {
     tui: { requestRender: () => void };
     done: (result: LiveViewerResult) => void;
     taskId?: string;
+    onJumpToTab?: (task: TaskRecord) => Promise<{ ok: boolean; label?: string; reason?: string }>;
+    chooser?: boolean;
   }) {
     this.manager = options.manager;
     this.sessionDir = options.manager.getSessionDir();
@@ -171,6 +178,8 @@ export class SigmaLiveViewer implements Component, Focusable {
 
     const requested = options.taskId ? findTask(this.tasks, options.taskId) : undefined;
     this.directTask = Boolean(options.taskId);
+    this.onJumpToTab = options.onJumpToTab;
+    this.chooser = options.chooser === true && options.onJumpToTab !== undefined;
     this.selectedTaskId = requested?.taskId;
     this.mode = requested ? "transcript" : "tasks";
     if (requested) this.reloadTranscript(requested);
@@ -215,7 +224,21 @@ export class SigmaLiveViewer implements Component, Focusable {
     if (this.mode === "tasks") {
       if (this.keybindings.matches(data, "tui.select.up") || matchesKey(data, "up")) this.moveTask(-1);
       else if (this.keybindings.matches(data, "tui.select.down") || matchesKey(data, "down")) this.moveTask(1);
-      else if (this.keybindings.matches(data, "tui.select.confirm") || matchesKey(data, "enter")) this.openSelectedTask();
+      else if (this.chooser && /^[1-9]$/.test(data)) {
+        // Number keys are the fast path: the list order is on screen already.
+        const index = Number(data) - 1;
+        if (index < this.tasks.length) {
+          this.selectedIndex = index;
+          this.jumpSelected();
+        }
+      } else if (this.chooser && matchesKey(data, "t")) this.openSelectedTask();
+      else if (
+        this.keybindings.matches(data, "tui.select.confirm")
+        || matchesKey(data, "enter")
+      ) {
+        if (this.chooser) this.jumpSelected();
+        else this.openSelectedTask();
+      }
       else if (this.keybindings.matches(data, "tui.select.cancel")) this.close();
       else if (matchesKey(data, "r")) this.refresh();
       return;
@@ -295,7 +318,12 @@ export class SigmaLiveViewer implements Component, Focusable {
     if (this.mode === "tasks") {
       const unreconciledCount = this.tasks.filter(isUnreconciled).length;
       lines.push(row(this.theme.fg("accent", "Pi Sigma Live Agents")));
-      lines.push(row(this.theme.fg("muted", "Select a child to inspect its live native transcript")));
+      lines.push(row(this.theme.fg("muted", this.chooser
+        ? "Enter or 1-9: jump to that child's tab · t: read it here"
+        : "Select a child to inspect its live native transcript")));
+      if (this.jumpError) {
+        lines.push(row(this.theme.fg("warning", `last jump failed: ${this.jumpError}`)));
+      }
       if (unreconciledCount > 0) {
         lines.push(row(this.theme.fg("warning", `${unreconciledCount} terminal report(s) await reconciliation via subagent_status`)));
       }
@@ -314,7 +342,9 @@ export class SigmaLiveViewer implements Component, Focusable {
         }
       }
       lines.push(separator);
-      lines.push(row(this.theme.fg("muted", "↑/↓ select · Enter open · r refresh · Esc close")));
+      lines.push(row(this.theme.fg("muted", this.chooser
+        ? "\u2191/\u2193 select · Enter/1-9 jump to tab · t transcript · r refresh · Esc close"
+        : "\u2191/\u2193 select · Enter open · r refresh · Esc close")));
     } else {
       const task = this.currentTask();
       lines.push(row(this.theme.fg("accent", `Pi Sigma Live · ${task ? `${task.role}: ${task.taskTitle}` : "task unavailable"}`)));
@@ -338,7 +368,7 @@ export class SigmaLiveViewer implements Component, Focusable {
 
       this.lastContentLines = this.detailPane === "prompt"
         ? this.renderPromptContent(task, innerWidth)
-        : this.renderTranscriptContent(task);
+        : this.renderTranscriptContent(task, innerWidth);
       this.lastViewport = this.detailPane === "prompt" ? 14 : 9;
       const maxScroll = Math.max(0, this.lastContentLines.length - this.lastViewport);
       if (this.autoScroll) this.scrollOffset = maxScroll;
@@ -399,6 +429,20 @@ export class SigmaLiveViewer implements Component, Focusable {
     this.selectedIndex = (this.selectedIndex + delta + this.tasks.length) % this.tasks.length;
     this.selectedTaskId = this.tasks[this.selectedIndex]?.taskId;
     this.tui.requestRender();
+  }
+
+  /** Hand the user over to the child's own tab; stay put when that fails. */
+  private jumpSelected(): void {
+    const task = this.tasks[this.selectedIndex];
+    if (!task || !this.onJumpToTab) return;
+    void this.onJumpToTab(task).then((result) => {
+      if (result.ok) {
+        this.close();
+        return;
+      }
+      this.jumpError = result.reason ?? "cannot focus that tab";
+      this.tui.requestRender();
+    });
   }
 
   private openSelectedTask(): void {
@@ -474,24 +518,28 @@ export class SigmaLiveViewer implements Component, Focusable {
     return lines;
   }
 
-  private renderTranscriptContent(task: TaskRecord | undefined): string[] {
+  private renderTranscriptContent(task: TaskRecord | undefined, width: number): string[] {
     if (!task) return ["Task record disappeared; press Esc to return."];
     const path = taskSessionPath(task, this.sessionDir);
-    if (!path) {
+    if (!path && !task.liveOutput?.text) {
       return [
         "Child process is starting; native session file is not visible yet.",
         `Current phase: ${task.currentPhase ?? "unknown"}`,
         "This view will refresh automatically.",
       ];
     }
-    if (this.transcript.length === 0) {
+    if (this.transcript.length === 0 && !task.liveOutput?.text) {
       return [
         "Native session file is open; waiting for the first persisted message.",
         `Session: ${path}`,
         `Current phase: ${task.currentPhase ?? "unknown"}`,
       ];
     }
-    return this.transcript;
+    return mergeTranscriptWithLiveOutput(this.transcript, task.liveOutput).flatMap((line) => {
+      if (!line.startsWith("child-live ")) return [line];
+      const body = line.slice("child-live ".length);
+      return wrapText(body, Math.max(1, width - 9)).map((wrapped) => `child-live ${wrapped}`);
+    });
   }
 
   private styleTranscriptLine(line: string): string {
@@ -499,6 +547,7 @@ export class SigmaLiveViewer implements Component, Focusable {
     const kind = separator > 0 ? line.slice(0, separator) : line;
     const body = separator > 0 ? line.slice(separator + 1) : "";
     if (kind === "child") return this.theme.fg("accent", `◆ CHILD  ${body}`);
+    if (kind === "child-live") return this.theme.fg("accent", `◆ CHILD  ${body}`);
     if (kind === "tool") return this.theme.fg("muted", `↳ TOOL   ${body}`);
     if (kind === "tool-result") return this.theme.fg("muted", `← RESULT ${body}`);
     if (kind === "system") return this.theme.fg("dim", `• SYSTEM ${body}`);
@@ -520,6 +569,7 @@ export async function openLiveViewer(
   ctx: ExtensionCommandContext,
   manager: TaskManager,
   taskId?: string,
+  options: { preferTab?: boolean } = {},
 ): Promise<void> {
   const tasks = sortedTasks(manager.list());
   if (tasks.length === 0) {
@@ -530,6 +580,51 @@ export async function openLiveViewer(
     ctx.ui.notify(`Pi Sigma task not found: ${taskId}`, "warning");
     return;
   }
+  // Pane backend: the child *is* a real pi TUI in its own tab, so the best
+  // viewer is that tab. When several children are alive the choice stays with
+  // the user — the list below doubles as a tab switcher instead of guessing.
+  const jumpToTab = async (target: TaskRecord): Promise<{ ok: boolean; label?: string; reason?: string }> => {
+    const focused = focusChildTab(target);
+    if (focused.ok) {
+      ctx.ui.notify(
+        `Focused ${focused.label}. It is a real pi session \u2014 type in it to steer, Esc to interrupt its turn. `
+          + "Use the herdr prefix to come back here.",
+        "info",
+      );
+      return focused;
+    }
+    // The live tab was reclaimed, but the transcript is durable: bring the real
+    // TUI back as a view-only tab rather than falling back to plain text.
+    const archived = taskSessionPath(target, manager.getSessionDir()) ?? target.childSessionPath;
+    if (!archived) return { ok: false, reason: focused.reason ?? "no transcript on disk" };
+    const reopened = await openSessionTab(target, archived);
+    if (reopened.ok) {
+      ctx.ui.notify(
+        `Reopened ${reopened.label} from its transcript (view-only: read/grep/find/ls). `
+          + (reopened.reopened ? "It was already open." : "The live tab had already been reclaimed."),
+        "info",
+      );
+      return reopened;
+    }
+    return { ok: false, reason: reopened.reason ?? "cannot reopen the tab" };
+  };
+
+  if (options.preferTab) {
+    const { target: solo } = resolveLiveJump(tasks, taskId);
+    if (solo) {
+      const jumped = await jumpToTab(solo);
+      if (jumped.ok) return;
+      ctx.ui.notify(`Cannot reach that child's tab (${jumped.reason}); showing the transcript here.`, "info");
+    } else {
+      ctx.ui.notify(
+        alive.length > 1
+          ? `${alive.length} Pi Sigma children are running \u2014 pick which one to jump to.`
+          : "No child is running \u2014 pick one to reopen its tab.",
+        "info",
+      );
+    }
+  }
+
   if (!ctx.hasUI || ctx.mode !== "tui") {
     const selected = taskId ? findTask(tasks, taskId) : tasks[0];
     ctx.ui.notify(selected ? formatLiveTask(selected, manager.getSessionDir()) : "No task selected", "info");
@@ -543,6 +638,8 @@ export async function openLiveViewer(
     tui,
     done,
     taskId,
+    onJumpToTab: options.preferTab ? jumpToTab : undefined,
+    chooser: options.preferTab === true,
   }), {
     overlay: true,
     overlayOptions: { width: "96%", maxHeight: "85%" },
@@ -622,8 +719,7 @@ function sortedTasks(tasks: readonly TaskRecord[]): TaskRecord[] {
 }
 
 function isActive(status: TaskStatus): boolean {
-  return status === "queued" || status === "starting" || status === "running" || status === "retrying";
-}
+  return isActiveTask(status);}
 
 function isUnreconciled(task: TaskRecord): boolean {
   return !isActive(task.status) && task.reconciled !== true;

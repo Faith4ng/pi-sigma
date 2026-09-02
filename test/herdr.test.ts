@@ -1,0 +1,285 @@
+/**
+ * Unit tests for the pure/deterministic parts of runtime/herdr.ts.
+ *
+ * The live-server behaviour is covered separately by `npm run probe:herdr`
+ * (scripts/probe-herdr.ts); these tests pin the guards that cannot be
+ * reproduced on demand against a running server — notably the backlog-replay
+ * filter and derived request-id matching.
+ */
+import assert from "node:assert/strict";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import {
+  HERDR_EVENT,
+  OwnedSurfaces,
+  HerdrError,
+  HerdrSocket,
+  canonicalEventName,
+  decodeBlockedLabel,
+  detectContext,
+  encodeBlockedLabel,
+  herdrCli,
+  herdrCliAsync,
+  parseStatus,
+  toAgentName,
+  toPaneLabel,
+} from "../runtime/herdr.ts";
+
+/** Point HERDR_BIN_PATH at a stub so exit/empty semantics are testable. */
+function withStub(name: string, body: string): string {
+  const dir = join(tmpdir(), "sigma-herdr-test");
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, `${name}.sh`);
+  writeFileSync(path, `#!/bin/sh\n${body}\n`, "utf8");
+  chmodSync(path, 0o755);
+  return path;
+}
+
+test("empty stdout with exit 0 is a success, not a parse error", () => {
+  const previous = process.env.HERDR_BIN_PATH;
+  process.env.HERDR_BIN_PATH = withStub("empty-ok", "exit 0");
+  try {
+    assert.equal(herdrCli(["pane", "run", "wA:p1", "true"]), null);
+  } finally {
+    process.env.HERDR_BIN_PATH = previous;
+  }
+});
+
+test("empty stdout with a non-zero exit still fails loudly", () => {
+  const previous = process.env.HERDR_BIN_PATH;
+  process.env.HERDR_BIN_PATH = withStub("empty-bad", "exit 3");
+  try {
+    assert.throws(() => herdrCli(["pane", "run", "wA:p1", "true"]), (error: any) => {
+      assert.ok(error instanceof HerdrError);
+      assert.equal(error.code, "cli_failed");
+      return true;
+    });
+  } finally {
+    process.env.HERDR_BIN_PATH = previous;
+  }
+});
+
+test("server error JSON on stderr surfaces herdr's own code", async () => {
+  const previous = process.env.HERDR_BIN_PATH;
+  process.env.HERDR_BIN_PATH = withStub(
+    "err-json",
+    `printf '{"id":"x","error":{"code":"pane_not_found","message":"pane wA:p9 not found"}}' 1>&2\nexit 1`,
+  );
+  try {
+    await assert.rejects(herdrCliAsync(["agent", "get", "wA:p9"]), (error: any) => {
+      assert.equal(error.code, "pane_not_found");
+      return true;
+    });
+  } finally {
+    process.env.HERDR_BIN_PATH = previous;
+  }
+});
+
+const STATUS_TEXT = `client:
+  version: 0.8.2
+  channel: stable
+  protocol: 20
+
+server:
+  status: running
+  version: 0.8.2
+  protocol: 20
+  compatible: yes
+  socket: /home/oyxl/.config/herdr/herdr.sock
+
+update:
+  restart_needed: no
+`;
+
+test("detectContext gates on the herdr environment", () => {
+  assert.equal(detectContext({}).available, false);
+  assert.match(detectContext({}).reason ?? "", /HERDR_ENV/);
+  assert.equal(detectContext({ HERDR_ENV: "1" }).available, false);
+  const full = detectContext({
+    HERDR_ENV: "1",
+    HERDR_SOCKET_PATH: "/tmp/h.sock",
+    HERDR_PANE_ID: "wA:p1",
+    HERDR_TAB_ID: "wA:t1",
+    HERDR_WORKSPACE_ID: "wA",
+  });
+  assert.equal(full.available, true);
+  assert.equal(full.paneId, "wA:p1");
+  assert.equal(full.socketPath, "/tmp/h.sock");
+});
+
+test("parseStatus reads the live text format", () => {
+  const info = parseStatus(STATUS_TEXT);
+  assert.equal(info.serverRunning, true);
+  assert.equal(info.serverProtocol, 20);
+  assert.equal(info.compatible, true);
+  assert.equal(info.socket, "/home/oyxl/.config/herdr/herdr.sock");
+
+  const down = parseStatus("server:\n  status: stopped\n  protocol: 19\n  compatible: no\n");
+  assert.equal(down.serverRunning, false);
+  assert.equal(down.compatible, false);
+
+  // A protocol bump must fail the gate loudly rather than silently misbehave.
+  const newer = parseStatus(STATUS_TEXT.replace("protocol: 20\n  compatible: yes", "protocol: 21\n  compatible: no"));
+  assert.equal(newer.compatible, false);
+});
+
+test("agent names satisfy herdr's [a-z][a-z0-9_-]{0,31} rule", () => {
+  assert.equal(toAgentName("explorer", "5ef4"), "explorer-5ef4");
+  assert.equal(toAgentName("Fix/er", "AB 99"), "fix-er-ab-99");
+  assert.match(toAgentName("Librarian", "x"), /^[a-z][a-z0-9_-]{0,31}$/);
+  // Leading digit must be repaired, length capped, trailing separators trimmed.
+  const long = toAgentName("role", "0".repeat(80));
+  assert.match(long, /^[a-z]/);
+  assert.ok(long.length <= 32);
+  assert.ok(!long.endsWith("-"));
+  assert.match(toAgentName("9lives", "x"), /^[a-z]/);
+});
+
+test("pane labels stay display-safe", () => {
+  assert.equal(toPaneLabel("explorer", "fs1a"), "σ explorer·fs1a");
+  assert.equal(toPaneLabel("fixer", "pl9d", "✓"), "✓ fixer·pl9d");
+  assert.ok(toPaneLabel("explorer", "x".repeat(200)).length <= 48);
+});
+
+test("blocked labels round-trip a routing kind on one line", () => {
+  const encoded = encodeBlockedLabel("sigma:permission", "write /tmp/x.md\nneeds approval");
+  assert.ok(!encoded.includes("\n"));
+  const decoded = decodeBlockedLabel(encoded);
+  assert.equal(decoded.kind, "sigma:permission");
+  assert.equal(decoded.text, "write /tmp/x.md needs approval");
+  assert.equal(decodeBlockedLabel("some random message").kind, null);
+  assert.equal(decodeBlockedLabel(null).text, "");
+  assert.ok(encodeBlockedLabel("sigma:ask", "y".repeat(500)).length <= 200);
+});
+
+test("event names are canonicalized across the mixed server vocabulary", () => {
+  assert.equal(canonicalEventName("pane.agent_status_changed"), HERDR_EVENT.agentStatusChanged);
+  assert.equal(canonicalEventName("pane_exited"), HERDR_EVENT.paneExited);
+  assert.equal(canonicalEventName("tab_closed"), HERDR_EVENT.tabClosed);
+});
+
+test("OwnedSurfaces refuses anything it did not create", () => {
+  const owned = new OwnedSurfaces();
+  owned.link("wA:p9", "wA:t9");
+  assert.doesNotThrow(() => owned.assertPane("wA:p9"));
+  assert.doesNotThrow(() => owned.assertTab("wA:t9"));
+  assert.throws(() => owned.assertPane("wA:p1"), (error: any) => {
+    assert.ok(error instanceof HerdrError);
+    assert.equal(error.code, "not_owned");
+    return true;
+  });
+  owned.releaseTab("wA:t9");
+  assert.deepEqual(owned.list(), { panes: [], tabs: [] });
+});
+
+test("socket drops non-watched panes (backlog replay guard)", () => {
+  const socket = new HerdrSocket("/tmp/definitely-not-a-herdr.sock");
+  const delivered: any[] = [];
+  let ignored = 0;
+  socket.on("event", (event) => delivered.push(event));
+  socket.on("ignored_event", () => {
+    ignored += 1;
+  });
+
+  socket.watch("wA:p2", "wA:t2");
+  // Measured shape of the historical replay this must survive: other sessions'
+  // pane_exited, plus tabs closed earlier in this very session.
+  socket.ingestLine(JSON.stringify({ event: "pane_exited", data: { pane_id: "w8:p4", workspace_id: "w8" } }));
+  socket.ingestLine(JSON.stringify({ event: "tab_closed", data: { tab_id: "wA:t7", workspace_id: "wA" } }));
+  socket.ingestLine(
+    JSON.stringify({ event: "pane.agent_status_changed", data: { pane_id: "wA:p2", agent_status: "working" } }),
+  );
+
+  assert.equal(ignored, 2, "foreign panes and tab-only events must not reach task logic");
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].event, HERDR_EVENT.agentStatusChanged);
+  assert.equal(delivered[0].rawEvent, "pane.agent_status_changed");
+  socket.close();
+});
+
+test("watched tab events are delivered; unwatch prunes immediately", () => {
+  const socket = new HerdrSocket("/tmp/definitely-not-a-herdr.sock");
+  const delivered: any[] = [];
+  socket.on("event", (event) => delivered.push(event));
+  socket.watch("wA:p3", "wA:t3");
+  socket.ingestLine(
+    JSON.stringify({ event: "pane.agent_status_changed", data: { pane_id: "wA:p3", agent_status: "idle" } }),
+  );
+  // The user closing our child tab must be visible to the runner.
+  socket.ingestLine(JSON.stringify({ event: "tab_closed", data: { tab_id: "wA:t3" } }));
+  assert.equal(delivered.length, 2);
+  assert.equal(delivered[1].event, HERDR_EVENT.tabClosed);
+
+  socket.unwatch("wA:p3", "wA:t3");
+  socket.ingestLine(JSON.stringify({ event: "pane.agent_status_changed", data: { pane_id: "wA:p3", agent_status: "done" } }));
+  socket.ingestLine(JSON.stringify({ event: "tab_closed", data: { tab_id: "wA:t3" } }));
+  assert.equal(delivered.length, 2, "nothing may arrive after unwatch");
+  socket.close();
+});
+
+test("events without a pane or tab reference are never actionable", () => {
+  const socket = new HerdrSocket("/tmp/definitely-not-a-herdr.sock");
+  const delivered: any[] = [];
+  let ignored = 0;
+  socket.on("event", (event) => delivered.push(event));
+  socket.on("ignored_event", () => {
+    ignored += 1;
+  });
+  socket.watch("wA:p8", "wA:t8");
+  socket.ingestLine(JSON.stringify({ event: "layout_updated", data: { workspace_id: "wA" } }));
+  assert.equal(delivered.length, 0);
+  assert.equal(ignored, 1);
+  socket.close();
+});
+
+test("socket applies the monotonic seq guard where the server sends one", () => {
+  const socket = new HerdrSocket("/tmp/definitely-not-a-herdr.sock");
+  const delivered: any[] = [];
+  let stale = 0;
+  socket.on("event", (event) => delivered.push(event));
+  socket.on("stale_event", () => {
+    stale += 1;
+  });
+  socket.watch("wA:p4");
+  socket.prime("wA:p4", 100);
+  socket.ingestLine(
+    JSON.stringify({ event: "pane.agent_status_changed", data: { pane_id: "wA:p4", state_change_seq: 90, agent_status: "working" } }),
+  );
+  socket.ingestLine(
+    JSON.stringify({ event: "pane.agent_status_changed", data: { pane_id: "wA:p4", state_change_seq: 105, agent_status: "done" } }),
+  );
+  assert.equal(stale, 1);
+  assert.equal(delivered.length, 1);
+  socket.close();
+});
+
+test("derived error ids still resolve the pending request", async () => {
+  const socket = new HerdrSocket("/tmp/definitely-not-a-herdr.sock");
+  const pending = (socket as any).pending as Map<string, any>;
+  const request = new Promise<any>((resolve, reject) => {
+    pending.set("sigma:1:1", { resolve, reject, timer: setTimeout(() => {}, 1000) });
+  });
+  // Measured: an error for subscription 0 came back as id "sub2:sub:0:probe".
+  socket.ingestLine(JSON.stringify({ id: "sigma:1:1:sub:0:probe", error: { code: "pane_not_found", message: "pane * not found" } }));
+
+  await assert.rejects(request, (error: any) => {
+    assert.ok(error instanceof HerdrError);
+    assert.equal(error.code, "pane_not_found");
+    return true;
+  });
+  assert.equal(pending.size, 0);
+  socket.close();
+});
+
+test("malformed lines surface as protocol_error instead of throwing", () => {
+  const socket = new HerdrSocket("/tmp/definitely-not-a-herdr.sock");
+  let protocolError = "";
+  socket.on("protocol_error", (line) => {
+    protocolError = line;
+  });
+  assert.doesNotThrow(() => socket.ingestLine("not json at all"));
+  assert.equal(protocolError, "not json at all");
+  socket.close();
+});

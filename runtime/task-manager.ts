@@ -209,7 +209,7 @@ export class TaskManager {
     const task = this.resolveTask(idOrPrefix);
     if (!task) throw new Error(`Pi Sigma task not found: ${idOrPrefix}`);
     if (task.status !== "running" && task.status !== "retrying") {
-      throw new Error(`task ${task.taskId} is ${task.status}; use subagent for a new task or subagent_revive for failed/cancelled/orphaned work`);
+      throw new Error(`task ${task.taskId} is ${task.status}; use subagent for a new task, or subagent with resume for failed/cancelled/orphaned work`);
     }
     const normalizedMessage = message.trim();
     if (!normalizedMessage) throw new Error("follow-up message must not be empty");
@@ -506,6 +506,7 @@ export class TaskManager {
     task.finishedAt = undefined;
     task.updatedAt = revivedAt;
     task.lastActivityAt = undefined;
+    delete task.liveOutput;
     task.error = undefined;
     task.pid = undefined;
     task.finalReport = undefined;
@@ -569,6 +570,7 @@ export class TaskManager {
     task.status = "cancelled";
     task.error = reason;
     task.currentPhase = "cancelled";
+    delete task.liveOutput;
     task.finishedAt = new Date().toISOString();
     task.updatedAt = task.finishedAt;
     task.pendingRevive = undefined;
@@ -632,6 +634,7 @@ export class TaskManager {
   private initializePersistedRecords(): void {
     for (const task of this.records.values()) {
       let changed = false;
+      if (task.liveOutput) { delete task.liveOutput; changed = true; }
       if (!task.followUps) { task.followUps = []; changed = true; }
       if (task.reviveCount === undefined) { task.reviveCount = 0; changed = true; }
       if (!task.reviveHistory) { task.reviveHistory = []; changed = true; }
@@ -801,6 +804,7 @@ export class TaskManager {
       if (pendingRevive) task.pendingRevive = undefined;
       task.childSessionId = attempt.sessionId;
       task.status = "starting";
+      delete task.liveOutput;
       task.startedAt ??= new Date().toISOString();
       task.currentPhase = isRevive
         ? `starting revived attempt ${task.attemptNumber}`
@@ -870,6 +874,8 @@ export class TaskManager {
         parentSessionPath: task.parentSessionPath,
         sessionDir: pendingRevive?.sessionPath ? dirname(pendingRevive.sessionPath) : this.options.sessionDir,
         sessionId: attempt.sessionId,
+        attemptId: attempt.attemptId,
+        resumeSessionPath: pendingRevive?.sessionPath,
         model: task.model,
         providerBridge: submitOptions.providerBridge,
         allowedReadRoots,
@@ -893,6 +899,8 @@ export class TaskManager {
         onProgress: (update) => {
           task.currentPhase = update.detail ? `${update.phase}: ${update.detail}` : update.phase;
           if (update.activityAt) task.lastActivityAt = update.activityAt;
+          if (update.liveOutput === null) delete task.liveOutput;
+          else if (update.liveOutput !== undefined) task.liveOutput = update.liveOutput;
           const now = Date.now();
           task.updatedAt = new Date(now).toISOString();
           if (!update.transient || now - lastTransientPersistAt >= 10_000) {
@@ -931,6 +939,7 @@ export class TaskManager {
       attempt.sessionPath = result.sessionPath ?? attempt.sessionPath;
       task.childSessionPath = result.sessionPath ?? task.childSessionPath;
       task.pid = undefined;
+      delete task.liveOutput;
       attempt.finishedAt = result.finishedAt;
       attempt.exitCode = result.exitCode;
       attempt.failureKind = result.failureKind;
@@ -1017,6 +1026,7 @@ export class TaskManager {
       task.finishedAt ??= new Date().toISOString();
       task.updatedAt = new Date().toISOString();
       task.currentPhase = "cancelled";
+      delete task.liveOutput;
       task.finalReport ??= cancellationReport(task, task.error);
       this.writeReportArtifact(task, task.finalReport);
       this.scheduleScratchCleanup(task);
@@ -1040,6 +1050,7 @@ export class TaskManager {
     task.error = message;
     task.finishedAt = new Date().toISOString();
     task.currentPhase = "manager failure";
+    delete task.liveOutput;
     task.finalReport = failureReport(task);
     this.writeReportArtifact(task, task.finalReport);
     this.scheduleScratchCleanup(task);
@@ -1056,6 +1067,7 @@ export class TaskManager {
         task.status = "orphaned";
         task.error = "Pi Sigma was restarted before this task reached a terminal state";
         task.currentPhase = "orphaned";
+        delete task.liveOutput;
         task.finishedAt = new Date().toISOString();
         task.updatedAt = task.finishedAt;
         task.reconciled = false;
@@ -1346,7 +1358,7 @@ function failureReport(task: TaskRecord): string {
     "",
     "Inspect the preserved attempt metadata and child sessions with subagent_status, /tasks, or /live before continuing.",
     hasPreservedSession && (task.reviveCount ?? 0) < MAX_REVIVES
-      ? "If the failure or cancellation cause is now understood, use subagent_revive to continue the preserved child session without changing role or permissions."
+      ? "If the failure or cancellation cause is now understood, use subagent with resume to continue the preserved child session without changing role or permissions."
       : (task.reviveCount ?? 0) >= MAX_REVIVES
         ? `The task has reached its revive limit (${MAX_REVIVES}); dispatch materially revised work as a new task.`
         : "No preserved child session is available; dispatch materially revised work as a new task.",
@@ -1399,7 +1411,7 @@ function cancellationReport(task: TaskRecord, reason?: string): string {
     "## Next steps",
     "",
     preservedSessionPath && (task.reviveCount ?? 0) < MAX_REVIVES
-      ? "Use subagent_revive only when there is a concrete reason the preserved child session can now continue."
+      ? "Use subagent with resume only when there is a concrete reason the preserved child session can now continue."
       : (task.reviveCount ?? 0) >= MAX_REVIVES
         ? `The task has reached its revive limit (${MAX_REVIVES}); dispatch materially revised work as a new task.`
         : "No preserved child session is available; dispatch materially revised work as a new task.",

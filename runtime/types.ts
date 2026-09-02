@@ -15,7 +15,9 @@ export type SigmaRole = (typeof ROLES)[number];
 export const ROLE_TOOLS: Record<SigmaRole, readonly string[]> = {
   explorer: ["read", "grep", "find", "ls"],
   librarian: ["read", "grep", "find", "ls", "web_search", "web_fetch", "sigma_web_search", "sigma_web_fetch"],
-  fixer: ["read", "grep", "find", "ls", "edit", "write"],
+  // `run` is the verification tool (D19): a fixer that cannot execute cannot
+  // honor "prove it works". Registered only for this role, twice-guarded.
+  fixer: ["read", "grep", "find", "ls", "edit", "write", "run"],
 };
 
 export const TASK_STATUSES = [
@@ -129,6 +131,14 @@ export interface ChildProviderBridge {
   config: Record<string, unknown>;
 }
 
+/** Bounded, process-local preview of the assistant text currently streaming. */
+export interface LiveOutputSnapshot {
+  text: string;
+  updatedAt: string;
+  /** Earlier text was discarded so the long-running preview stays bounded. */
+  truncated?: boolean;
+}
+
 export interface TaskRecord {
   taskId: string;
   parentSessionPath: string;
@@ -144,6 +154,8 @@ export interface TaskRecord {
   currentPhase?: string;
   /** Last valid RPC event observed from the active child. */
   lastActivityAt?: string;
+  /** Runtime-only streaming text; StateStore never writes this to disk. */
+  liveOutput?: LiveOutputSnapshot;
   childSessionId?: string;
   childSessionPath?: string;
   reportPath?: string;
@@ -312,6 +324,8 @@ export interface ProgressUpdate {
   activityAt?: string;
   /** High-frequency/heartbeat update; persistence may be throttled. */
   transient?: boolean;
+  /** Replaces the live text preview; null clears it after the message ends. */
+  liveOutput?: LiveOutputSnapshot | null;
 }
 
 export interface ChildRunOptions {
@@ -322,6 +336,14 @@ export interface ChildRunOptions {
   parentSessionPath: string;
   sessionDir: string;
   sessionId: string;
+  /** Per-run identity. Herdr agent names must be unique per child *run*, while
+   * `sessionId` is deliberately preserved across attempts to continue the
+   * transcript (DESIGN-v2 §15 D16). */
+  attemptId?: string;
+  /** Existing transcript to continue (`pi --session <path>`); never `--session-id`. */
+  resumeSessionPath?: string;
+  /** Transcript path the child is launched with, pre-created by the runner (D21). */
+  sessionLaunchPath?: string;
   model?: string;
   providerBridge?: ChildProviderBridge;
   workspaceRoot?: string;

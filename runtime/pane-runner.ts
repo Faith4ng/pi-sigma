@@ -1,0 +1,1158 @@
+/**
+ * Pane runner: launches a sigma child as a *real* pi TUI inside its own herdr
+ * tab, supervises it, and extracts the report from the child's session JSONL.
+ *
+ * It satisfies the same `ChildRunOptions → ChildRunResult` contract as the
+ * legacy RPC runner (`runner.ts`), so `TaskManager` can switch backends without
+ * knowing it. The pane backend is what fixes the four v1 pain points
+ * (DESIGN-v2 §1): the child has a real TTY, so nothing has to be truncated,
+ * faked, or auto-cancelled.
+ *
+ * Two supervision rules, both learned the hard way (DESIGN-v2 §14/§15):
+ *  - **Level-triggered, never edge-triggered.** herdr state is a level; the
+ *    event stream is only an accelerator that pokes the poll loop. A child that
+ *    finishes before we subscribe must still be recognized.
+ *  - **Completion needs two conditions**: a settled status AND a settled
+ *    transcript (a released `blocked` also lands on `done`).
+ */
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  SUPPORTED_HERDR_PROTOCOL,
+  type AgentInfo,
+  Herdr,
+  HerdrError,
+  HerdrSocket,
+  HERDR_EVENT,
+  decodeBlockedLabel,
+  detectContext,
+  status,
+  type TabInfo,
+  toAgentName,
+  toPaneLabel,
+} from "./herdr.ts";
+import { findSessionFile } from "./runner.ts";
+import { claimTab, classifyClaim, readTabClaim, releaseTabClaim } from "./tab-claims.ts";
+import {
+  ROLE_TOOLS,
+  type ChildFollowUpResult,
+  type ChildFollowUpSender,
+  type ChildRunOptions,
+  type ChildRunResult,
+  type TaskRecord,
+} from "./types.ts";
+
+const READY_TIMEOUT_MS = 60_000;
+/** How long to wait for a prompt to show up in the child transcript per round. */
+const DELIVERY_CONFIRM_MS = 20_000;
+const DELIVERY_ROUNDS = 1;
+
+/** Poll a predicate until it holds or the budget runs out. */
+function waitFor(predicate: () => boolean, timeoutMs: number, intervalMs = 1_000): Promise<boolean> {
+  return new Promise((resolve) => {
+    const deadline = Date.now() + timeoutMs;
+    const tick = (): void => {
+      if (predicate()) {
+        resolve(true);
+      } else if (Date.now() >= deadline) {
+        resolve(false);
+      } else {
+        setTimeout(tick, intervalMs);
+      }
+    };
+    tick();
+  });
+}
+const POLL_MS = 1_500;
+const INTERRUPT_SETTLE_MS = 15_000;
+/** Finished panes stay this long so `/live` can jump back into them (decision 2). */
+/** How long a finished child tab stays before it is reclaimed. Transcript
+ * survives regardless, so `/live` can always reopen the view. */
+export const FINISHED_PANE_TTL_MS = Number(process.env.PI_SIGMA_TAB_TTL_MS ?? 10 * 60_000);
+
+/** Tools a reopened view may use: browsing an old answer must not write. */
+const VIEW_ONLY_TOOLS = ["read", "grep", "find", "ls"];
+const FOLLOW_UP_ACK_TIMEOUT_MS = 20_000;
+/** Above this, the envelope is handed over as a file the child must read (V12). */
+export const DIRECT_PROMPT_LIMIT = 12_000;
+
+export interface PaneBackendAvailability {
+  available: boolean;
+  reason?: string;
+}
+
+/** Cheap gate so the dispatcher can fall back to the headless RPC runner. */
+export function paneBackendAvailable(): PaneBackendAvailability {
+  const context = detectContext();
+  if (!context.available) return { available: false, reason: context.reason };
+  const server = status();
+  if (!server.serverRunning) return { available: false, reason: "herdr server is not running" };
+  if (server.serverProtocol !== SUPPORTED_HERDR_PROTOCOL) {
+    return {
+      available: false,
+      reason: `herdr protocol ${server.serverProtocol} unsupported (need ${SUPPORTED_HERDR_PROTOCOL})`,
+    };
+  }
+  return { available: true };
+}
+
+interface TranscriptEntry {
+  type?: string;
+  message?: any;
+}
+
+/** The most recently modified transcript carrying this session id. */
+function newestSessionFile(sessionDir: string, sessionId: string): string | undefined {
+  let best: { path: string; mtime: number } | undefined;
+  let names: string[];
+  try {
+    names = readdirSync(sessionDir);
+  } catch {
+    return undefined;
+  }
+  for (const name of names) {
+    if (!name.endsWith(".jsonl") || !name.includes(sessionId.slice(0, 8))) continue;
+    const path = join(sessionDir, name);
+    try {
+      const header = readFileSync(path, "utf8").split("\n", 1)[0];
+      const parsed = JSON.parse(header) as { type?: string; id?: string };
+      if (parsed.type !== "session" || parsed.id !== sessionId) continue;
+      const mtime = statSync(path).mtimeMs;
+      if (!best || mtime > best.mtime) best = { path, mtime };
+    } catch {
+      continue;
+    }
+  }
+  return best?.path;
+}
+
+function readEntries(sessionPath: string | undefined): TranscriptEntry[] {
+  if (!sessionPath || !existsSync(sessionPath)) return [];
+  const entries: TranscriptEntry[] = [];
+  for (const line of readFileSync(sessionPath, "utf8").split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      entries.push(JSON.parse(line) as TranscriptEntry);
+    } catch {
+      // A partially written tail line is normal while the child streams.
+    }
+  }
+  return entries;
+}
+
+/** Text of the last assistant message, but only when nothing is unresolved. */
+export function lastSettledReport(entries: TranscriptEntry[]): string | null {
+  // Walk back to the newest *message* entry. If that newest entry is a user
+  // message, a steer is still unanswered and nothing is final yet — measured:
+  // a child mid-stream absorbs a steer only at the next turn boundary, so
+  // without this rule the runner returns the pre-steer answer and the
+  // correction is silently dropped.
+  let newest: TranscriptEntry | undefined;
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    if (entries[index].type === "message") {
+      newest = entries[index];
+      break;
+    }
+  }
+  if (!newest || newest.message?.role !== "assistant") return null;
+
+  const message = newest.message;
+  const blocks = Array.isArray(message.content) ? message.content : [];
+  // An assistant message that ends in a tool call is mid-work, not a report.
+  if (blocks.some((block: any) => block?.type === "toolCall")) return null;
+  const text = blocks
+    .filter((block: any) => block?.type === "text" && String(block.text ?? "").trim())
+    .map((block: any) => String(block.text))
+    .join("\n\n")
+    .trim();
+  return text || null;
+}
+
+function userMessages(entries: TranscriptEntry[]): string[] {
+  return entries
+    .filter((entry) => entry.type === "message" && entry.message?.role === "user")
+    .map((entry) => JSON.stringify(entry.message.content));
+}
+
+/** Where the task envelope is written for the file-reference path. */
+export function envelopePath(options: ChildRunOptions): string {
+  const root = options.scratchRoot || join(tmpdir(), "pi-sigma", "pane");
+  mkdirSync(root, { recursive: true });
+  return join(root, `task-${options.sessionId}.md`);
+}
+
+/**
+ * The text a child is actually handed — the single delivery contract shared by
+ * both backends.
+ *
+ * `TaskManager` builds `childPrompt` for *every* attempt
+ * (`task-manager.ts:834-856`): role instructions, permission roots, the report
+ * contract, and on a revived run the `[Pi Sigma revive — resuming your previous
+ * session] … Continue with: <pendingRevive.message>` (or `continuation …  New
+ * requirements / feedback:`) section produced by `makeRevivePrompt` /
+ * `makeContinuationPrompt`. The RPC runner sends exactly that value
+ * (`runner.ts:542`), `systemSnapshot` is its hash, and `/live` renders it as the
+ * effective prompt — so the pane backend must not invent a second channel: it
+ * simply has to read the field it was already given. Delivering `options.prompt`
+ * instead was D17 cause 4: the resumed child got yesterday's task and the resume
+ * instruction never reached it.
+ *
+ * `prompt` stays as the fallback for hand-built `ChildRunOptions` (tests,
+ * probes), which is also what the RPC runner does.
+ */
+export function childBrief(options: ChildRunOptions): string {
+  return options.childPrompt?.trim() || options.prompt;
+}
+
+/**
+ * herdr's own pi integration — the *only* extension sigma loads from outside
+ * its own tree (R5, and the reason a child tab's status lamp lights at all).
+ *
+ * Measured (D18): without it the pane child runs a real turn while herdr keeps
+ * reporting `idle`, because sigma starts the child with `--no-extensions` and
+ * then has to re-add this file explicitly. The directory is probed, not
+ * assumed: `PI_CODING_AGENT_DIR` may point somewhere other than `~/.pi/agent`,
+ * and a user without herdr installed must still be able to spawn children — so
+ * a missing file is a *noted* degradation, never a spawn failure.
+ */
+const HERDR_STATE_EXTENSION = "herdr-agent-state.ts";
+
+/** Ordered candidate paths for the state reporter (first hit wins). */
+export function herdrStateCandidates(agentDir: string): string[] {
+  const home = process.env.HOME || process.env.USERPROFILE || "";
+  const dirs = [process.env.PI_CODING_AGENT_DIR?.trim(), agentDir, home ? join(home, ".pi", "agent") : ""];
+  return [...new Set(dirs.filter((dir) => Boolean(dir && dir.trim())).map((dir) => join(dir as string, "extensions", HERDR_STATE_EXTENSION)))];
+}
+
+/** The reporter if the user actually has it installed. */
+export function herdrStateIntegration(agentDir: string): string | undefined {
+  return herdrStateCandidates(agentDir).find((path) => existsSync(path));
+}
+
+/** Child extension allowlist. The herdr integration is mandatory (R5). */
+export function childExtensions(role: ChildRunOptions["role"], agentDir: string, sourceDir: string): string[] {
+  const list = [
+    herdrStateIntegration(agentDir),
+    join(sourceDir, "child", "access-guard.ts"),
+  ];
+  if (role === "fixer") {
+    list.push(join(sourceDir, "child", "fixer-guard.ts"));
+    list.push(join(sourceDir, "child", "fixer-exec.ts"));
+  }
+  if (role === "librarian") list.push(join(sourceDir, "child", "librarian-tools.ts"));
+  // `herdrStateIntegration` is optional by design (a machine without the herdr
+  // pi integration must still spawn children), so drop the hole before existsSync.
+  return list.filter((path): path is string => Boolean(path)).filter((path) => existsSync(path));
+}
+
+export function buildPaneChildArgs(
+  options: ChildRunOptions,
+  agentDir: string,
+  sourceDir: string,
+  note: (message: string) => void = () => {},
+): string[] {
+  const state = herdrStateIntegration(agentDir);
+  if (state) {
+    // Audit line: the lamp is otherwise indistinguishable from a child that is
+    // genuinely idle (`node scripts/probe-agent-state.ts`).
+    note(`herdr state reporter: ${state}`);
+  } else {
+    note(
+      `herdr state reporter not installed (looked for ${herdrStateCandidates(agentDir).join(" | ") || "no candidate path"}); `
+      + "the child tab will stay idle while it works",
+    );
+  }
+  const args = [
+    "--no-extensions",
+    "--no-context-files",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--session-dir",
+    options.sessionDir,
+    // `--session-id` only *names* a new session — pi explicitly says so. Always
+    // launch by transcript path: that is what makes resume real (D16) and what
+    // lets us pre-write the parent link instead of calling newSession() (D21).
+    ...((options.sessionLaunchPath ?? options.resumeSessionPath)
+      ? ["--session", (options.sessionLaunchPath ?? options.resumeSessionPath) as string]
+      : ["--session-id", options.sessionId]),
+    "--name",
+    options.name,
+    "--tools",
+    ROLE_TOOLS[options.role].join(","),
+  ];
+  if (options.model?.trim()) args.push("--model", options.model.trim());
+  for (const extension of childExtensions(options.role, agentDir, sourceDir)) args.push("-e", extension);
+  return args;
+}
+
+/**
+ * Quote one argv token for the *pane's* shell.
+ *
+ * `pane run` types a command string into a real shell, so an unquoted value
+ * like `--name explorer: read the file` would be word-split into orphan
+ * arguments — and a stray token that pi cannot parse is fed to the model as a
+ * prompt (measured twice: D13/D16). Anything outside a safe charset gets
+ * single-quoted with the POSIX `'"'"'` idiom. (A backslash escape is *not* an
+ * option here: inside `'...'` a backslash is a literal character, so `'it\''s'`
+ * yields `it\s`, not `it's` — measured by the round-trip test.)
+ */
+export function shellQuote(value: string): string {
+  if (value === "") return "''";
+  return /^[A-Za-z0-9_.@:/+=-]+$/.test(value) ? value : `'${value.replace(/'/g, `'"'"'`)}'`;
+}
+
+/** The shell command that starts one sigma child inside an existing pane. */
+export function paneRunCommand(args: string[], bin = process.env.PI_SIGMA_PI_BIN?.trim() || "pi"): string {
+  return [bin, ...args].map(shellQuote).join(" ");
+}
+
+/**
+ * How the child gets started in its pane.
+ *
+ * `run` (default) — type `pi …` with `pane run` and let herdr auto-detect the
+ * agent, then address it by pane id. Measured: this is the only mode where a
+ * boot-time parent link survives, because pi accepts the transcript we
+ * pre-wrote and keeps appending to it (no rotation), and the lamp still lights.
+ * `start` — the old `agent start --kind pi` path, kept as a kill switch. It
+ * waits on herdr's readiness gate, which times out whenever pi is *restoring* a
+ * session (`--session <path>`), i.e. it is incompatible with both the parent
+ * link and D17 resume.
+ */
+export function paneLaunchMode(env: NodeJS.ProcessEnv = process.env): "run" | "start" {
+  const raw = (env.PI_SIGMA_PANE_LAUNCH ?? "run").trim().toLowerCase();
+  return raw === "start" || raw === "agent" ? "start" : "run";
+}
+
+/**
+ * Wait until herdr recognises an agent in the pane (its own detection, not our
+ * gate). Returns the agent record, or null on timeout.
+ */
+export async function waitForPaneAgent(
+  herdr: Herdr,
+  paneId: string,
+  timeoutMs: number,
+): Promise<Awaited<ReturnType<Herdr["getAsync"]>> | null> {
+  const deadline = Date.now() + Math.max(1, timeoutMs);
+  let detected: Awaited<ReturnType<Herdr["getAsync"]>> | null = null;
+  for (;;) {
+    let agent: Awaited<ReturnType<Herdr["getAsync"]>> | null = null;
+    try {
+      agent = await herdr.getAsync(paneId);
+    } catch {
+      /* detection races our poll; keep polling */
+    }
+    if (agent) {
+      detected = agent;
+      // ⚠ "herdr sees an agent" is NOT "pi accepts input". We launch with
+      // `--session <path>`, so pi first *restores* its transcript, and a prompt
+      // typed during that window disappears without any error (D17, measured:
+      // the child transcript ended up with zero user messages). `agent start`
+      // used to absorb this behind its readiness gate; bypassing the gate means
+      // we must wait for the resting state ourselves. `idle` is that state.
+      if (agent.agent_status === "idle") return agent;
+    }
+    if (Date.now() >= deadline) break;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  }
+  // Returning the record anyway: the delivery loop confirms against the
+  // transcript and re-sends, so a slow-but-alive child is not lost here.
+  return detected;
+}
+
+function jsonEnv(value: unknown): string {
+  return JSON.stringify(value ?? []);
+}
+
+export function childEnv(options: ChildRunOptions): Record<string, string> {
+  return {
+    PI_SIGMA_CHILD: "1",
+    PI_SIGMA_BACKEND: "pane",
+    PI_SIGMA_ROLE: options.role,
+    PI_SIGMA_TASK_ID: options.sessionId,
+    PI_SIGMA_WORKSPACE_ROOT: options.workspaceRoot ?? "",
+    PI_SIGMA_SCRATCH_ROOT: options.scratchRoot ?? "",
+    PI_SIGMA_ALLOWED_READ_ROOTS: jsonEnv(options.allowedReadRoots),
+    PI_SIGMA_ALLOWED_WRITE_ROOTS: jsonEnv(options.allowedWriteRoots),
+    PI_SIGMA_BLOCKED_READ_ROOTS: jsonEnv(options.blockedReadRoots),
+    PI_SIGMA_PARENT_SESSION: options.parentSessionPath,
+    PI_SIGMA_CHILD_SESSION_NAME: options.name,
+    // Recorded for the transcript header path only; the old `session-lineage`
+    // consumer was removed because its newSession() call silenced herdr's agent
+    // state reporter (D21).
+    PI_SIGMA_SESSION_LINKED: options.sessionLaunchPath ? "1" : "",
+    PI_SIGMA_HOME: process.env.HOME ?? "",
+  };
+}
+
+/**
+ * The herdr handle for one child *run*. `runId` is the attempt id, not the
+ * session id: a resumed task keeps its session to continue the transcript, but
+ * it must not reuse the agent name of a run whose tab is still retained (D16).
+ */
+/**
+ * Create the child transcript up front, already carrying `parentSession`.
+ *
+ * The removed `session-lineage` child extension used to make that link with a
+ * `newSession()` call, which was measured to
+ * silence herdr's per-pane agent-state reporter for the whole session (D21) and
+ * is the prime suspect for the forked transcript on resume (D17). Writing the
+ * header ourselves also makes the child's transcript path *deterministic*, so
+ * nothing has to guess it from a directory scan afterwards.
+ */
+export function writeChildSessionHeader(params: {
+  sessionDir: string;
+  sessionId: string;
+  cwd: string;
+  parentSessionPath: string;
+  now?: Date;
+}): { path: string; wrote: boolean } {
+  const when = params.now ?? new Date();
+  const stamp = when.toISOString().replace(/[:.]/g, "-");
+  const path = join(params.sessionDir, `${stamp}_${params.sessionId}.jsonl`);
+  if (existsSync(path)) return { path, wrote: false };
+  mkdirSync(params.sessionDir, { recursive: true });
+  const header = {
+    type: "session",
+    version: 3,
+    id: params.sessionId,
+    timestamp: when.toISOString(),
+    cwd: params.cwd,
+    parentSession: params.parentSessionPath,
+  };
+  writeFileSync(path, `${JSON.stringify(header)}\n`, "utf8");
+  return { path, wrote: true };
+}
+
+export function paneRunTarget(role: ChildRunOptions["role"], runId: string): { agentName: string; label: string } {
+  return {
+    agentName: toAgentName(role, runId.slice(0, 8)),
+    label: toPaneLabel(role, runId.slice(0, 4)),
+  };
+}
+
+/**
+ * Focus the child's real herdr tab (pane backend). The tab is fully
+ * reconstructable from (role, sessionId) — no stored handle is needed, so this
+ * also works after a `/reload` wiped the in-process ownership registry.
+ */
+export function focusChildTab(task: TaskRecord): { ok: boolean; label?: string; reason?: string } {
+  const herdr = new Herdr(detectContext());
+  if (!herdr.available) return { ok: false, reason: "not running inside herdr" };
+  const attempt = task.attempts?.[task.attempts.length - 1];
+  const runId = attempt?.attemptId ?? attempt?.sessionId;
+  if (!runId) return { ok: false, reason: "child has no attempt id yet" };
+  const { label } = paneRunTarget(task.role, runId);
+  const tab = herdr.findTabByLabel(label);
+  if (!tab) return { ok: false, reason: `no tab labelled ${label}`, label };
+  // Claim only for the duration of this call: the fence exists to stop us from
+  // touching surfaces we do not own, and this one is ours by label convention.
+  herdr.owned.claimTab(tab.tab_id);
+  try {
+    herdr.focusTab(tab.tab_id);
+    return { ok: true, label };
+  } catch (error) {
+    return { ok: false, label, reason: error instanceof Error ? error.message : String(error) };
+  } finally {
+    herdr.owned.releaseTab(tab.tab_id);
+  }
+}
+
+/**
+ * Reopen a child's archived transcript as a real pi TUI in its own tab.
+ *
+ * The live tab is reclaimed after `FINISHED_PANE_TTL_MS`, but the session file
+ * is the durable artifact — so "watch the child" never degrades into a
+ * read-only text pane just because the user looked late. The reopened tab is
+ * view-only: a read-only tool set, no sigma child extensions, no task envelope.
+ */
+export async function openSessionTab(
+  task: TaskRecord,
+  sessionPath: string,
+): Promise<{ ok: boolean; label?: string; tabId?: string; reason?: string; reopened?: boolean }> {
+  const gate = paneBackendAvailable();
+  if (!gate.available) return { ok: false, reason: gate.reason ?? "pane backend unavailable" };
+  if (!existsSync(sessionPath)) return { ok: false, reason: `transcript not found: ${sessionPath}` };
+
+  const herdr = new Herdr(detectContext());
+  const sessionId = task.attempts?.[task.attempts.length - 1]?.sessionId ?? "";
+  const short8 = (sessionId || "00000000").slice(0, 8);
+  const agentName = toAgentName(task.role, short8);
+  const label = toPaneLabel(task.role, short8.slice(0, 4), "\u21ba");
+
+  // Idempotent: a second `/live` focuses the view tab we already opened.
+  const existing = herdr.findTabByLabel(label);
+  if (existing) {
+    herdr.owned.claimTab(existing.tab_id);
+    try {
+      herdr.focusTab(existing.tab_id);
+      return { ok: true, label, tabId: existing.tab_id, reopened: true };
+    } finally {
+      herdr.owned.releaseTab(existing.tab_id);
+    }
+  }
+
+  let tabId: string;
+  let paneId: string;
+  try {
+    const created = herdr.createChildTab({
+      label,
+      cwd: task.workspaceRoot || process.cwd(),
+      env: { PI_SIGMA_CHILD: "1", PI_SIGMA_VIEW_ONLY: "1", PI_SIGMA_ROLE: task.role },
+    });
+    tabId = created.tab.tab_id;
+    paneId = created.pane.pane_id;
+  } catch (error: any) {
+    return { ok: false, reason: `tab create failed: ${error?.message ?? error}` };
+  }
+
+  try {
+    await herdr.startAgentAsync({
+      name: agentName,
+      paneId,
+      timeoutMs: READY_TIMEOUT_MS,
+      args: [
+        "--no-extensions",
+        "--no-context-files",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--session",
+        sessionPath,
+        "--name",
+        label,
+        "--tools",
+        VIEW_ONLY_TOOLS.join(","),
+      ],
+    });
+  } catch (error: any) {
+    try {
+      herdr.closeTab(tabId);
+    } catch {
+      /* best effort */
+    }
+    return { ok: false, reason: `view start failed: ${error?.message ?? error}` };
+  }
+
+  herdr.focusTab(tabId);
+  return { ok: true, label, tabId };
+}
+
+/**
+ * Close child tabs whose agent has already exited (DESIGN-v2 §15 D15).
+ *
+ * Tab retention is a `setTimeout` in the parent process, so a reloaded or killed
+ * parent silently strands every child tab it created. This sweep runs once per
+ * parent process and is safe across processes: a tab is only closed when the
+ * pane no longer hosts a pi agent, so a live child of another parent session —
+ * or a view tab the user is reading — is never touched.
+ */
+export function sweepDeadChildTabs(herdr: Herdr = new Herdr()): { closed: string[]; kept: string[] } {
+  const closed: string[] = [];
+  const kept: string[] = [];
+  if (!herdr.available) return { closed, kept };
+  const rootPaneByTab = new Map<string, string>();
+  for (const pane of herdr.snapshot().panes ?? []) {
+    if (!rootPaneByTab.has(pane.tab_id)) rootPaneByTab.set(pane.tab_id, pane.pane_id);
+  }
+  for (const tab of herdr.listTabs()) {
+    const label = tab.label ?? "";
+    // Marks owned by sigma: σ running, ✓ finished (retention), ↺ reopened view.
+    if (!/^[\u03c3\u2713\u21ba]/.test(label)) continue;
+    // D20a: a claim held by a live parent means "retained on purpose", and no
+    // claim at all means "unknown" — in both cases this sweep must back off.
+    const verdict = classifyClaim(readTabClaim(tab.tab_id));
+    if (verdict === "owned-live") {
+      kept.push(`${label} (retained by pid ${readTabClaim(tab.tab_id)?.pid})`);
+      continue;
+    }
+    if (verdict === "unclaimed") {
+      kept.push(`${label} (unclaimed, left alone)`);
+      continue;
+    }
+    const paneId = rootPaneByTab.get(tab.tab_id);
+    if (!paneId) {
+      kept.push(label);
+      continue;
+    }
+    let name = "";
+    try {
+      name = herdr.processInfo(paneId).name ?? "";
+    } catch {
+      name = "";
+    }
+    if (/^(\u03c0|pi)/.test(name)) {
+      kept.push(label);
+      continue;
+    }
+    herdr.owned.claimTab(tab.tab_id);
+    try {
+      herdr.closeTab(tab.tab_id);
+      releaseTabClaim(tab.tab_id);
+      closed.push(label);
+    } catch {
+      kept.push(label);
+    } finally {
+      herdr.owned.releaseTab(tab.tab_id);
+    }
+  }
+  return { closed, kept };
+}
+
+let childTabsSwept = false;
+
+/**
+ * Hand a transcript over to the run that is about to continue it (D17).
+ *
+ * A finished child pane is retained for `FINISHED_PANE_TTL_MS` with its pi
+ * process still attached, so a resume would otherwise open the *same* session
+ * file in a second live process — two writers, one truth, and the older process
+ * has nothing left to contribute (its tab is exactly the attempt being
+ * continued; `/live` already follows the newest attempt). Only a sigma-marked
+ * (σ/✓) tab whose own agent reports this exact path is released; a `↺` view tab
+ * a human opened is never touched, and anything unexpected degrades to a no-op
+ * instead of blocking the resume.
+ *
+ * Conservative by design: the path must match character-for-character, because
+ * a wrong match here would close a surface somebody else is watching.
+ */
+export function releaseTranscriptOwner(
+  herdr: Herdr,
+  resumeSessionPath: string,
+): { closed: string[] } {
+  const closed: string[] = [];
+  if (!herdr.available || !resumeSessionPath) return { closed };
+  let agents: AgentInfo[] = [];
+  let tabs: TabInfo[] = [];
+  try {
+    agents = herdr.listAgents();
+    tabs = herdr.listTabs();
+  } catch {
+    return { closed };
+  }
+  const labelByTab = new Map(tabs.map((tab) => [tab.tab_id, tab.label ?? ""]));
+  for (const agent of agents) {
+    if ((agent.agent_session?.value ?? "") !== resumeSessionPath) continue;
+    const tabLabel = labelByTab.get(agent.tab_id) ?? "";
+    if (!/^[\u03c3\u2713]/.test(tabLabel)) continue;
+    herdr.owned.claimTab(agent.tab_id);
+    try {
+      // Close — deliberately **not** `Herdr.quit()`: quit types `/quit` into the
+      // TUI, and an unrecognised slash command lands as a *user message* in the
+      // very transcript we are about to continue, i.e. a third prompt nobody
+      // asked for. Closing the tab kills the process and writes nothing.
+      herdr.closeTab(agent.tab_id);
+      closed.push(tabLabel || agent.tab_id);
+    } catch {
+      // Another process already took it; the resume can still continue the file.
+    } finally {
+      herdr.owned.releaseTab(agent.tab_id);
+    }
+  }
+  return { closed };
+}
+
+export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunResult> {
+  const startedAt = new Date().toISOString();
+  const herdr = new Herdr();
+  if (!childTabsSwept) {
+    childTabsSwept = true;
+    sweepDeadChildTabs(herdr);
+  }
+  const context = herdr.context;
+  const sourceDir = import.meta.dirname ?? "";
+  const agentDir = process.env.PI_CODING_AGENT_DIR || join(process.env.HOME ?? "/tmp", ".pi", "agent");
+  // Local sink: `note()`/`stderrParts` are declared below this point.
+  const preflight: string[] = [];
+  let sessionLaunchPath = options.resumeSessionPath;
+  // The pre-written header is what carries pi's *native* parent link
+  // (`parentSession` in the session entry), which is why we launch by transcript
+  // path instead of `--session-id`. Measured: pi accepts the file and appends to
+  // it — no rotation, and the child's lamp is unaffected because nothing calls
+  // newSession() any more (D21).
+  //
+  // ⚠ The one thing that does NOT survive this is herdr's `agent start`
+  // readiness gate: a pi that is *restoring* a session never passes it
+  // ("timed out waiting for agent startup"), which is also why D17 resume never
+  // worked. Hence the default launch mode is `pane run` (see paneLaunchMode);
+  // `PI_SIGMA_PREWRITE_HEADER=0` reverts to the linkless `--session-id` launch.
+  if (!sessionLaunchPath && (process.env.PI_SIGMA_PREWRITE_HEADER ?? "1").trim().toLowerCase() !== "0") {
+    try {
+      const head = writeChildSessionHeader({
+        sessionDir: options.sessionDir,
+        sessionId: options.sessionId,
+        cwd: options.cwd,
+        parentSessionPath: options.parentSessionPath,
+      });
+      sessionLaunchPath = head.path;
+      // NOTE: `note()` is declared further down this function, so this block may
+      // only touch stderrParts directly (a note() call here threw in TDZ and
+      // killed the run before the tab was ever created).
+      preflight.push(`child transcript pre-created: ${head.path}${head.wrote ? "" : " (already existed)"}`);
+    } catch (error: any) {
+      preflight.push(`could not pre-create the child transcript: ${error?.stack ?? error}; falling back to --session-id`);
+    }
+  }
+  const childOptions: ChildRunOptions = { ...options, sessionLaunchPath };
+
+  const runId = options.attemptId ?? options.sessionId;
+  const shortId = runId.slice(0, 4);
+  const { agentName, label } = paneRunTarget(options.role, runId);
+  // Every herdr call after the child is up addresses the *pane*, not a name:
+  // `pane run` lets herdr auto-detect the agent, and it picks its own name.
+  // Herdr documents that "targets accept unique agent names and pane ids that
+  // currently host agents", so the pane id is a first-class target.
+  let agentTarget = agentName;
+
+  const stderrParts: string[] = [...preflight];
+  let tabId: string | null = null;
+  let paneId: string | null = null;
+  let socket: HerdrSocket | null = null;
+
+  const finish = (patch: Partial<ChildRunResult>): ChildRunResult => ({
+    sessionId: options.sessionId,
+    report: "",
+    stderr: stderrParts.join("\n"),
+    exitCode: 1,
+    cancelled: false,
+    infraFailure: false,
+    retryable: false,
+    startedAt,
+    finishedAt: new Date().toISOString(),
+    ...patch,
+  });
+
+  const note = (message: string) => {
+    stderrParts.push(message);
+  };
+
+  const teardown = (mark: string, releaseNow = false) => {
+    if (!paneId || !tabId) return;
+    try {
+      herdr.renamePane(paneId, toPaneLabel(options.role, shortId, mark));
+    } catch (error: any) {
+      note(`rename failed: ${error?.message ?? error}`);
+    }
+    socket?.unwatch(paneId, tabId);
+    socket?.close();
+    if (releaseNow) {
+      void closeLater(herdr, agentTarget, tabId, 0);
+      return;
+    }
+    claimTab(tabId!, { paneId: paneId!, label, ttlMs: FINISHED_PANE_TTL_MS + 60_000 });
+  const timer = setTimeout(() => {
+    void closeLater(herdr, agentTarget, tabId!, 0);
+    releaseTabClaim(tabId!);
+  }, FINISHED_PANE_TTL_MS);
+    timer.unref?.();
+  };
+
+  const gate = paneBackendAvailable();
+  if (!gate.available) {
+    return finish({ failureKind: "spawn_error", error: `pane backend unavailable: ${gate.reason}` });
+  }
+
+  if (options.resumeSessionPath) {
+    // One writer per transcript: retire the pane that still holds the file.
+    const released = releaseTranscriptOwner(herdr, options.resumeSessionPath);
+    note(
+      released.closed.length
+        ? `retired the pane that still held the transcript to continue: ${released.closed.join(", ")}`
+        : "no retained pane held the transcript to continue",
+    );
+  }
+
+  // Same envelope for both the file-reference path and the inline path, so the
+  // child can never receive a different text than the one on disk / in the
+  // `systemSnapshot` hash (D17).
+  const brief = childBrief(options);
+  const envelope = envelopePath(options);
+  try {
+    writeFileSync(envelope, brief, "utf8");
+  } catch (error: any) {
+    return finish({ failureKind: "spawn_error", error: `cannot write task envelope: ${error?.message ?? error}` });
+  }
+
+  // ── topology: one full-screen tab per child, never stealing focus ────────
+  try {
+    const created = herdr.createChildTab({
+      label,
+      cwd: options.workspaceRoot || options.cwd,
+      env: childEnv(childOptions),
+    });
+    tabId = created.tab.tab_id;
+    paneId = created.pane.pane_id;
+  } catch (error: any) {
+    return finish({ failureKind: "spawn_error", error: `tab create failed: ${error?.message ?? error}`, infraFailure: true, retryable: true });
+  }
+  // Write ownership down where any process can see it: a retained tab is *not*
+  // garbage just because its agent exited (D20a).
+  claimTab(tabId!, { paneId: paneId!, label, ttlMs: 24 * 3600_000 });
+
+  // ── start the child ──────────────────────────────────────────────────────
+  const readyMs = Math.min(READY_TIMEOUT_MS, options.timeoutSeconds * 1000);
+  const childArgs = buildPaneChildArgs(childOptions, agentDir, sourceDir, note);
+  let agent;
+  try {
+    if (paneLaunchMode() === "start") {
+      const started = await herdr.startAgentAsync({
+        name: agentName,
+        paneId: paneId!,
+        timeoutMs: readyMs,
+        args: childArgs,
+      });
+      agent = started.agent;
+      note(`argv: ${started.argv.join(" ")}`);
+    } else {
+      // (a) the new tab's shell is not at its prompt yet, so a command typed
+      // immediately is silently dropped (D9) — confirm the prompt with the
+      // split-marker dance before typing anything that matters.
+      const shellReady = await herdr.runInPaneUntil(paneId!, "true", { attempts: 6, timeoutMs: 2_500 });
+      if (!shellReady) throw new Error(`the child shell never reached its prompt in ${paneId}`);
+      // (b) launch pi ourselves: there is no readiness gate to time out on.
+      const command = paneRunCommand(childArgs);
+      herdr.runInPane(paneId!, command);
+      note(`pane run: ${command}`);
+      // (c) wait for herdr's own detection, which is what makes the pane a
+      // promptable/readable target and what lights the lamp.
+      const detected = await waitForPaneAgent(herdr, paneId!, readyMs);
+      if (!detected) throw new Error(`herdr did not detect pi in ${paneId} within ${readyMs}ms`);
+      if (detected.agent_status !== "idle") {
+        note(`child accepted no resting state yet (${detected.agent_status ?? "unknown"}); delivery will confirm against the transcript`);
+      }
+      agent = detected;
+      agentTarget = paneId!;
+    }
+  } catch (error: any) {
+    const message = `agent start failed: ${error?.message ?? error}`;
+    note(message);
+    try {
+      herdr.closeTab(tabId!);
+      tabId = null;
+    } catch {
+      /* best effort */
+    }
+    return finish({
+      failureKind: /timeout|not_ready/i.test(message) ? "startup_timeout" : "spawn_error",
+      error: message,
+      infraFailure: true,
+      retryable: true,
+    });
+  }
+
+  // Deterministic when we pre-created it; otherwise fall back to what herdr or a
+  // directory scan can tell us.
+  let sessionPath: string | undefined =
+    sessionLaunchPath ?? agent.agent_session?.value ?? findSessionFile(options.sessionDir, options.sessionId);
+  let pid: number | undefined;
+  try {
+    pid = herdr.processInfo(paneId!).pid;
+  } catch (error: any) {
+    note(`process-info failed: ${error?.message ?? error}`);
+  }
+  options.onStarted?.(pid, sessionPath);
+
+  const progress = (phase: string, detail?: string, transient = false) => {
+    options.onProgress?.({ phase, detail, activityAt: new Date().toISOString(), transient });
+  };
+  progress("child ready in pane", `${paneLaunchMode() === "run" ? `pane ${paneId}` : agentName} · ${tabId}`, true);
+
+  // ── subscribe BEFORE delivery, so a fast child cannot slip past us ───────
+  socket = new HerdrSocket(context.socketPath!);
+  // Re-armable wakeup: events only accelerate the poll loop, they are never the
+  // sole source of truth (a one-shot promise would stop waking after event #1).
+  let wakeListeners: Array<() => void> = [];
+  const poked = (): Promise<void> => new Promise((resolve) => wakeListeners.push(resolve));
+  const wake = () => {
+    const listeners = wakeListeners;
+    wakeListeners = [];
+    for (const listener of listeners) listener();
+  };
+  let lastSeenStatus = agent.agent_status;
+  let blockedDetail: string | null = null;
+
+  await socket.connect().catch((error: any) => note(`socket connect failed: ${error?.message ?? error}`));
+  socket.watch(paneId!, tabId!);
+  socket.prime(paneId!, agent.state_change_seq);
+  await socket
+    .subscribe([
+      { type: "pane.agent_status_changed", pane_id: paneId! },
+      { type: "pane.exited" },
+    ])
+    .catch((error: any) => note(`subscribe failed: ${error?.message ?? error}`));
+
+  socket.on(HERDR_EVENT.agentStatusChanged, (data: any) => {
+    const next = String(data?.agent_status ?? "unknown");
+    if (next === lastSeenStatus) return;
+    lastSeenStatus = next;
+    if (next === "blocked") {
+      blockedDetail = decodeBlockedLabel(data?.state_labels?.blocked ?? data?.title).text || null;
+      progress("awaiting input", blockedDetail ?? undefined);
+    } else {
+      progress(`child ${next}`, undefined, next === "working");
+    }
+    wake();
+  });
+  socket.on(HERDR_EVENT.paneExited, (data: any) => {
+    if (data?.pane_id !== paneId) return;
+    // Never trust the event alone — the server replays backlogs (measured).
+    if (!herdr.isPaneLive(paneId!)) {
+      note("pane process exited");
+      wake();
+    }
+  });
+  socket.on("reconnected", () => note("herdr socket reconnected"));
+
+  // ── delivery ─────────────────────────────────────────────────────────────
+  const useFileReference = brief.length > DIRECT_PROMPT_LIMIT;
+  const taskText = useFileReference
+    ? `Read the task brief at ${envelope} with your read tool, then complete it exactly as specified.`
+    : brief;
+  // `sessionPath` is only a guess until pi has written the file: the runtime uses
+  // its own timestamp in the name, so always resolve by session header id.
+  // After a resume attempt the directory can hold *two* transcripts with the same
+  // session id, so "the" transcript means the newest one that still grows.
+  const currentTranscript = (): string | undefined => {
+    const candidates = [
+      sessionPath,
+      findSessionFile(options.sessionDir, options.sessionId),
+      newestSessionFile(options.sessionDir, options.sessionId),
+    ].filter((path): path is string => Boolean(path && existsSync(path)));
+    return candidates.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+  };
+  const transcriptUsers = (): string[] => userMessages(readEntries(currentTranscript()));
+  const userCountBeforeDelivery = transcriptUsers().length;
+  const promptLanded = () => transcriptUsers().length > userCountBeforeDelivery;
+  // A *resumed* session restores its transcript before the TUI can accept input,
+  // and a prompt sent during that window disappears without any error (D17).
+  // "Delivered" therefore means: the text appeared as a user message. We confirm
+  // that once and then fail fast: blind re-sending is forbidden because a probe
+  // that cannot see the transcript would duplicate a delivered prompt instead.
+  // A resumed run is exactly the case this protects: `userCountBeforeDelivery`
+  // is the inherited count, so one delivered continuation must move it by one.
+  let delivered = false;
+  let lastDeliveryError = "";
+  for (let round = 1; round <= DELIVERY_ROUNDS && !delivered; round += 1) {
+    try {
+      await herdr.promptAsync(agentTarget, taskText);
+      lastDeliveryError = "";
+    } catch (error: any) {
+      lastDeliveryError = `delivery rpc failed: ${error?.message ?? error}`;
+      note(lastDeliveryError);
+    }
+    delivered = await waitFor(promptLanded, DELIVERY_CONFIRM_MS);
+    if (!delivered) note(`prompt not visible in the transcript yet (round ${round}/${DELIVERY_ROUNDS})`);
+  }
+  if (!delivered) {
+    teardown("!", true);
+    return finish({
+      sessionPath,
+      failureKind: "spawn_error",
+      error:
+        `the task prompt never reached the child transcript (confirmed within ${Math.round(DELIVERY_CONFIRM_MS / 1000)}s)`
+        + (lastDeliveryError ? `; ${lastDeliveryError}` : ""),
+      infraFailure: true,
+      retryable: true,
+    });
+  }
+  progress("task delivered", useFileReference ? `via ${envelope}` : `${brief.length} chars`, true);
+  // D21: the child's lamp is lit by herdr's own pi integration, which is why
+  // `childExtensions()` re-adds it under `--no-extensions`. The removed
+  // `session-lineage` extension used to silence it (its newSession() call
+  // replaced the reporter's instance during session_start), so: never re-add a
+  // per-pane `reportAgentState()` call here (measured INEFFECTIVE — herdr ignores
+  // state from a process that does not own the pane) and never load newSession()
+  // at startup. Regression guard: test/pane-runner.test.ts. See DESIGN-v2 §15 D21.
+
+  // ── follow-up (steer) channel with a transcript-based ack ────────────────
+  // herdr gives no correlated prompt ack, so "delivered" means: the token we
+  // appended actually appears in the child's transcript as a user message.
+  const sendFollowUp: ChildFollowUpSender = async (message) => {
+    const requestId = randomUUID();
+    const token = `sigma-followup:${requestId.slice(0, 8)}`;
+    const before = transcriptUsers().length;
+    try {
+      await herdr.promptAsync(agentTarget, `${message}\n\n[parent follow-up id: ${token}]`);
+    } catch (error: any) {
+      return { requestId, queued: false, error: `steer rejected: ${error?.message ?? error}` };
+    }
+    const deadline = Date.now() + FOLLOW_UP_ACK_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      const users = transcriptUsers();
+      if (users.length > before && users.some((text) => text.includes(token))) {
+        const ackedAt = new Date().toISOString();
+        options.onFollowUpAcknowledged?.(requestId, ackedAt);
+        return { requestId, queued: true, ackedAt };
+      }
+      await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+    }
+    return {
+      requestId,
+      queued: true,
+      warning: `sent, but not observed in the child transcript within ${FOLLOW_UP_ACK_TIMEOUT_MS / 1000}s`,
+    };
+  };
+  options.onFollowUpReady?.(sendFollowUp);
+
+  // ── level-triggered supervision loop ─────────────────────────────────────
+  const wallDeadline = Date.now() + options.timeoutSeconds * 1000;
+  let aborted = false;
+  options.signal.addEventListener(
+    "abort",
+    () => {
+      aborted = true;
+      wake();
+    },
+    { once: true },
+  );
+
+  let report: string | null = null;
+  let exitCode = 1;
+  let cancelled = false;
+  let failureKind: ChildRunResult["failureKind"];
+  let errorText: string | undefined;
+  let timedOut = false;
+
+  const settledTranscript = (): string | null => {
+    sessionPath = sessionPath && existsSync(sessionPath) ? sessionPath : findSessionFile(options.sessionDir, options.sessionId) ?? sessionPath;
+    const entries = readEntries(sessionPath);
+    if (userMessages(entries).length <= userCountBeforeDelivery) return null;
+    return lastSettledReport(entries);
+  };
+
+  while (report === null && !cancelled) {
+    if (aborted) {
+      timedOut = false;
+      break;
+    }
+    if (Date.now() > wallDeadline) {
+      timedOut = true;
+      break;
+    }
+    if (!herdr.isPaneLive(paneId!)) {
+      note("pane disappeared while the child was running");
+      report = settledTranscript();
+      if (!report) failureKind = "premature_exit";
+      break;
+    }
+
+    const current = await herdr.getAsync(agentTarget);
+    const statusName = current?.agent_status ?? "unknown";
+    sessionPath = current?.agent_session?.value ?? currentTranscript();
+    if (statusName !== lastSeenStatus) {
+      lastSeenStatus = statusName;
+      progress(`child ${statusName}`, statusName === "blocked" ? blockedDetail ?? undefined : undefined);
+    }
+
+    if (statusName === "idle" || statusName === "done") {
+      report = settledTranscript();
+      if (report !== null) {
+        exitCode = 0;
+        break;
+      }
+      if (statusName === "done") {
+        // `done` means the tab settled unseen; give the transcript one more beat
+        // (transcript writes can lag a status transition) and then re-check.
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        report = settledTranscript();
+        if (report !== null) {
+          exitCode = 0;
+          break;
+        }
+        note("status settled without a final assistant report");
+        failureKind = "missing_report";
+        exitCode = 1;
+        break;
+      }
+    }
+
+    await Promise.race([
+      poked(),
+      new Promise((resolve) => {
+        const timer = setTimeout(resolve, POLL_MS);
+        timer.unref?.();
+      }),
+    ]);
+  }
+
+  if (report === null && !cancelled) {
+    cancelled = aborted;
+    if (timedOut) {
+      exitCode = 124;
+      failureKind = "wall_timeout";
+      errorText = `child exceeded ${options.timeoutSeconds}s wall budget`;
+    } else if (aborted) {
+      exitCode = 130;
+      errorText = "cancelled by parent";
+    }
+    try {
+      herdr.interrupt(agentTarget);
+    } catch (error: any) {
+      note(`interrupt failed: ${error?.message ?? error}`);
+    }
+    const interruptDeadline = Date.now() + INTERRUPT_SETTLE_MS;
+    while (Date.now() < interruptDeadline) {
+      if (!herdr.isPaneLive(paneId!)) break;
+      const current = herdr.get(agentTarget)?.agent_status;
+      if (current === "idle" || current === "done" || current === undefined) break;
+      await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+    }
+    report = settledTranscript();
+    if (aborted) cancelled = true;
+  }
+
+  // Capture what the child actually showed — without this a timeout is opaque.
+  if (!report) {
+    try {
+      note(`child screen tail: ${herdr.readAgent(agentTarget, 30).slice(-1200)}`);
+    } catch (error: any) {
+      note(`screen capture failed: ${error?.message ?? error}`);
+    }
+  }
+
+  if (!failureKind && !report && !cancelled && !timedOut) failureKind = "missing_report";
+  teardown(report ? "✓" : "!");
+
+  return finish({
+    sessionId: options.sessionId,
+    sessionPath,
+    report: report ?? "",
+    exitCode,
+    cancelled,
+    infraFailure: failureKind === "premature_exit",
+    retryable: failureKind === "premature_exit" || failureKind === "startup_timeout",
+    promptAccepted: true,
+    failureKind,
+    error: errorText,
+  });
+}
+
+/** Quit the child agent and reclaim its tab after the retention window. */
+async function closeLater(herdr: Herdr, agentTarget: string, tabId: string, delayMs: number): Promise<void> {
+  if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+  try {
+    herdr.quit(agentTarget);
+  } catch {
+    /* already gone */
+  }
+  try {
+    herdr.closeTab(tabId);
+  } catch (error: any) {
+    if (!(error instanceof HerdrError)) throw error;
+  }
+}
+
+export const __test__ = {
+  buildPaneChildArgs,
+  childBrief,
+  childEnv,
+  childExtensions,
+  envelopePath,
+  herdrStateCandidates,
+  herdrStateIntegration,
+  lastSettledReport,
+  userMessages,
+  paneRunTarget,
+  releaseTranscriptOwner,
+  sweepDeadChildTabs,
+};

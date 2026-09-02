@@ -12,16 +12,20 @@
 
 Phase 1、Phase 2、Phase 3 已实现：
 
-- `subagent_status` 与 active / queued / unreconciled Job Board（含 REUSABLE 标记）
-- terminal report 持久化对账状态
-- permission-aware duplicate guard 与 `allowDuplicate`
-- `subagent_message`：通过 Pi RPC `streamingBehavior: "steer"` 向活动 child 发送带 correlated ack 的 follow-up
-- `subagent_revive`：failed / cancelled / orphaned 任务复用原 child session，权限不变，显式上限 3 次
-- **`subagent_spawn` / `subagent_collect`（E4）**：非阻塞派发 + 按需阻塞收集；超时返回中间快照不杀任务；多 waiter 并发
-- **completed 会话延续复用（E6）**：`subagent_revive` 对 completed 任务发送 continuation envelope（含前轮 Conclusion）；角色池上限 + 120m 窗口 + revive 预算控制 REUSABLE
+工具面为 **3 个**（v2 §7）：
+
+- **`subagent`** — 派发（默认 fire-and-forget，报告自动以 steer 唤醒父回合）；`wait: true` 保留同步语义；
+  `resume: <taskId>` 续跑 preserved child session（E6 / failed / cancelled / orphaned，权限不变，上限 3 次）
+- **`subagent_status`** — Job Board / 单任务 / `includeReport` 取报告 / `waitFor` 阻塞等多个孩子（超时不杀任务）；
+  经此读走报告会同时抑制该任务的自动推送，避免重复灌入上下文
+- **`subagent_message`** — 向活动 child 发送带 correlated ack 的 follow-up（pane 后端经 JSONL follow-up channel）
+
+保留能力：terminal report 持久化对账、permission-aware duplicate guard 与 `allowDuplicate`、attempt-local
+历史报告与 follow-up / revive lineage、child 任务拒绝与失败重派纪律（内嵌 promptGuidelines）。
 - attempt-local 历史报告、follow-up / revive lineage 持久化
 - child 任务拒绝指令和失败重派纪律（内嵌于工具 promptGuidelines）
-- `/tasks`、`/live` 展示未对账、follow-up、revived 与 REUSABLE 标记
+- `/tasks` 展示未对账、follow-up、revived 与 REUSABLE 标记
+- **`/live`（pane 后端）** 优先把 herdr 焦点切到 child 的真实 pi tab；tab 已被回收时按 session 重开只读 `↺` tab；两者都不适用才回落到只读 transcript overlay。多个孩子活跃时进 chooser（Enter / 1-9 跳 tab，`t` 面板内读 transcript）
 
 编排能力完全内嵌于工具面，不再依赖外部 orchestrator SKILL（已移除，备份于 /tmp）。
 

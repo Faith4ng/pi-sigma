@@ -1,0 +1,354 @@
+/**
+ * Transcript-settling rules for the pane runner.
+ *
+ * These encode the two measured hazards: a steered message that has not been
+ * answered yet, and an assistant message that merely ends on a tool call.
+ */
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import {
+  buildPaneChildArgs,
+  childBrief,
+  childExtensions,
+  focusChildTab,
+  herdrStateCandidates,
+  herdrStateIntegration,
+  lastSettledReport,
+  paneRunTarget,
+  releaseTranscriptOwner,
+  sweepDeadChildTabs,
+} from "../runtime/pane-runner.ts";
+import { tabClaimsDir } from "../runtime/tab-claims.ts";
+
+const user = (text: string) => ({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
+const assistant = (...blocks: any[]) => ({ type: "message", message: { role: "assistant", content: blocks } });
+const text = (value: string) => ({ type: "text", text: value });
+const toolCall = (name = "read") => ({ type: "toolCall", name, arguments: {} });
+const toolResult = (name = "read") => ({ type: "message", message: { role: "toolResult", toolName: name, content: [] } });
+const meta = () => ({ type: "model_change" });
+
+test("a final assistant text message is the report", () => {
+  assert.equal(lastSettledReport([user("do it"), assistant(text("## Report\n\nall good"))]), "## Report\n\nall good");
+});
+
+test("non-message records after the answer do not hide it", () => {
+  assert.equal(
+    lastSettledReport([user("go"), assistant(text("done")), meta()]),
+    "done",
+  );
+});
+
+test("an unanswered steer blocks completion", () => {
+  // Measured: pi absorbs a steer only at the next turn boundary, so returning
+  // the pre-steer answer here would silently drop the correction.
+  const entries = [user("count to 300"), assistant(text("1\n2\n300")), user("stop, reply STEER-ACK")];
+  assert.equal(lastSettledReport(entries), null);
+});
+
+test("an assistant message ending on a tool call is mid-work", () => {
+  assert.equal(lastSettledReport([user("go"), assistant(text("looking now"), toolCall())]), null);
+});
+
+test("a trailing tool result means the answer is not final", () => {
+  assert.equal(lastSettledReport([user("go"), assistant(text("partial"), ), toolResult()]), null);
+});
+
+test("empty or assistant-less transcripts yield nothing", () => {
+  assert.equal(lastSettledReport([]), null);
+  assert.equal(lastSettledReport([user("go")]), null);
+  assert.equal(lastSettledReport([assistant(text("   "))]), null);
+});
+
+test("multiple text blocks are joined", () => {
+  assert.equal(lastSettledReport([assistant(text("part one"), text("part two"))]), "part one\n\npart two");
+});
+
+// The tab handle is never stored anywhere; `/live` reconstructs it from these
+// two fields, so the label format is a contract, not a cosmetic choice.
+test("a child tab is addressable from role + sessionId alone", () => {
+  const sid = "8ee75e3f-bb97-4146-873c-317693ad6645";
+  const target = paneRunTarget("explorer", sid);
+  assert.equal(target.label, "\u03c3 explorer\u00b78ee7");
+  assert.ok(target.agentName.includes("explorer"));
+  assert.ok(target.agentName.includes(sid.slice(0, 8)));
+});
+
+// D17: both backends must hand the child the *same* thing. The resume
+// instruction only exists inside the manager's envelope (`childPrompt`), so a
+// backend that reads `prompt` re-runs the original task instead of continuing.
+test("a child is delivered the manager's envelope, not the bare task", () => {
+  const rawTask = "Remember the number 7";
+  const envelope = [
+    "[Pi Sigma revive \u2014 resuming your previous session]",
+    `Original task: ${rawTask}`,
+    "Continue with: which number did I ask you to remember?",
+  ].join("\n");
+  const brief = childBrief({ role: "explorer", prompt: rawTask, childPrompt: envelope } as never);
+  assert.equal(brief, envelope);
+  assert.notEqual(brief, rawTask);
+});
+
+test("a missing or blank envelope falls back to the raw task", () => {
+  assert.equal(childBrief({ role: "explorer", prompt: "raw task" } as never), "raw task");
+  assert.equal(childBrief({ role: "explorer", prompt: "raw task", childPrompt: "   " } as never), "raw task");
+});
+
+test("a fresh child names a new session, a resumed child continues the file (D16/D17)", () => {
+  const base = {
+    role: "explorer",
+    prompt: "do it",
+    name: "explorer: do it",
+    sessionId: "016c70c0-ce03-4adc-bbff-69756c5edec5",
+    sessionDir: "/tmp/pi-sigma-unit-sessions",
+    attemptId: "d977bc19-dc25-454b-bd63-d530f911448a",
+    timeoutSeconds: 60,
+    idleTimeoutSeconds: 60,
+    signal: new AbortController().signal,
+  } as never;
+  const transcript = "/tmp/pi-sigma-unit-sessions/016c70c0.jsonl";
+  const fresh = buildPaneChildArgs(base, "/tmp/pi-sigma-unit-agent", "/tmp/pi-sigma-unit-src");
+  assert.ok(fresh.includes("--session-id"));
+  assert.equal(fresh.includes("--session"), false);
+
+  const resumed = buildPaneChildArgs({ ...base, resumeSessionPath: transcript }, "/tmp/pi-sigma-unit-agent", "/tmp/pi-sigma-unit-src");
+  assert.equal(resumed.includes("--session-id"), false);
+  assert.deepEqual(resumed.slice(resumed.indexOf("--session"), resumed.indexOf("--session") + 2), ["--session", transcript]);
+
+  // D21: a *fresh* child is also launched by path, because the runner pre-wrote
+  // the header (with parentSession) instead of letting session-lineage call
+  // newSession() and silence herdr's state reporter.
+  const preWritten = buildPaneChildArgs({ ...base, sessionLaunchPath: transcript }, "/tmp/a", "/tmp/s");
+  assert.equal(preWritten.includes("--session-id"), false);
+  assert.deepEqual(preWritten.slice(preWritten.indexOf("--session"), preWritten.indexOf("--session") + 2), ["--session", transcript]);
+});
+
+test("the pre-written child header is deterministic and carries the parent link", async () => {
+  const { writeChildSessionHeader } = await import("../runtime/pane-runner.ts");
+  const dir = mkdtempSync(join(tmpdir(), "sigma-hdr-"));
+  const now = new Date("2026-09-02T21:52:32.926Z");
+  const first = writeChildSessionHeader({
+    sessionDir: dir,
+    sessionId: "adb3cfa0-61cb-47bb-bfdc-e7fa7f353350",
+    cwd: "/repo",
+    parentSessionPath: "/tmp/parent.jsonl",
+    now,
+  });
+  assert.equal(first.wrote, true);
+  // pi's own naming convention: <iso-with-dashes>_<sessionId>.jsonl
+  assert.equal(first.path, join(dir, "2026-09-02T21-52-32-926Z_adb3cfa0-61cb-47bb-bfdc-e7fa7f353350.jsonl"));
+  const header = JSON.parse(readFileSync(first.path, "utf8").split("\n")[0]);
+  assert.equal(header.type, "session");
+  assert.equal(header.id, "adb3cfa0-61cb-47bb-bfdc-e7fa7f353350");
+  assert.equal(header.parentSession, "/tmp/parent.jsonl");
+  const again = writeChildSessionHeader({ sessionDir: dir, sessionId: "adb3cfa0-61cb-47bb-bfdc-e7fa7f353350", cwd: "/repo", parentSessionPath: "/tmp/parent.jsonl", now });
+  assert.equal(again.wrote, false, "an existing transcript is never rewritten");
+  assert.equal(readFileSync(again.path, "utf8"), readFileSync(first.path, "utf8"));
+});
+
+// D18: the status lamp comes from herdr's own pi integration, which sigma must
+// re-add explicitly because every child starts with `--no-extensions`. The path
+// is probed (PI_CODING_AGENT_DIR may point anywhere) and a missing file may only
+// ever degrade to "stays idle", never to "child cannot start".
+test("the herdr state reporter is probed across the plausible agent dirs", () => {
+  const saved = process.env.PI_CODING_AGENT_DIR;
+  delete process.env.PI_CODING_AGENT_DIR;
+  try {
+    const root = mkdtempSync(join(tmpdir(), "sigma-state-probe-"));
+    const agentDir = join(root, "agent");
+    mkdirSync(join(agentDir, "extensions"), { recursive: true });
+    const installed = join(agentDir, "extensions", "herdr-agent-state.ts");
+    writeFileSync(installed, "export default function register() {}\n", "utf8");
+
+    assert.ok(herdrStateCandidates(agentDir).includes(installed));
+    assert.equal(herdrStateIntegration(agentDir), installed);
+
+    // argv carries exactly one `-e` for it, and still refuses everything else.
+    const args = buildPaneChildArgs(
+      { role: "explorer", prompt: "t", sessionId: "s", sessionDir: root, name: "n" } as never,
+      agentDir,
+      join(import.meta.dirname, "..", "runtime"),
+    );
+    assert.equal(args[0], "--no-extensions");
+    assert.equal(args.filter((arg) => arg === installed).length, 1);
+    assert.equal(args.filter((arg) => arg === "-e").length, args.filter((arg) => arg.endsWith(".ts")).length);
+
+    // Not installed: no hole in the allowlist, no throw, child still starts.
+    const missing = herdrStateIntegration(join(root, "nowhere-but-empty"));
+    assert.ok(missing === undefined || existsSync(missing));
+    const list = childExtensions("explorer", join(root, "nowhere-but-empty"), join(import.meta.dirname, "..", "runtime"));
+    assert.equal(list.some((path) => !path || !existsSync(path)), false);
+    assert.ok(list.some((path) => path.endsWith("access-guard.ts")));
+  } finally {
+    if (saved !== undefined) process.env.PI_CODING_AGENT_DIR = saved;
+  }
+});
+
+// A resume must not leave two live writers on one transcript, but an absent or
+// broken herdr may only ever mean "nothing to release" — never a CLI call that
+// could throw inside the runner, and never a failed spawn.
+test("releaseTranscriptOwner degrades to a no-op", () => {
+  const offline = { available: false } as never;
+  assert.deepEqual(releaseTranscriptOwner(offline, "/tmp/sigma-unit-transcript.jsonl"), { closed: [] });
+  const unreachable = {
+    available: true,
+    listAgents: () => {
+      throw new Error("herdr is gone");
+    },
+  } as never;
+  assert.deepEqual(releaseTranscriptOwner(unreachable, "/tmp/sigma-unit-transcript.jsonl"), { closed: [] });
+  const online = { available: true } as never;
+  assert.deepEqual(releaseTranscriptOwner(online, ""), { closed: [] });
+});
+
+test("focusChildTab degrades to a reason, never a throw", () => {
+  const missing = focusChildTab({
+    role: "fixer",
+    attempts: [{ sessionId: "00000000-0000-0000-0000-000000000000" }],
+  } as never);
+  assert.equal(missing.ok, false);
+  assert.ok(missing.reason);
+
+  const unstarted = focusChildTab({ role: "explorer", attempts: [] } as never);
+  assert.equal(unstarted.ok, false);
+  assert.match(unstarted.reason ?? "", /attempt id/);
+});
+
+// `/live` must not guess when there is more than one obvious child (live-policy.ts,
+// not live-viewer.ts: the policy module must stay importable without pi-tui).
+const task = (id: string, status: string) => ({ taskId: id, status }) as never;
+test("/live jumps straight to the only child", async () => {
+  const { resolveLiveJump } = await import("../runtime/live-policy.ts");
+  const one = resolveLiveJump([task("a", "running")]);
+  assert.equal(one.target?.taskId, "a");
+  assert.equal(one.chooser, false);
+});
+
+test("/live asks which one when several are alive", async () => {
+  const { resolveLiveJump } = await import("../runtime/live-policy.ts");
+  const many = resolveLiveJump([task("a", "running"), task("b", "starting")]);
+  assert.equal(many.target, undefined);
+  assert.equal(many.chooser, true);
+  assert.equal(many.alive.length, 2);
+});
+
+test("/live prefers the lone alive child over a finished one", async () => {
+  const { resolveLiveJump } = await import("../runtime/live-policy.ts");
+  const mixed = resolveLiveJump([task("done1", "completed"), task("live1", "running")]);
+  assert.equal(mixed.target?.taskId, "live1");
+});
+
+test("/live with an explicit id always targets it, even among many", async () => {
+  const { resolveLiveJump } = await import("../runtime/live-policy.ts");
+  const picked = resolveLiveJump([task("a", "running"), task("b", "running")], "b");
+  assert.equal(picked.target?.taskId, "b");
+  assert.equal(picked.chooser, false);
+});
+
+test("/live on a finished board offers the picker, not a guess", async () => {
+  const { resolveLiveJump } = await import("../runtime/live-policy.ts");
+  const done = resolveLiveJump([task("a", "completed"), task("b", "failed")]);
+  assert.equal(done.target, undefined);
+  assert.equal(done.chooser, true);
+});
+
+// D16: a resumed attempt keeps the session id (transcript continuity) but must
+// not reuse the agent name of a run whose tab is still retained.
+test("run identity is per attempt, while the transcript stays per session", () => {
+  const sid = "016c70c0-ce03-4adc-bbff-69756c5edec5";
+  const attemptOne = "d977bc19-dc25-454b-bd63-d530f911448a";
+  const attemptTwo = "9e01e26d-b7d6-4942-8d31-38cfe55308b8";
+  const a = paneRunTarget("explorer", attemptOne);
+  const b = paneRunTarget("explorer", attemptTwo);
+  assert.notEqual(a.agentName, b.agentName);
+  assert.notEqual(a.label, b.label);
+  // focusChildTab resolves the newest attempt, so it follows the live run.
+  const focus = focusChildTab({
+    role: "explorer",
+    attempts: [{ attemptId: attemptOne, sessionId: sid }, { attemptId: attemptTwo, sessionId: sid }],
+  } as never);
+  assert.equal(focus.label, b.label);
+});
+
+// D20a: a sweep run by one process used to destroy another parent's *retained*
+// child tabs. Ownership now has to be readable across processes, and a tab with
+// no claim is unknown — never garbage.
+function fakeHerdr(tabId: string) {
+  const closed: string[] = [];
+  const herdr: any = {
+    available: true,
+    owned: { claimTab() {}, releaseTab() {} },
+    context: { workspaceId: "wA" },
+    snapshot: () => ({ panes: [{ pane_id: "wA:pF", tab_id: tabId }] }),
+    listTabs: () => [{ tab_id: tabId, workspace_id: "wA", label: "\u03c3 explorer·f00d" }],
+    // A dead child: the pane fell back to the shell, so the process test alone
+    // would happily reclaim it.
+    processInfo: () => ({ pid: 4242, name: "bash" }),
+    closeTab: (id: string) => {
+      closed.push(id);
+    },
+  };
+  return { herdr, closed };
+}
+
+function writeForeignClaim(tabId: string, pid: number, expiresAt: string): void {
+  const dir = tabClaimsDir();
+  writeFileSync(
+    join(dir, `${tabId.replace(/[^A-Za-z0-9_.-]/g, "_")}.json`),
+    JSON.stringify({ pid, tabId, claimedAt: new Date().toISOString(), expiresAt }),
+    "utf8",
+  );
+}
+
+test("a sweep leaves tabs that a live parent still retains", () => {
+  const { herdr, closed } = fakeHerdr("wA:tLiveClaim");
+  writeForeignClaim("wA:tLiveClaim", 1, new Date(Date.now() + 600_000).toISOString());
+  const result = sweepDeadChildTabs(herdr);
+  assert.deepEqual(closed, [], "no tab may be closed");
+  assert.equal(result.closed.length, 0);
+  assert.match(result.kept.join(" "), /retained by pid 1/);
+});
+
+test("an unclaimed sigma tab is left alone instead of guessed at", () => {
+  const { herdr, closed } = fakeHerdr("wA:tNoClaim");
+  const result = sweepDeadChildTabs(herdr);
+  assert.equal(closed.length, 0);
+  assert.match(result.kept.join(" "), /unclaimed/);
+});
+
+test("a tab whose owner died is reclaimed", () => {
+  const { herdr, closed } = fakeHerdr("wA:tCorpse");
+  writeForeignClaim("wA:tCorpse", 999_999, new Date(Date.now() + 600_000).toISOString());
+  const result = sweepDeadChildTabs(herdr);
+  assert.deepEqual(closed, ["wA:tCorpse"]);
+  assert.equal(result.closed.length, 1);
+});
+
+// D21: the pi-native parent link was dropped on purpose. `session-lineage`'s
+// newSession() call silenced herdr's per-pane agent-state reporter, so every
+// child tab sat at `idle` while actually working. The link now lives in sigma's
+// own task record; these assertions keep the killer from creeping back in.
+test("no child role loads session-lineage again", async () => {
+  const { childExtensions } = await import("../runtime/pane-runner.ts");
+  const src = join(import.meta.dirname, "..", "runtime");
+  const agentDir = join(process.env.HOME ?? "/tmp", ".pi", "agent");
+  for (const role of ["explorer", "librarian", "fixer"] as const) {
+    const loaded = childExtensions(role, agentDir, src);
+    assert.equal(
+      loaded.some((path) => path.includes("session-lineage")),
+      false,
+      `${role} must not load session-lineage (it silences the lamp, D21)`,
+    );
+    assert.equal(loaded.some((path) => path.includes("access-guard")), true);
+  }
+});
+
+test("children still load herdr's state reporter, which is what lights the lamp", async () => {
+  const { childExtensions } = await import("../runtime/pane-runner.ts");
+  const src = join(import.meta.dirname, "..", "runtime");
+  const agentDir = join(process.env.HOME ?? "/tmp", ".pi", "agent");
+  const loaded = childExtensions("explorer", agentDir, src);
+  assert.equal(loaded.some((path) => path.endsWith("herdr-agent-state.ts")), true);
+});
