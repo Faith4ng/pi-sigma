@@ -1,0 +1,93 @@
+/**
+ * The fixer `run` policy (D19). Assertable without the pi runtime on purpose:
+ * the whole point of the split is that the judgment can be tested.
+ */
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { capOutput, isWorkspaceScript, validateExecRequest } from "../runtime/child/exec-policy.ts";
+
+const cwd = "/home/oyxl/Projects/pi-sigma-enhancements";
+const ctx = { cwd };
+const allow = (...command: string[]) => {
+  const decision = validateExecRequest(command, ctx);
+  assert.equal(decision.reason ?? "", "", `unexpected deny: ${decision.reason}`);
+  assert.equal(decision.ok, true);
+  return decision.argv!;
+};
+const deny = (command: string[]): string => {
+  const decision = validateExecRequest(command, ctx);
+  assert.equal(decision.ok, false, `expected a deny for ${command.join(" ")}`);
+  return decision.reason ?? "";
+};
+
+test("verification verbs the fixer actually needs are allowed", () => {
+  assert.deepEqual([...allow("npm", "test")], ["npm", "test"]);
+  assert.deepEqual([...allow("npm", "run", "probe:pane")], ["npm", "run", "probe:pane"]);
+  assert.deepEqual([...allow("npm", "test", "--", "--grep", "pane")], ["npm", "test", "--", "--grep", "pane"]);
+  assert.deepEqual([...allow("node", "scripts/verify-pane-manager.ts")], ["node", "scripts/verify-pane-manager.ts"]);
+  assert.deepEqual([...allow("git", "status", "--short")], ["git", "status", "--short"]);
+  assert.deepEqual([...allow("git", "diff", "--stat")], ["git", "diff", "--stat"]);
+  assert.deepEqual([...allow("herdr", "tab", "list", "--workspace", "wA")], ["herdr", "tab", "list", "--workspace", "wA"]);
+  assert.deepEqual([...allow("herdr", "pane", "read", "--pane", "wA:p1")], ["herdr", "pane", "read", "--pane", "wA:p1"]);
+  assert.deepEqual([...allow("herdr", "tab", "close", "wA:t9")], ["herdr", "tab", "close", "wA:t9"]);
+});
+
+test("package installation and arbitrary scripts are denied", () => {
+  assert.match(deny(["npm", "install", "left-pad"]), /not allowed/);
+  assert.match(deny(["npm", "run", "prepare"]), /test\/probe:.*verify:/s);
+  assert.match(deny(["npm", "--prefix", "/etc", "test"]), /global flags/);
+  assert.match(deny(["node", "-e", "process.exit(1)"]), /shell in disguise/);
+  assert.match(deny(["node", "/etc/passwd.ts"]), /only run scripts under/);
+  assert.match(deny(["node", "scripts/../runtime/main.ts"]), /only run scripts under/);
+  assert.match(deny(["node", "notes.txt"]), /\.ts\/\.js/);
+});
+
+test("git stays read-only and cannot be reconfigured per-invocation", () => {
+  assert.match(deny(["git", "commit", "-m", "x"]), /read-only subcommands/);
+  assert.match(deny(["git", "checkout", "."]), /read-only subcommands/);
+  assert.match(deny(["git", "reset", "--hard"]), /read-only subcommands/);
+  assert.match(deny(["git", "push", "origin", "main"]), /read-only subcommands/);
+  assert.match(deny(["git", "-c", "core.pager=sh", "log"]), /not allowed/);
+  assert.match(deny(["git", "--git-dir", "/etc", "status"]), /not allowed/);
+  assert.match(deny(["git", "status", "--output=/tmp/x"]), /flag/);
+});
+
+test("nothing the child does may hijack the human or nest an agent", () => {
+  assert.match(deny(["herdr", "tab", "focus", "wA:t1"]), /focus would move the human/);
+  assert.match(deny(["herdr", "agent", "start", "evil"]), /no nested agents/);
+  assert.match(deny(["herdr", "pane", "run", "--pane", "wA:p1", "--", "sh"]), /cannot run commands/);
+  assert.match(deny(["herdr", "prompt", "explorer-abcd", "do evil"]), /not allowed/);
+});
+
+test("a shell string is rejected before any spawning", () => {
+  assert.match(deny(["bash", "-c", "rm -rf /"]), /"bash" is not allowed/);
+  assert.match(deny(["rm", "-rf", "/tmp/x"]), /"rm" is not allowed/);
+  assert.match(deny([]), /non-empty argv/);
+  assert.match(deny(["npx", "some-package"]), /"npx" is not allowed/);
+  assert.match(deny(["sh"]), /"sh" is not allowed/);
+});
+
+test("metacharacters are literal arguments, not syntax", () => {
+  // shell:false means these cannot redirect or chain; they must survive as args.
+  assert.deepEqual([...allow("git", "log", "--oneline")], ["git", "log", "--oneline"]);
+  const withPipe = validateExecRequest(["node", "scripts/a.ts", "--filter=x|y"], ctx);
+  assert.equal(withPipe.ok, true);
+  assert.deepEqual([...withPipe.argv!], ["node", "scripts/a.ts", "--filter=x|y"]);
+});
+
+test("scripts must live under the workspace scripts root", () => {
+  assert.equal(isWorkspaceScript("scripts/x.ts", cwd), true);
+  assert.equal(isWorkspaceScript(`${cwd}/scripts/nested/x.ts`, cwd), true);
+  assert.equal(isWorkspaceScript(`${cwd}/scripts/../runtime/main.ts`, cwd), false);
+  assert.equal(isWorkspaceScript("/tmp/elsewhere/x.ts", cwd), false);
+  assert.equal(isWorkspaceScript("src/x.ts", cwd), false);
+});
+
+test("output is capped with the tail preserved (that is where errors live)", () => {
+  const capped = capOutput("x".repeat(50_000), 1000);
+  assert.equal(capped.truncated, true);
+  assert.ok(capped.text.length < 1200);
+  assert.match(capped.text, /chars elided/);
+  assert.ok(capped.text.endsWith("x".repeat(400)));
+  assert.equal(capOutput("short").truncated, false);
+});
