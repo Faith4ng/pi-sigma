@@ -70,7 +70,14 @@ const INTERRUPT_SETTLE_MS = 15_000;
 /** Finished panes stay this long so `/live` can jump back into them (decision 2). */
 /** How long a finished child tab stays before it is reclaimed. Transcript
  * survives regardless, so `/live` can always reopen the view. */
-export const FINISHED_PANE_TTL_MS = Number(process.env.PI_SIGMA_TAB_TTL_MS ?? 10 * 60_000);
+// Finished tabs are kept so you can read or steer the child that produced a
+// report, then reclaimed. Half of the original ten minutes: at the old default
+// a long session filled the tab strip with `✓` ghosts nobody still wanted, and
+// nothing in the flow needs them that long — the transcript and the report file
+// outlive the tab. `sweepDeadChildTabs()` also runs at every spawn, so an idle
+// backlog is cleared as soon as new work starts. Override with
+// PI_SIGMA_TAB_TTL_MS (0 closes finished tabs immediately after the report).
+export const FINISHED_PANE_TTL_MS = Number(process.env.PI_SIGMA_TAB_TTL_MS ?? 5 * 60_000);
 
 /** Tools a reopened view may use: browsing an old answer must not write. */
 const VIEW_ONLY_TOOLS = ["read", "grep", "find", "ls"];

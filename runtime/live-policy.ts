@@ -19,14 +19,49 @@ export function isTerminalTask(status: TaskStatus): boolean {
   return TERMINAL_STATUSES.includes(status);
 }
 
+/**
+ * Ids a task answers to.
+ *
+ * A child tab is labelled with the first characters of its **session** id
+ * (`σ explorer·1a38`), while every id the user is ever told to type is a
+ * **task** id (`1f4d2ae8…`). The mismatch is what made `/live <what-you-see>`
+ * fail: the user reads `1a38` off the tab and gets "task not found".
+ *
+ * Resolving on both spellings here (instead of relabelling the tab) keeps the
+ * label contract that `scripts/probe-pane-runner.ts` and the lamp sampler
+ * already reclaim tabs by.
+ */
+export function taskAliasIds(task: TaskRecord): string[] {
+  const ids: string[] = [task.taskId];
+  for (const attempt of task.attempts ?? []) {
+    if (attempt.sessionId) ids.push(attempt.sessionId);
+  }
+  if (task.childSessionPath) {
+    // `<timestamp>_<uuid>.jsonl` — the uuid is what the tab label shows.
+    const file = task.childSessionPath.split("/").pop() ?? "";
+    const stem = file.replace(/\.jsonl$/, "");
+    const uuid = stem.includes("_") ? stem.slice(stem.lastIndexOf("_") + 1) : stem;
+    if (uuid) ids.push(uuid);
+  }
+  return ids.filter((id) => typeof id === "string" && id.length > 0);
+}
+
 export function findTaskById(
   tasks: readonly TaskRecord[],
   idOrPrefix: string,
 ): TaskRecord | undefined {
   const value = idOrPrefix.trim();
   if (!value) return undefined;
-  return tasks.find((task) => task.taskId === value)
+  const byTaskId =
+    tasks.find((task) => task.taskId === value)
     ?? tasks.find((task) => task.taskId.startsWith(value));
+  if (byTaskId) return byTaskId;
+  // Fall back to the visible alias, but never guess: a prefix that names two
+  // children is refused, exactly as an ambiguous task prefix is upstream.
+  const byAlias = tasks.filter((task) =>
+    taskAliasIds(task).some((id) => id.startsWith(value) || id === value),
+  );
+  return byAlias.length === 1 ? byAlias[0] : undefined;
 }
 
 /**
