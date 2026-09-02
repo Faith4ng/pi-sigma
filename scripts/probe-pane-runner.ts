@@ -187,6 +187,14 @@ async function main(): Promise<void> {
   check("result session file exists", Boolean(shortResult.sessionPath && existsSync(shortResult.sessionPath)), shortResult.sessionPath ?? "none");
   void startedPath;
   check("progress phases recorded", phases.some((p) => /ready in pane/.test(p)) && phases.some((p) => /delivered/.test(p)), phases.slice(0, 6).join(" | "));
+  // The readiness verdict must be *observable* on a successful run, not only in
+  // stderr (which is dropped unless the child fails): this is the early warning
+  // for herdr's `idle` semantics drifting under us.
+  check(
+    "readiness verdict reported as a phase",
+    phases.some((p) => /stable prompt|prompt not stable yet/.test(p)),
+    phases.filter((p) => /prompt/.test(p)).join(" | ") || "no readiness phase emitted",
+  );
   await reclaim(shortName, shortOptions.sessionId);
 
   // ── 3. live steer, acked through the child transcript

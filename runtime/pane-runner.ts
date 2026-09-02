@@ -329,12 +329,75 @@ export function paneLaunchMode(env: NodeJS.ProcessEnv = process.env): "run" | "s
  * Wait until herdr recognises an agent in the pane (its own detection, not our
  * gate). Returns the agent record, or null on timeout.
  */
+/**
+ * How many consecutive `idle` observations count as "at a prompt".
+ *
+ * A single frame is not enough. The external precedents for scripted agents
+ * combine two conditions — lifecycle state *and* "back at a prompt that can
+ * accept input" — and always with a hard timeout (tmux-pilot's `tp send --wait`;
+ * libtmux's automation patterns: "Timing is a guess; a marker is a fact"). With
+ * `--session <path>` pi replays its transcript while restoring, and that replay
+ * can present a resting-looking frame before input is actually consumed.
+ */
+export const IDLE_STABLE_SAMPLES = 2;
+
+/** True when the last `needed` observations are all `idle`. */
+export function stableIdleRun(statuses: ReadonlyArray<string | undefined>, needed = IDLE_STABLE_SAMPLES): boolean {
+  if (needed <= 0) return true;
+  if (statuses.length < needed) return false;
+  return statuses.slice(-needed).every((status) => status === "idle");
+}
+
+/** Everything herdr knows about a pane's agent, on one line, for diagnostics. */
+export function readinessSnapshot(agent: Awaited<ReturnType<Herdr["getAsync"]>> | null): string {
+  if (!agent) return "no agent record";
+  return [
+    `status=${agent.agent_status ?? "unknown"}`,
+    // `interactive_ready` is herdr's own ready bit; it is only populated on the
+    // `agent start` path, so "unset" here is expected in the default mode and is
+    // still worth printing — if it ever stops being unset, our gate and herdr's
+    // disagree and we should look at why.
+    `interactive_ready=${agent.interactive_ready ?? "unset"}`,
+    `title=${JSON.stringify(agent.terminal_title ?? "")}`,
+    `session=${agent.agent_session?.value ?? "none"}`,
+  ].join(" ");
+}
+
+export interface PaneReadiness {
+  agent: Awaited<ReturnType<Herdr["getAsync"]>> | null;
+  /** herdr saw pi *and* it held `idle` for `IDLE_STABLE_SAMPLES` polls in a row. */
+  ready: boolean;
+  /** Observed status sequence, for error messages: contract drift shows up here first. */
+  observed: string[];
+}
+
+/**
+ * Wait until herdr recognises pi in the pane *and* the agent is stably at rest.
+ *
+ * ⚠ "herdr sees an agent" is NOT "pi accepts input". We launch with
+ * `--session <path>`, so pi first restores its transcript, and a prompt typed in
+ * that window disappears without any error (D17, measured: the child transcript
+ * ended up with zero user messages). `agent start` absorbed that behind its
+ * readiness gate; bypassing the gate means owning the wait — and owning it
+ * visibly, because `idle` is a herdr behaviour we inferred rather than a
+ * documented promise (DESIGN-v2 §15 risk 1). When it drifts, the snapshot below
+ * is the evidence on the *first* failure instead of an after-the-fact hunt.
+ */
 export async function waitForPaneAgent(
   herdr: Herdr,
   paneId: string,
   timeoutMs: number,
-): Promise<Awaited<ReturnType<Herdr["getAsync"]>> | null> {
+): Promise<PaneReadiness> {
   const deadline = Date.now() + Math.max(1, timeoutMs);
+  // ⚠ Two lists on purpose. `samples` holds EVERY poll and is what the
+  // stability rule reads; `observed` is deduplicated and is only for humans.
+  // Feeding the deduplicated list to stableIdleRun made the rule literally
+  // unsatisfiable — a stably idle child produces exactly one entry, so "two
+  // consecutive idle" never matched and every child burned the full readiness
+  // timeout first (measured: the probe hung 60s at startup while the unit tests
+  // for that very helper stayed green).
+  const samples: Array<string | undefined> = [];
+  const observed: string[] = [];
   let detected: Awaited<ReturnType<Herdr["getAsync"]>> | null = null;
   for (;;) {
     let agent: Awaited<ReturnType<Herdr["getAsync"]>> | null = null;
@@ -345,20 +408,17 @@ export async function waitForPaneAgent(
     }
     if (agent) {
       detected = agent;
-      // ⚠ "herdr sees an agent" is NOT "pi accepts input". We launch with
-      // `--session <path>`, so pi first *restores* its transcript, and a prompt
-      // typed during that window disappears without any error (D17, measured:
-      // the child transcript ended up with zero user messages). `agent start`
-      // used to absorb this behind its readiness gate; bypassing the gate means
-      // we must wait for the resting state ourselves. `idle` is that state.
-      if (agent.agent_status === "idle") return agent;
+      const name = agent.agent_status ?? "unknown";
+      samples.push(name);
+      if (observed[observed.length - 1] !== name) observed.push(name);
+      if (stableIdleRun(samples)) return { agent, ready: true, observed };
     }
     if (Date.now() >= deadline) break;
     await new Promise((resolve) => setTimeout(resolve, 300));
   }
   // Returning the record anyway: the delivery loop confirms against the
   // transcript and re-sends, so a slow-but-alive child is not lost here.
-  return detected;
+  return { agent: detected, ready: false, observed };
 }
 
 function jsonEnv(value: unknown): string {
@@ -712,6 +772,13 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   let agentTarget = agentName;
 
   const stderrParts: string[] = [...preflight];
+  // The readiness verdict has to reach `progress()` too, not just `note()`:
+  // a child's stderr is only persisted into the task record on failure
+  // (task-manager.ts `attempt.error`), so a *successful* run would otherwise
+  // throw its diagnostics away — and the whole point of the snapshot is to be
+  // the early warning while everything still works.
+  let readinessOk = false;
+  let readinessDetail = "";
   let tabId: string | null = null;
   let paneId: string | null = null;
   let socket: HerdrSocket | null = null;
@@ -822,12 +889,27 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
       note(`pane run: ${command}`);
       // (c) wait for herdr's own detection, which is what makes the pane a
       // promptable/readable target and what lights the lamp.
-      const detected = await waitForPaneAgent(herdr, paneId!, readyMs);
-      if (!detected) throw new Error(`herdr did not detect pi in ${paneId} within ${readyMs}ms`);
-      if (detected.agent_status !== "idle") {
-        note(`child accepted no resting state yet (${detected.agent_status ?? "unknown"}); delivery will confirm against the transcript`);
+      const readiness = await waitForPaneAgent(herdr, paneId!, readyMs);
+      if (!readiness.agent) {
+        throw new Error(
+          `herdr did not detect pi in ${paneId} within ${readyMs}ms`
+          + ` (observed: ${readiness.observed.join(" -> ") || "nothing at all"})`,
+        );
       }
-      agent = detected;
+      // Recorded either way: a growing stream of `not at a stable prompt` notes
+      // is the early warning that herdr's `idle` semantics moved under us.
+      readinessOk = readiness.ready;
+      readinessDetail = readinessSnapshot(readiness.agent);
+      const observedText = readiness.observed.join(" -> ") || "nothing";
+      note(
+        readiness.ready
+          ? `child at a stable prompt: ${readinessDetail}`
+          : `child not at a stable prompt yet (${readinessDetail}; observed ${observedText}); delivery will confirm against the transcript`,
+      );
+      if (!readiness.ready) {
+        preflight.push(`\u26a0 herdr never reported a stable idle before the readiness budget ran out (${readinessDetail}; observed ${observedText})`);
+      }
+      agent = readiness.agent;
       agentTarget = paneId!;
     }
   } catch (error: any) {
@@ -863,6 +945,14 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
     options.onProgress?.({ phase, detail, activityAt: new Date().toISOString(), transient });
   };
   progress("child ready in pane", `${paneLaunchMode() === "run" ? `pane ${paneId}` : agentName} · ${tabId}`, true);
+  // Not transient: this is the line that says whether herdr's inferred `idle`
+  // contract still holds, and it has to survive into the task record to be
+  // worth anything (`/tasks`, the Job Board and the push summary all read phases).
+  progress(
+    readinessOk ? "child at a stable prompt" : "child prompt not stable yet",
+    readinessDetail,
+    false,
+  );
 
   // ── subscribe BEFORE delivery, so a fast child cannot slip past us ───────
   socket = new HerdrSocket(context.socketPath!);

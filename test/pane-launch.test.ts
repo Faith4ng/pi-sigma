@@ -6,7 +6,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
-import { buildPaneChildArgs, paneLaunchMode, paneRunCommand, shellQuote } from "../runtime/pane-runner.ts";
+import * as paneRunner from "../runtime/pane-runner.ts";
+import { buildPaneChildArgs, paneLaunchMode, paneRunCommand, shellQuote, readinessSnapshot, stableIdleRun, IDLE_STABLE_SAMPLES } from "../runtime/pane-runner.ts";
 import type { ChildRunOptions } from "../runtime/types.ts";
 
 const base = {
@@ -61,4 +62,44 @@ test("without a transcript path we fall back to naming a fresh session", () => {
   const args = buildPaneChildArgs(base, "/agent", "/src");
   assert.equal(args.includes("--session"), false);
   assert.deepEqual(args.slice(args.indexOf("--session-id"), args.indexOf("--session-id") + 2), ["--session-id", base.sessionId]);
+});
+
+// D21/D17 readiness rule: a resting frame is not the same as an acceptable one.
+test("readiness needs consecutive idle frames, not one", () => {
+  assert.equal(stableIdleRun([]), false);
+  assert.equal(stableIdleRun(["idle"]), false);
+  assert.equal(stableIdleRun(["unknown", "idle"]), false);
+  assert.equal(stableIdleRun(["unknown", "idle", "idle"]), true);
+  assert.equal(stableIdleRun(["idle", "working", "idle"]), false);
+  assert.equal(stableIdleRun(["idle", "idle", "idle"]), true);
+  assert.equal(stableIdleRun(["idle", undefined, "idle"]), false);
+  assert.equal(stableIdleRun(["idle", "idle"], 1), true);
+  assert.equal(stableIdleRun(["idle"], 0), true);
+  assert.equal(IDLE_STABLE_SAMPLES, 2);
+});
+
+test("the readiness snapshot names every field we depend on", () => {
+  assert.equal(readinessSnapshot(null), "no agent record");
+  const line = readinessSnapshot({ agent_status: "idle", interactive_ready: true, terminal_title: "pi", agent_session: { value: "/tmp/x.jsonl" } } as never);
+  for (const part of ["status=idle", "interactive_ready=true", 'title="pi"', "session=/tmp/x.jsonl"]) {
+    assert.ok(line.includes(part), `snapshot missing ${part}: ${line}`);
+  }
+  // Unset fields must print as unset, never as a plausible-looking blank.
+  assert.equal(readinessSnapshot({} as never), 'status=unknown interactive_ready=unset title="" session=none');
+});
+
+test("a stable signal still satisfies the rule after transition dedup", () => {
+  // The integration bug this guards: the poller keeps a deduplicated
+  // transition list *and* a raw sample list. Passing the deduped one to
+  // stableIdleRun makes a genuinely stable `idle` unsatisfiable, because it
+  // collapses to a single entry — green unit tests, 60s stall on every child.
+  const deduped = (statuses: Array<string | undefined>): string[] =>
+    statuses.filter((status, index) => index === 0 || status !== statuses[index - 1]);
+  const stableIdle = ["unknown", "idle", "idle", "idle", "idle"];
+  assert.equal(stableIdleRun(stableIdle), true);
+  assert.equal(
+    stableIdleRun(deduped(stableIdle) as unknown as Array<string | undefined>),
+    false,
+    "dedup must never feed the stability rule (it destroys the run length)",
+  );
 });

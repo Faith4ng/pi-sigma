@@ -428,6 +428,7 @@ v1 行为 = 全部 dialog 静默 `cancelled`（`runner.ts:664-666`），父不�
 | H1-d `/live` 跳真实 tab | ✅ | D13/D14 修完，真人可用 |
 | D19 fixer 的 `run` | ✅ | `d4b1ebf`，`test/fixer-exec.test.ts` |
 | D21 父链接 + 灯（两全） | ✅ | `verify-pane-manager` PASS：`unknown, idle, working` + header `parentSession` |
+| 就绪门（加强版：稳定 idle + 超时快照 + 可见判决） | ✅ | `probe:pane` **20/20**；`phases: child ready in pane \| child at a stable prompt \| child working \| task delivered` |
 | D22 kill-switch 未知取值 | ✅ | 4 类取值钉死，含"强制 rpc 时不得探测" |
 | **D17 pane resume** | ⚠ **技术上已通、策略仍拒绝** | 就绪门已绕开、`--session <path>` 实测可用；但 `main.ts` 仍显式 reject，`verify-pane-resume` 在新路径**一次都没跑过** |
 | **H2 剩余三项** | ❌ | 父侧 cancel 出口（今天只能去 tab 里手工打断）、`stalled` 只报不杀的收口、结果卡渲染 |
@@ -439,7 +440,14 @@ v1 行为 = 全部 dialog 静默 `cancelled`（`runner.ts:664-666`），父不�
 
 已知未消除的耦合（不是待做，是要盯着的风险）：
 1. 就绪判定用的是 `agent_status === "idle"`——这是我**推断**出的 herdr 行为契约，herdr 文档没写。
-   它一改，投递会以完全相同的方式静默失败（转录里零条 user 消息）。兜底是投递确认环会报错，不是防护。
+   **已缓解（不是消除）**：门的条件改成"连续 `IDLE_STABLE_SAMPLES=2` 帧 idle"+ 硬超时，超时会带上
+   `readinessSnapshot()`（`status/interactive_ready/title/session`）；外部先例（tmux-pilot 的
+   `tp send --wait`，其支持列表恰好含 `pi`）用的正是"生命周期态 ∧ 提示符可输入"的合取式，并一律带超时。
+   判决还通过 `progress()` 进入任务记录（成功运行时的 `note()`/stderr **只在失败时才被持久化**，
+   `task-manager.ts:989`，所以只写 stderr 的诊断在健康状态下等于没有）——`probe:pane` 现在有专门一条
+   断言"readiness 判决必须作为 phase 出现"。
+   **残留代价**：若 herdr 从此不再报 `idle`，每个孩子都会先白等满 `READY_TIMEOUT_MS`（60s）再落到
+   投递确认环；这是拿启动延迟换正确性，值得，但要知道它在那儿。
 2. `pane run` 的引用正确性只对 bash 类 shell 成立（round-trip 断言用 bash）。
 3. 3 路并发 + sweep 的组合在新路径上没测过（脚本最多 2 个孩子）。
 
