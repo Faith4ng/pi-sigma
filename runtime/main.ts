@@ -253,24 +253,14 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
             details: { status: "failed", reason: "unknown task id" },
           };
         }
-        if (runtime.backend === "pane") {
-          // D17 is NOT closed on this backend: measured that a resumed attempt
-          // forks a second transcript with the same session id instead of
-          // continuing in place, so "resume" would silently re-run the original
-          // task. Rejected until that is fixed; the RPC path still works.
-          return {
-            content: [
-              {
-                type: "text",
-                text:
-                  `Resume is not available on the pane backend yet (DESIGN-v2 D17): the child would fork a new `
-                  + `transcript instead of continuing ${target.childSessionPath ?? "its session"}. Dispatch a new `
-                  + `task carrying the needed context, or set PI_SIGMA_BACKEND=rpc.`,
-              },
-            ],
-            details: { status: "failed", reason: "resume unsupported on pane backend", taskId: target.taskId },
-          };
-        }
+        // D17 is closed on the pane backend as of `node scripts/verify-pane-resume.ts`
+        // (PASS: same transcript continued in place, session id preserved, exactly
+        // two user messages for two turns). It used to be refused here because a
+        // resumed attempt forked a second transcript and silently re-ran the
+        // original task — that was the `--session-id` launch. Since D21's fix the
+        // child is launched by transcript path, so continuation is real.
+        // Re-run that script before trusting resume again after touching the
+        // startup, delivery or revive paths.
         if (target.role !== params.role) {
           return {
             content: [

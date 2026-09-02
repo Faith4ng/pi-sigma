@@ -430,7 +430,7 @@ v1 行为 = 全部 dialog 静默 `cancelled`（`runner.ts:664-666`），父不�
 | D21 父链接 + 灯（两全） | ✅ | `verify-pane-manager` PASS：`unknown, idle, working` + header `parentSession` |
 | 就绪门（加强版：稳定 idle + 超时快照 + 可见判决） | ✅ | `probe:pane` **20/20**；`phases: child ready in pane \| child at a stable prompt \| child working \| task delivered` |
 | D22 kill-switch 未知取值 | ✅ | 4 类取值钉死，含"强制 rpc 时不得探测" |
-| **D17 pane resume** | ⚠ **技术上已通、策略仍拒绝** | 就绪门已绕开、`--session <path>` 实测可用；但 `main.ts` 仍显式 reject，`verify-pane-resume` 在新路径**一次都没跑过** |
+| **D17 pane resume** | ✅ **已闭合并放开** | `verify-pane-resume` **PASS**：同文件原地续写、session id 保留、两轮恰好 2 条 user 消息；`main.ts` 的拒绝分支已删除。回归尺子：`npm run verify:pane:resume` |
 | **H2 剩余三项** | ❌ | 父侧 cancel 出口（今天只能去 tab 里手工打断）、`stalled` 只报不杀的收口、结果卡渲染 |
 | **H3 角色档案** | ❌ | 工具面目前只有 `ROLE_TOOLS`，explorer 仍拿得到 bash |
 | **H5-blocked 路由** | ❌ 未做 | 地基已在 D18 打通 |
@@ -873,10 +873,12 @@ completed (31s)
 
 ### 待做（按当前实际顺序，H1-b/H1-c 均已完成并从列表移除）
 
-1. **D17 收口**：跑 `verify-pane-resume`；通过后放开 `main.ts` 里 pane 后端的 `resume`。
-   这是唯一"能力已经超过策略"的地方——功能已经能做，用户拿不到。
-2. **H2 剩余三项**（同 §12），优先级：**父侧 cancel 出口** > `stalled` 收口 > 结果卡渲染。
-   cancel 排第一是因为它是目前**唯一只能靠人手工补的动作**（去 tab 里 ctrl-c）。
+1. ~~D17 收口~~ **已完成**：`verify-pane-resume` PASS 后 `main.ts` 的拒绝分支已删（`f248795` 之后）。
+   注意那次修复顺带发现：脚本原本把 spawn 权限根塞进 `ReviveOptions` 位，所以**它以前的通过记录都不作数**。
+2. **H2 剩余两项**（同 §12）：`stalled` 只报不杀的收口、结果卡渲染。
+   （原列的"父侧 cancel 出口"是误判——`/live` 里 `x` 早就接 `manager.cancel`（`live-viewer.ts:256,260`）。
+   但**等待中的取消**曾是死的：`main.ts` 那个 `signal ?? new AbortController()` 联合类型让
+   `collect()` 收到 `undefined`，已在 `a6008e9` 修掉。）
 3. **rpc fallback 的验收补齐**，或者明确写死它只是逃生口、不再与 pane 路径同步演进——
    现在这条路径无人验证，出事时才想起它坏了，kill switch 就失去意义。
 4. **H3 角色档案**：把 `ROLE_TOOLS` 扩成真正的角色边界（explorer 不该有 bash）。
