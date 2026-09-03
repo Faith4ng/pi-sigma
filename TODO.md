@@ -104,22 +104,32 @@ role + 客观文本 + 权限根，model 不参与指纹，所以覆盖既不扰�
   **副本**（`cp` + `cmp` 校验，改入口必须改仓库源再跑安装）。日常改 `runtime/` → `/reload` 即生效；
   移动/重命名仓库会断链，需在新位置重跑 `npm run install:runtime`。
 
-## 备份（仓库无 remote，32 个 commit 仅存本地）
+## 备份（已离盘：远端 = 私有 GitHub 仓库）
 
-快照命令（已执行，bundle 已 `git bundle verify` 报“complete history”）：
+`origin = https://github.com/Faith4ng/pi-sigma-enhancements`（**private**）。已用真克隆验收：
+`git clone` 后 `origin/main..origin/feat/phase-2-interaction-revive` = 37 commit、tip 与本地一致、
+`git fsck` 无错、远端副本里 `runtime/child/blocked-bridge.ts` 等 H5 新文件存在、5 个 tag 到位。
+
+每个里程碑后的一步（取代以前“刷 bundle”的习惯）：
 
 ```bash
 cd ~/Projects/pi-sigma-enhancements
-git tag -f backup-$(date +%Y%m%d)-<sha7> -m "backup: <一句话>"
-git bundle create ~/backups/pi-sigma-enhancements-$(date +%Y%m%d-%H%M%S).bundle --all
-git bundle verify ~/backups/pi-sigma-enhancements-*.bundle
+git push origin --all && git push origin --tags      # 这一条就是备份，推完算完成
 ```
 
-恢复：`git clone <bundle> <dir>` 或 `git fetch <bundle> 'refs/*:refs/*'`。
+bundle 降为**双保险**（同一块盘上的时间点副本，防误推/防 force push 事故）：
 
-**待办：离盘副本。** WSL 根与 `~/backups` 在同一块盘（`/dev/sdd` 就是 WSL 本身，无第二块物理盘）。
-可选目标：`ssh maxwell`（需机器开机，目前 `Connection closed by 192.168.130.228:22`）或建私有
-GitHub 仓库推上去（需批准）。卡死已发生过一次，这类备份丢了找不回。
+```bash
+git tag -f backup-$(date +%Y%m%d)-<sha7> -m "backup: <一句话>"
+git bundle create ~/backups/pi-sigma-enhancements-$(date +%Y%m%d-%H%M%S).bundle --all
+git bundle verify ~/backups/pi-sigma-enhancements-*.bundle   # 未 verify 的备份等于没有备份
+```
+
+恢复：`git clone origin`（首选），或 `git clone <bundle> <dir>` / `git fetch <bundle> 'refs/*:refs/*'`。
+
+**残余风险**：WSL 根与 `~/backups` 在同一块盘（`/dev/sdd`），所以本地 bundle 不算异地；
+而 GitHub 仓库只有这一个 owner、无 fork、无第二份。若要进一步加固：推到第二个
+host（如 maxwell，需开机；目前 `Connection closed by 192.168.130.228:22`）或开 Actions artifact。
 
 ## 历史文档
 
