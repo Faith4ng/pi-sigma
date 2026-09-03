@@ -17,7 +17,8 @@ H3 角色档案已落地：`runtime/agents/<role>.md`（frontmatter `tools:` + �
 `idle_timeout` 失败类别随之移除（旧台账由 `StateStore.load()` 宽容映射/丢弃），
 墙钟 `timeoutSeconds` 是唯一超时兜底。
 H2 结果卡已落地：`runtime/report-card.ts` 为纯数据模块（不 import pi/pi-tui，24 条单测），`runtime/main.ts` 给
-`sigma_result`/`sigma_stalled` 注册同一渲染器（折叠=一行头+摘要，ctrl+o 展开全文）；`content`/`details` 契约未动，
+`sigma_result`/`sigma_stalled` 注册同一渲染器；折叠=一行头 + `PI_SIGMA_CARD_LINES` 行报告（默认 5，限定 1-20），
+ctrl+o 展开**完整**报告（展开态不再重复折叠行，折叠是展开的前缀）；`content`/`details` 契约未动，
 渲染异常一律回落纯 `Text(content)`。常驻 widget（`ctx.ui.setWidget`）明确不做。
 P1 已清空：除上述两条，`resume` 忽略 `model` 覆盖也已收口——`ReviveRequest.model` 由 `revive()` 在非空且与
 `task.model` 不同时覆盖并 `persist`（未传即沿用旧模型，行为逐字不变），`main.ts` 透传 `params.model` 且

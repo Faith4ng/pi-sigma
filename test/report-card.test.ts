@@ -13,8 +13,12 @@ import {
   buildCard,
   cardDetails,
   cardTone,
+  CARD_LINES_DEFAULT,
+  CARD_LINES_MAX,
   MAX_BODY_LINES,
+  cardPreviewLineCount,
   collapsedLines,
+  previewLines,
   contentText,
   expandedLines,
   formatElapsedSeconds,
@@ -88,7 +92,9 @@ test("the stalled header reports the silence, not a terminal status", () => {
 test("a card with no details at all still produces a single readable header", () => {
   const card = buildCard(RESULT_CUSTOM_TYPE, cardDetails(undefined), resultContent({ taskId: undefined as never, role: undefined as never, status: undefined as never }))!;
   assert.equal(card.header, "◆ child · unknown · settled");
-  assert.equal(collapsedLines(card).length, 2);
+  // One header line, then only as many body lines as the fold budget allows.
+  assert.equal(collapsedLines(card, 1).length, 2);
+  assert.equal(collapsedLines(card, 5).length, 3);
 });
 
 test("statusIcon covers every pushed status", () => {
@@ -160,24 +166,32 @@ test("contentText accepts a string or pi's content-block array", () => {
 });
 
 // ── folded vs expanded shape ──────────────────────────────────────────────
-test("collapsed shows header + summary only; expanded adds meta, body, transcript, hint", () => {
+test("the fold budget reveals more lines; expanded adds meta, body, transcript, hint", () => {
   const details = cardDetails({
     taskId: TASK_ID, role: "fixer", status: "completed", elapsedSeconds: 243,
     sessionPath: "/tmp/pi-sigma/session.jsonl",
   });
   const card = buildCard(RESULT_CUSTOM_TYPE, details, resultContent({ sessionPath: "/tmp/pi-sigma/session.jsonl" }))!;
 
-  const folded = collapsedLines(card);
-  assert.equal(folded.length, 2);
-  assert.equal(folded[0].tone, "accent");
-  assert.ok(!folded.some((line) => line.text.includes("All green")));
+  const tight = collapsedLines(card, 1);
+  assert.equal(tight.length, 2);
+  assert.equal(tight[0].tone, "accent");
+  assert.ok(!tight.some((line) => line.text.includes("All green.")), "budget 1 stops before the second body line");
+
+  const wider = collapsedLines(card, 5);
+  assert.ok(wider.some((line) => line.text.includes("All green.")), "the budget, not a hardcoded one-liner, is what limits the fold");
 
   const expanded = expandedLines(card);
-  assert.ok(expanded.length > folded.length);
+  assert.ok(expanded.length > wider.length);
   assert.ok(expanded.some((line) => line.text.includes("wall time: 4m03s")));
   assert.ok(expanded.some((line) => line.text.includes("All green.")));
   assert.ok(expanded.some((line) => line.text === "transcript: /tmp/pi-sigma/session.jsonl"));
   assert.equal(expanded.at(-1)!.text, "ctrl+o: expand / collapse");
+
+  // The fold must be a prefix of what expanding reveals, never a different story.
+  for (const line of wider.slice(1)) {
+    assert.ok(expanded.some((entry) => entry.text === line.text), `folded line missing when expanded: ${line.text}`);
+  }
 });
 
 test("the pushed head line and the trailing Transcript line are not duplicated", () => {
@@ -194,9 +208,15 @@ test("the pushed head line and the trailing Transcript line are not duplicated",
 test("a stalled card folds the headline and expands the guidance and last phase", () => {
   const details = cardDetails({ taskId: TASK_ID, role: "fixer", status: "running", stalled: true, idleSeconds: 180, thresholdSeconds: 120, sessionPath: "/tmp/pi-sigma/s.jsonl" });
   const card = buildCard(STALLED_CUSTOM_TYPE, details, stalledContent())!;
-  const folded = collapsedLines(card);
+  const folded = collapsedLines(card, 1);
   assert.equal(folded.length, 2);
-  assert.ok(folded[1].text.includes("no activity for 180s"));
+  // The header already carries the stall ("⚠ fixer · … · stalled 3m > 2m idle"),
+  // so the fold shows the *actionable* guidance instead of restating the
+  // headline the old one-line summary used to duplicate.
+  assert.ok(folded[0].text.includes("stalled"), folded[0].text);
+  assert.ok(folded[1].text.includes("Decide with this"), folded[1].text);
+  assert.ok(!folded.some((line) => line.text.startsWith("Pi Sigma fixer")), "no headline echo in the fold");
+  assert.ok(collapsedLines(card, 5).length >= folded.length);
 
   const expanded = expandedLines(card);
   assert.ok(expanded.some((line) => line.text === "last phase: running npm test"));
@@ -224,8 +244,15 @@ test("renderCard's expanded flag selects the folded vs the expanded line set", (
     details: { taskId: TASK_ID, role: "fixer", status: "completed", elapsedSeconds: 243, sessionPath: "/tmp/pi-sigma/s.jsonl" },
     expanded: false,
   };
-  assert.equal(renderCardLines(input).length, 2);
-  assert.ok(renderCardLines({ ...input, expanded: true }).length > 2);
+  const previous = process.env.PI_SIGMA_CARD_LINES;
+  process.env.PI_SIGMA_CARD_LINES = "1";
+  try {
+    assert.equal(renderCardLines(input).length, 2);
+    assert.ok(renderCardLines({ ...input, expanded: true }).length > 2);
+  } finally {
+    if (previous === undefined) delete process.env.PI_SIGMA_CARD_LINES;
+    else process.env.PI_SIGMA_CARD_LINES = previous;
+  }
 });
 
 test("an unknown custom type renders as the original plain text", () => {
@@ -317,4 +344,34 @@ test("isSectionLabel: labels yes, sentences and prose no", () => {
   for (const prose of ["the fence works", "1. 因为 TTL 齐平。", "MEMORIZED 7", "", "   "]) {
     assert.equal(isSectionLabel(prose), false, JSON.stringify(prose));
   }
+});
+
+// ── the configurable fold budget ────────────────────────────────────────────
+test("cardPreviewLineCount: default 5, honoured, clamped, never zero", () => {
+  assert.equal(cardPreviewLineCount({}), CARD_LINES_DEFAULT);
+  assert.equal(CARD_LINES_DEFAULT, 5, "the agreed default");
+  assert.equal(cardPreviewLineCount({ PI_SIGMA_CARD_LINES: "1" }), 1);
+  assert.equal(cardPreviewLineCount({ PI_SIGMA_CARD_LINES: " 8 " }), 8);
+  assert.equal(cardPreviewLineCount({ PI_SIGMA_CARD_LINES: String(CARD_LINES_MAX) }), CARD_LINES_MAX);
+  assert.equal(cardPreviewLineCount({ PI_SIGMA_CARD_LINES: "999" }), CARD_LINES_MAX, "clamped, not unlimited");
+  assert.equal(cardPreviewLineCount({ PI_SIGMA_CARD_LINES: "0" }), 1, "a fold always shows at least one line");
+  assert.equal(cardPreviewLineCount({ PI_SIGMA_CARD_LINES: "-4" }), 1);
+  for (const junk of ["", "   ", "many", "NaN", "Infinity", "3.5.1"]) {
+    assert.equal(cardPreviewLineCount({ PI_SIGMA_CARD_LINES: junk }), CARD_LINES_DEFAULT, junk);
+  }
+});
+
+test("previewLines skips leading section labels, honours the budget, truncates per line", () => {
+  const body = ["1. Conclusion", "", "first result line", "second result line", "third", `fifth is long: ${"z".repeat(140)}`].join("\n");
+  const card = buildCard(RESULT_CUSTOM_TYPE, cardDetails({ taskId: TASK_ID, role: "fixer", status: "completed" }), resultContent({}, body))!;
+  assert.deepEqual(previewLines(card, 2).map((line) => line.text), ["first result line", "second result line"]);
+  const five = previewLines(card, 5).map((line) => line.text);
+  assert.equal(five.length, 4, "the report only has four content lines");
+  assert.ok(five.at(-1)!.endsWith("…"), "each preview line stays one readable line");
+  assert.ok(five.at(-1)!.length <= 100);
+});
+
+test("an empty report still folds to the placeholder, whatever the budget", () => {
+  const card = buildCard(RESULT_CUSTOM_TYPE, cardDetails({ taskId: TASK_ID, role: "fixer", status: "completed" }), resultContent({}, ""))!;
+  assert.deepEqual(previewLines(card, 5).map((line) => line.text), ["(no report)"]);
 });

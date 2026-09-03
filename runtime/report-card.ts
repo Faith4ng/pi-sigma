@@ -24,6 +24,10 @@
  * module error at the entry points that actually load them. Keeping the logic
  * pure is what makes the card unit-testable; `main.ts` keeps a thin renderer
  * that turns the lines produced here into TUI components.
+ *
+ * How much a *folded* card reveals is a budget, not a constant: header plus
+ * `PI_SIGMA_CARD_LINES` report lines (default 5, clamped 1-20). Expanding always
+ * shows the whole report, so the knob only tunes how much work ctrl+o saves.
  */
 
 /** The two custom types pushed by `runtime/main.ts`. */
@@ -102,7 +106,29 @@ const TASK_ID_DISPLAY_LENGTH = 8;
  * to the model (it is the message `content`) and on disk (transcript path).
  */
 export const MAX_BODY_LINES = 400;
+/**
+ * How many report lines a *folded* card shows. One line was too little to act
+ * on — the header plus a single digest line forced ctrl+o for every report —
+ * while an unbounded fold would put us back at the text wall the card exists to
+ * avoid. Overridable per session with `PI_SIGMA_CARD_LINES`.
+ */
+export const CARD_LINES_DEFAULT = 5;
+export const CARD_LINES_MAX = 20;
 const EXPAND_HINT = "ctrl+o: expand / collapse";
+
+/**
+ * The folded line budget, resolved from the environment on every call: cheap,
+ * and it means a changed value takes effect without reloading anything.
+ * Out-of-range or unparseable input falls back to the default rather than
+ * silently rendering nothing.
+ */
+export function cardPreviewLineCount(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.PI_SIGMA_CARD_LINES?.trim();
+  if (!raw) return CARD_LINES_DEFAULT;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return CARD_LINES_DEFAULT;
+  return Math.min(CARD_LINES_MAX, Math.max(1, Math.floor(parsed)));
+}
 
 /** Bound the expanded body, saying so instead of silently cutting. */
 export function boundBody(lines: string[]): string[] {
@@ -391,20 +417,61 @@ export function buildCard(customType: unknown, details: ReportCardDetails, text:
 }
 
 /** Folded view: header + summary, nothing else. Never a wall of text. */
-export function collapsedLines(card: ReportCard): CardLine[] {
-  const lines: CardLine[] = [{ text: card.header, tone: card.tone }];
-  if (card.summary) lines.push({ text: card.summary, tone: "plain" });
-  return lines;
+/** Index of the first line worth reading: see `summarySource`'s label rule. */
+function previewStartIndex(lines: string[]): number {
+  let skipped = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    const text = lines[index].trim();
+    if (!text) continue;
+    if (skipped < MAX_SKIPPED_LEADING_LINES && isSectionLabel(text)) {
+      skipped += 1;
+      continue;
+    }
+    return index;
+  }
+  return -1;
 }
 
-/** Expanded view: header, summary, meta rows, the full body, transcript, hint. */
+/**
+ * The folded preview: up to `count` report lines, starting at the first line
+ * that carries content, each truncated to one readable line. Every line is
+ * already bounded by `summarizeLine`, so `count` is also the pixel cost.
+ */
+export function previewLines(card: ReportCard, count = cardPreviewLineCount()): CardLine[] {
+  const limit = Math.max(1, Math.floor(count));
+  const start = previewStartIndex(card.bodyLines);
+  if (start < 0) {
+    // No body at all: the synthesized summary (`(no report)`) is all there is.
+    return card.summary ? [{ text: card.summary, tone: "plain" }] : [];
+  }
+  const out: CardLine[] = [];
+  for (let index = start; index < card.bodyLines.length && out.length < limit; index += 1) {
+    const text = card.bodyLines[index].trim();
+    if (!text) continue;
+    const line = summarizeLine(text);
+    if (line) out.push({ text: line, tone: "plain" });
+  }
+  return out;
+}
+
+export function collapsedLines(card: ReportCard, count = cardPreviewLineCount()): CardLine[] {
+  return [{ text: card.header, tone: card.tone }, ...previewLines(card, count)];
+}
+
+/**
+ * Expanded view: header, meta rows, then the **whole** report — the fold is
+ * dropped rather than extended, so nothing is ever shown twice and the expanded
+ * card cannot disagree with the `content` the model received.
+ */
 export function expandedLines(card: ReportCard): CardLine[] {
-  const lines = collapsedLines(card);
+  const lines: CardLine[] = [{ text: card.header, tone: card.tone }];
   const tone = metaTone(card.kind);
   for (const meta of card.metaLines) lines.push({ text: meta, tone });
   if (card.bodyLines.length > 0) {
-    lines.push({ text: "", tone: "plain" });
+    if (card.metaLines.length > 0) lines.push({ text: "", tone: "plain" });
     for (const body of card.bodyLines) lines.push({ text: body, tone: "plain" });
+  } else if (card.summary) {
+    lines.push({ text: card.summary, tone: "plain" });
   }
   if (card.transcriptPath) lines.push({ text: `transcript: ${card.transcriptPath}`, tone });
   lines.push({ text: card.hint, tone: "dim" });

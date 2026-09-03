@@ -76,3 +76,6 @@ npm run probe:agent-state  # child 状态上报（herdr lamp）探针
 `~/.pi/agent/extensions/pi-sigma-runtime`；入口文件 `pi-sigma.ts` 则是仓库 `bootstrap/pi-sigma.ts` 的
 **副本**（`cp` + `cmp` 校验）。因此：日常改 `runtime/` → `/reload` 即生效；改入口必须改仓库源
 再重跑安装；**移动或重命名本仓库会断链**，需在新位置重跑 `npm run install:runtime`。
+
+**折叠卡行数可调**：`PI_SIGMA_CARD_LINES`（默认 5，限定 1-20）控制折叠态卡片显示多少行报告；
+展开态（ctrl+o）始终给完整报告，所以这个参数只调节“免按 ctrl+o 能看多远”。
