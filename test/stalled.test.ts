@@ -1,0 +1,693 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
+import {
+  DEFAULT_STALLED_THRESHOLD_MS,
+  STALLED_THRESHOLD_MS,
+  TaskManager,
+  isStalled,
+  stalledForSeconds,
+  stalledPhase,
+  stalledThresholdMs,
+} from "../runtime/task-manager.ts";
+import { TASK_STATUSES } from "../runtime/types.ts";
+import type {
+  ChildRunOptions,
+  ChildRunResult,
+  PersistedState,
+  TaskRecord,
+  TaskResult,
+} from "../runtime/types.ts";
+
+/**
+ * F1 (DESIGN-v2 §15): stalled == "an active child produced no activity signal
+ * for N seconds". The contract under test is that this is *reported* and never
+ * acted on, so every case also pins that the task is still running, still has
+ * its pid, and that its abort signal was not touched.
+ */
+
+class MemoryStore {
+  readonly dir: string;
+  readonly legacyDir: string;
+  private readonly tasks = new Map<string, TaskRecord>();
+
+  constructor(root: string) {
+    this.dir = join(root, "state");
+    this.legacyDir = join(root, "legacy");
+  }
+
+  load(): PersistedState {
+    return { version: 1, tasks: Object.fromEntries(this.list().map((task) => [task.taskId, task])) };
+  }
+
+  upsert(task: TaskRecord): void {
+    const copy = structuredClone(task);
+    delete copy.finalReport;
+    delete copy.partialReport;
+    copy.attempts = copy.attempts.map((attempt) => {
+      const attemptCopy = { ...attempt };
+      delete attemptCopy.report;
+      return attemptCopy;
+    });
+    this.tasks.set(task.taskId, copy);
+  }
+
+  remove(taskId: string): void {
+    this.tasks.delete(taskId);
+  }
+
+  list(parentSessionPath?: string): TaskRecord[] {
+    const tasks = [...this.tasks.values()].map((task) => structuredClone(task));
+    return parentSessionPath ? tasks.filter((task) => task.parentSessionPath === parentSessionPath) : tasks;
+  }
+}
+
+/** What a child runner gets back from the harness to drive one child. */
+interface ChildControl {
+  /** Publish this invocation so `harness.entered()` can resolve. */
+  entered: (options: ChildRunOptions) => void;
+  /** Stay running until the test releases the child. */
+  hang: (report?: string) => Promise<ChildRunResult>;
+}
+
+interface StallReport {
+  taskId: string;
+  idleSeconds: number;
+  thresholdSeconds: number;
+}
+
+interface Harness {
+  root: string;
+  workspace: string;
+  sessionDir: string;
+  parentSessionPath: string;
+  store: MemoryStore;
+  manager: TaskManager;
+  reports: StallReport[];
+  entered: () => Promise<ChildRunOptions>;
+  /** Deliver an activity signal the way a runner does (`ProgressUpdate.activityAt`). */
+  progress: (options: ChildRunOptions | undefined, phase: string, activityAt: number) => void;
+  finishChild: (report?: string) => void;
+}
+
+function createHarness(
+  options: {
+    stalledThresholdMs?: number;
+    stalledTickMs?: number;
+    runChild?: (options: ChildRunOptions, control: ChildControl) => Promise<ChildRunResult>;
+  } = {},
+): Harness {
+  const root = mkdtempSync(join(tmpdir(), "pi-sigma-stalled-test-"));
+  const workspace = join(root, "workspace");
+  const sessionDir = join(root, "sessions");
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(sessionDir, { recursive: true });
+  const parentSessionPath = join(root, "parent.jsonl");
+  const store = new MemoryStore(root);
+  const reports: StallReport[] = [];
+  const seen: ChildRunOptions[] = [];
+  const waiters: Array<(options: ChildRunOptions) => void> = [];
+  let release: ((report: string) => void) | undefined;
+
+  const control: ChildControl = {
+    entered: (childOptions) => {
+      seen.push(childOptions);
+      waiters.shift()?.(childOptions);
+    },
+    hang: (report = "complete report from the child") =>
+      new Promise<ChildRunResult>((resolveResult) => {
+        release = (text) => {
+          const now = new Date().toISOString();
+          resolveResult({
+            sessionId: "unused",
+            report: text,
+            stderr: "",
+            exitCode: 0,
+            cancelled: false,
+            infraFailure: false,
+            retryable: false,
+            promptAccepted: true,
+            startedAt: now,
+            finishedAt: now,
+          });
+        };
+      }),
+  };
+
+  // The default child never finishes on its own: a hang is the shape this
+  // feature is about, and "we are still waiting for it" is the thing to assert.
+  const runChild = options.runChild
+    ?? (async (childOptions, childControl) => {
+      childControl.entered(childOptions);
+      return childControl.hang();
+    });
+
+  const harness: Harness = {
+    root,
+    workspace,
+    sessionDir,
+    parentSessionPath,
+    store,
+    reports,
+    manager: new TaskManager({
+      parentSessionPath,
+      parentCwd: workspace,
+      sessionDir,
+      store: store as never,
+      // The production budget unless a test asks for something else; the number
+      // itself and its env override are pinned in their own test below.
+      stalledThresholdMs: options.stalledThresholdMs ?? DEFAULT_STALLED_THRESHOLD_MS,
+      stalledTickMs: options.stalledTickMs,
+      runChild: (childOptions) => runChild(childOptions, control),
+      onActivityStalled: (task, info) => {
+        reports.push({ taskId: task.taskId, idleSeconds: info.idleSeconds, thresholdSeconds: info.thresholdSeconds });
+      },
+    }),
+    entered: async () => {
+      const existing = seen.shift();
+      if (existing) return existing;
+      return new Promise<ChildRunOptions>((resolveOptions) => {
+        waiters.push(resolveOptions);
+      });
+    },
+    progress: (childOptions, phase, activityAt) => {
+      childOptions?.onProgress?.({ phase, activityAt: new Date(activityAt).toISOString() });
+    },
+    finishChild: (report) => release?.(report ?? "complete report from the child"),
+  };
+  return harness;
+}
+
+function request(harness: Harness, task = "Check whether the stalled marker holds up") {
+  return {
+    role: "explorer" as const,
+    task,
+    workspaceRoot: harness.workspace,
+    authorizedPaths: [],
+  };
+}
+
+function cleanup(harness: Harness): void {
+  for (const task of harness.store.list()) {
+    if (!task.scratchRoot) continue;
+    try {
+      removeTaskScratchRoot(task.scratchRoot);
+    } catch {
+      // /tmp cleanup is best effort in tests.
+    }
+  }
+  rmSync(harness.root, { recursive: true, force: true });
+}
+
+/** Drive the real `setInterval` supervision path without a caller poking `refreshStalled`. */
+async function until(predicate: () => boolean, timeoutMs = 3_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+  }
+  return true;
+}
+
+/** The armed supervision timer, or `undefined` when it is disarmed. */
+function stalledTimerOf(manager: TaskManager): NodeJS.Timeout | undefined {
+  return (manager as unknown as { stalledTimer?: NodeJS.Timeout }).stalledTimer;
+}
+
+function childResult(overrides: Partial<ChildRunResult> = {}): ChildRunResult {
+  const now = new Date().toISOString();
+  return {
+    sessionId: "child-session",
+    report: "",
+    stderr: "",
+    exitCode: 0,
+    cancelled: false,
+    infraFailure: false,
+    retryable: false,
+    promptAccepted: true,
+    startedAt: now,
+    finishedAt: now,
+    ...overrides,
+  };
+}
+
+/** Move a live child's own timestamps back in time, as if we had watched it go quiet. */
+function backdate(task: TaskRecord, agoMs: number): void {
+  const at = new Date(Date.now() - agoMs).toISOString();
+  task.createdAt = at;
+  task.startedAt = at;
+  task.lastActivityAt = at;
+  for (const attempt of task.attempts) attempt.startedAt = at;
+}
+
+test("a live child is reported stalled only past the threshold, and one signal cures it", async () => {
+  const harness = createHarness();
+  let pending: Promise<TaskResult | undefined> | undefined;
+  try {
+    const spawned = harness.manager.spawn(request(harness), {});
+    const child = await harness.entered();
+    // A real pid keeps `recoverStaleTasks` honest and gives the "nothing was
+    // killed" assertion something to look at.
+    child.onStarted?.(process.pid, undefined);
+    const task = harness.manager.get(spawned.task.taskId)!;
+    const activityAt = Date.now();
+    harness.progress(child, "child working", activityAt);
+    assert.equal(task.lastActivityAt, new Date(activityAt).toISOString());
+    assert.equal(task.pid, process.pid);
+
+    // (a) Under the threshold: a quiet child is still only a working child.
+    const quiet = activityAt + DEFAULT_STALLED_THRESHOLD_MS - 1_000;
+    harness.manager.refreshStalled(quiet);
+    assert.equal(task.stalled, false);
+    assert.equal(isStalled(task), false);
+    const before = harness.manager.board(quiet);
+    assert.equal(before.active[0]?.stalled, false);
+    assert.equal(before.active[0]?.stalledForSeconds, undefined);
+    assert.doesNotMatch(before.active[0]?.phase ?? "", /stalled/);
+    assert.deepEqual(harness.reports, []);
+
+    // (b) Past the threshold: marker + phase text, and nothing else.
+    const stalledAt = activityAt + DEFAULT_STALLED_THRESHOLD_MS + 1_000;
+    harness.manager.refreshStalled(stalledAt);
+    assert.equal(task.stalled, true);
+    assert.match(task.currentPhase ?? "", /stalled/);
+    assert.match(task.currentPhase ?? "", /no activity for 181s/);
+    assert.equal(task.stalledThresholdSeconds, Math.round(DEFAULT_STALLED_THRESHOLD_MS / 1_000));
+    assert.equal(task.stalledSinceAt, new Date(activityAt).toISOString());
+    const board = harness.manager.board(stalledAt);
+    assert.equal(board.active[0]?.stalled, true);
+    assert.equal(board.active[0]?.stalledForSeconds, 181);
+    assert.equal(board.active[0]?.stalledAfterSeconds, 180);
+    assert.match(board.active[0]?.phase ?? "", /^stalled: no activity for 181s/);
+    // Report once per episode, not once per tick.
+    assert.deepEqual(harness.reports, [{ taskId: task.taskId, idleSeconds: 181, thresholdSeconds: 180 }]);
+    harness.manager.refreshStalled(activityAt + 900_000);
+    assert.equal(harness.reports.length, 1, "a continuing stall must not repeat itself");
+    assert.equal(stalledForSeconds(task, activityAt + 900_000), 900);
+    assert.match(stalledPhase(task, activityAt + 900_000) ?? "", /no activity for 900s/);
+
+    // The hard boundary: report-only. No cancel, no kill, no tab close.
+    assert.equal(task.status, "running");
+    assert.equal(task.error, undefined);
+    assert.equal(task.pid, process.pid, "the child process was left alone");
+    assert.equal(child.signal.aborted, false, "the runner's abort signal was never fired");
+
+    // (c) One activity signal clears the marker.
+    harness.progress(child, "assistant response complete", activityAt + 400_000);
+    assert.equal(task.stalled, false);
+    assert.equal(isStalled(task), false);
+    assert.equal(task.currentPhase, "assistant response complete");
+    assert.equal(task.stalledSinceAt, undefined);
+    harness.manager.refreshStalled(activityAt + 410_000);
+    assert.equal(task.stalled, false);
+    assert.equal(harness.reports.length, 1, "the same episode must not be re-reported");
+
+    // A fresh silence is a fresh episode, still with no side effects.
+    harness.manager.refreshStalled(activityAt + 600_000);
+    assert.equal(task.stalled, true);
+    assert.equal(harness.reports.length, 2);
+    assert.equal(child.signal.aborted, false);
+    assert.equal(task.status, "running");
+
+    // The child still settles normally, and its stall report dies with it.
+    harness.finishChild();
+    pending = harness.manager.awaitTerminal(task.taskId, new AbortController().signal);
+    const done = await pending;
+    assert.equal(done?.task.status, "completed");
+    assert.equal(done?.report, "complete report from the child");
+    assert.equal(done?.task.stalled, false, "a stall must never outlive the child that produced it");
+    assert.equal(harness.manager.board().active.length, 0);
+    assert.deepEqual(harness.manager.list().find((candidate) => candidate.taskId === task.taskId)?.stalled, false);
+  } finally {
+    harness.finishChild();
+    await pending?.catch(() => undefined);
+    cleanup(harness);
+  }
+});
+
+test("a heartbeat that repeats the previous activity timestamp does not un-stall the child", async () => {
+  const harness = createHarness();
+  try {
+    const spawned = harness.manager.spawn(request(harness, "heartbeat must not fake activity"), {});
+    const child = await harness.entered();
+    const task = harness.manager.get(spawned.task.taskId)!;
+    const activityAt = Date.now();
+    harness.progress(child, "child working", activityAt);
+    harness.manager.refreshStalled(activityAt + 240_000);
+    assert.equal(task.stalled, true);
+
+    // The rpc runner's heartbeat re-sends the previous activity timestamp and
+    // only moves the phase text. That is not evidence of life.
+    child.onProgress?.({
+      phase: "child working",
+      detail: "last RPC activity 240s ago",
+      activityAt: new Date(activityAt).toISOString(),
+      transient: true,
+    });
+    assert.equal(task.stalled, true, "a repeated stamp is not a cure");
+    assert.equal(task.lastActivityAt, new Date(activityAt).toISOString());
+    assert.equal(harness.reports.length, 1);
+
+    // A genuinely newer event is.
+    harness.progress(child, "assistant response complete", activityAt + 300_000);
+    assert.equal(task.stalled, false);
+    assert.equal(task.lastActivityAt, new Date(activityAt + 300_000).toISOString());
+  } finally {
+    harness.finishChild();
+    cleanup(harness);
+  }
+});
+
+test("the Job Board JSON that subagent_status prints carries the stalled report", async () => {
+  const harness = createHarness();
+  try {
+    const spawned = harness.manager.spawn(request(harness, "a different objective"), {});
+    const child = await harness.entered();
+    const activityAt = Date.now();
+    harness.progress(child, "child working", activityAt);
+    harness.manager.refreshStalled(activityAt + 240_000);
+
+    // `formatBoard()` in main.ts prints exactly this serialization, so matching
+    // on it is matching on what the parent model actually reads.
+    const json = JSON.stringify(harness.manager.board(activityAt + 240_000), null, 2);
+    assert.match(json, /"stalled": true/);
+    assert.match(json, /"stalledForSeconds": 240/);
+    assert.match(json, /"stalledAfterSeconds": 180/);
+    assert.match(json, /"phase": "stalled: no activity for 240s/);
+    // ...and `stalled` is not a status: the status field still says running.
+    assert.match(json, /"status": "running"/);
+    assert.equal((TASK_STATUSES as readonly string[]).includes("stalled"), false);
+
+    const status = harness.manager.status(spawned.task.taskId);
+    assert.equal(status.stalled, true);
+    assert.equal(status.status, "running");
+    assert.equal(status.stalledAfterSeconds, 180);
+    assert.match(status.currentPhase ?? "", /stalled/);
+  } finally {
+    harness.finishChild();
+    cleanup(harness);
+  }
+});
+
+test("a resumed round is timed by its own activity, not by the gap between rounds", async () => {
+  let calls = 0;
+  const harness = createHarness({
+    runChild: async (childOptions, control) => {
+      calls += 1;
+      const sessionPath = join(harness.sessionDir, "resumed-child.jsonl");
+      control.entered(childOptions);
+      if (calls === 1) {
+        childOptions.onStarted?.(process.pid, sessionPath);
+        return childResult({
+          sessionPath,
+          stderr: "child exceeded wall budget",
+          exitCode: 124,
+          failureKind: "wall_timeout",
+          infraFailure: true,
+          retryable: false,
+        });
+      }
+      return control.hang("resumed answer");
+    },
+  });
+  writeFileSync(join(harness.sessionDir, "resumed-child.jsonl"), "{}\n", "utf8");
+
+  try {
+    const first = await harness.manager.submit(
+      request(harness, "resume gap must not count"),
+      new AbortController().signal,
+    );
+    assert.equal(first.task.status, "failed");
+    const task = first.task;
+    await harness.entered(); // consume round one's invocation
+
+    const continuing = harness.manager.revive(
+      { taskId: task.taskId, message: "Continue and answer in one line." },
+      new AbortController().signal,
+    );
+    const resumedChild = await harness.entered();
+    assert.equal(resumedChild.signal.aborted, false, "a resumed child is untouched too");
+    assert.equal(task.attempts.length, 2);
+    assert.equal(task.reviveCount, 1);
+    assert.equal(task.lastActivityAt, undefined, "a new round starts with no inherited activity");
+    assert.equal(task.stalled, false);
+
+    // Time travel: round one happened an hour ago, round two just started.
+    const hourAgo = Date.now() - 3_600_000;
+    task.createdAt = new Date(hourAgo).toISOString();
+    task.startedAt = new Date(hourAgo).toISOString();
+    task.attempts[0].startedAt = new Date(hourAgo).toISOString();
+    task.attempts[0].finishedAt = new Date(hourAgo + 60_000).toISOString();
+    const roundStart = Date.parse(task.attempts[1].startedAt!);
+
+    // (d) 100s into round two the task as a whole is an hour and 100s old. That
+    // is neither a stall nor an hour of runtime on the board.
+    const check = roundStart + 100_000;
+    harness.manager.refreshStalled(check);
+    assert.equal(task.stalled, false, "the idle gap between rounds belongs to neither round");
+    assert.deepEqual(harness.reports, []);
+    const board = harness.manager.board(check);
+    assert.equal(board.active[0]?.stalled, false);
+    assert.equal(board.active[0]?.activeForSeconds, 100, "timed by the attempt, not by the task's life");
+
+    // When round two really does go quiet, the clock is the round's own.
+    const later = roundStart + 240_000;
+    harness.manager.refreshStalled(later);
+    assert.equal(task.stalled, true);
+    assert.equal(task.stalledSinceAt, new Date(roundStart).toISOString());
+    assert.match(task.currentPhase ?? "", /^stalled: no activity for 240s/);
+    const degraded = harness.manager.board(later).active[0];
+    assert.equal(degraded?.stalled, true);
+    assert.equal(degraded?.stalledForSeconds, 240);
+    assert.equal(degraded?.activeForSeconds, 240);
+    // The stall is measured from *this* round, an hour after the task began.
+    assert.ok(Date.parse(task.stalledSinceAt ?? "") > hourAgo + 3_000_000);
+
+    harness.finishChild();
+    const settled = await continuing;
+    assert.equal(settled.task.status, "completed");
+    assert.equal(settled.task.stalled, false);
+  } finally {
+    harness.finishChild();
+    cleanup(harness);
+  }
+});
+
+test("a transcript that keeps growing counts as activity even with no progress event", async () => {
+  const harness = createHarness({
+    runChild: async (childOptions, control) => {
+      childOptions.onStarted?.(process.pid, join(harness.sessionDir, "quiet-child.jsonl"));
+      control.entered(childOptions);
+      return control.hang();
+    },
+  });
+  const sessionPath = join(harness.sessionDir, "quiet-child.jsonl");
+  writeFileSync(sessionPath, "{}\n", "utf8");
+  // A transcript last written 400s ago is not evidence of life.
+  utimesSync(sessionPath, new Date(Date.now() - 400_000), new Date(Date.now() - 400_000));
+
+  try {
+    const spawned = harness.manager.spawn(request(harness, "transcript as an activity signal"), {});
+    await harness.entered();
+    const task = harness.manager.get(spawned.task.taskId)!;
+    assert.equal(task.childSessionPath, sessionPath);
+    backdate(task, 400_000);
+
+    harness.manager.refreshStalled();
+    assert.equal(task.stalled, true, "400s with no signal at all is a stall");
+
+    // Same record, but the child wrote its transcript 60s ago: it is alive, and
+    // a long model round-trip that only stays quiet in herdr is not a hang.
+    utimesSync(task.childSessionPath!, new Date(), new Date(Date.now() - 60_000));
+    harness.manager.refreshStalled();
+    assert.equal(task.stalled, false, "transcript growth is activity");
+    assert.equal(task.currentPhase, "child is working");
+    assert.equal(isStalled(task), false);
+  } finally {
+    harness.finishChild();
+    cleanup(harness);
+  }
+});
+
+test("a queued child is starved rather than stalled, and the budget is configurable", async () => {
+  assert.equal(DEFAULT_STALLED_THRESHOLD_MS, 180_000);
+  assert.equal(STALLED_THRESHOLD_MS, stalledThresholdMs());
+  assert.equal(stalledThresholdMs({ PI_SIGMA_STALLED_MS: "45000" }), 45_000);
+  assert.equal(stalledThresholdMs({ PI_SIGMA_STALLED_MS: "1234.9" }), 1_234);
+  assert.equal(stalledThresholdMs({}), DEFAULT_STALLED_THRESHOLD_MS);
+  assert.equal(stalledThresholdMs({ PI_SIGMA_STALLED_MS: "0" }), DEFAULT_STALLED_THRESHOLD_MS);
+  assert.equal(stalledThresholdMs({ PI_SIGMA_STALLED_MS: "-30" }), DEFAULT_STALLED_THRESHOLD_MS);
+  assert.equal(stalledThresholdMs({ PI_SIGMA_STALLED_MS: "soon" }), DEFAULT_STALLED_THRESHOLD_MS);
+
+  const harness = createHarness({ stalledThresholdMs: 2_000 });
+  try {
+    // One more child than MAX_ACTIVE_CHILDREN: the last one is queued.
+    const children: ChildRunOptions[] = [];
+    const ids: string[] = [];
+    for (let index = 0; index < 4; index += 1) {
+      const spawned = harness.manager.spawn(request(harness, `distinct objective ${index}`), {});
+      ids.push(spawned.task.taskId);
+      if (index < 3) children.push(await harness.entered());
+    }
+    const active = ids.slice(0, 3).map((id) => harness.manager.get(id)!);
+    const queued = harness.manager.get(ids[3]!)!;
+    assert.equal(queued.status, "queued");
+    assert.equal(active.every((task) => task.status === "running"), true);
+
+    const now = Date.now();
+    for (const task of active) backdate(task, 10_000);
+    backdate(queued, 10_000);
+    harness.manager.refreshStalled(now);
+
+    for (const task of active) assert.equal(task.stalled, true, `${task.taskId} is past its 2s budget`);
+    assert.equal(isStalled(queued), false, "a queued task is starved by the queue, not stalled by its child");
+    assert.notEqual(queued.stalled, true);
+    assert.equal(queued.currentPhase, "waiting for a child slot");
+    assert.equal(harness.manager.board(now).active.filter((entry) => entry.stalled).length, 3);
+    assert.equal(children.every((child) => child.signal.aborted === false), true);
+    assert.equal(harness.reports.length, 3);
+  } finally {
+    harness.finishChild();
+    cleanup(harness);
+  }
+});
+
+/**
+ * The interval itself, not a caller: this is the path that runs in production,
+ * where nothing polls `refreshStalled()` — the parent is either waiting in a
+ * turn or idle. If the timer did not raise the marker, the feature would be
+ * dead code behind a green test suite.
+ */
+test("the supervision tick raises the stall marker with no caller and disarms when the child settles", async () => {
+  const harness = createHarness({ stalledThresholdMs: 1_200, stalledTickMs: 50 });
+  let pending: Promise<TaskResult | undefined> | undefined;
+  try {
+    const spawned = harness.manager.spawn(request(harness, "tick-driven stall"), {});
+    const child = await harness.entered();
+    const task = harness.manager.get(spawned.task.taskId)!;
+    child.onStarted?.(process.pid, undefined);
+    const activityAt = Date.now();
+    harness.progress(child, "child working", activityAt);
+
+    const raised = await until(() => task.stalled === true);
+    assert.ok(raised, "the interval must raise the marker on its own");
+    assert.match(task.currentPhase ?? "", /^stalled: no activity for \d+s [(]idle threshold/);
+    assert.equal(harness.reports.length, 1, "one report per episode, even across ticks");
+    // Report-only: the child is untouched.
+    assert.equal(task.status, "running");
+    assert.equal(child.signal.aborted, false);
+    assert.ok(Date.parse(task.stalledSinceAt ?? "") === activityAt);
+    // Another quiet budget does not produce another report, and the silence
+    // count keeps growing on the board.
+    await new Promise((resolveWait) => setTimeout(resolveWait, 400));
+    assert.equal(harness.reports.length, 1);
+    assert.ok((harness.manager.board().active[0]?.stalledForSeconds ?? 0) >= 0);
+
+    // Settle the child: the marker goes with it and the tick stops spinning.
+    harness.finishChild();
+    pending = harness.manager.awaitTerminal(task.taskId, new AbortController().signal);
+    const done = await pending;
+    assert.equal(done?.task.status, "completed");
+    assert.equal(done?.task.stalled, false);
+    // The disarm happens in the dispatch `finally`, i.e. a microtask after the
+    // terminal waiter resolves, so let it land before pinning it.
+    const disarmed = await until(() => stalledTimerOf(harness.manager) === undefined, 500);
+    assert.ok(disarmed, "the supervision tick must be cleared once no child is live");
+  } finally {
+    harness.finishChild();
+    await pending?.catch(() => undefined);
+    cleanup(harness);
+  }
+});
+
+/**
+ * The hole this closes: the parent session reloads (pi restart, `/resume`,
+ * another agent tab) while a child is still alive. `recoverStaleTasks` keeps a
+ * record whose pid is alive, and *no runner exists in this process* to emit
+ * progress, so without arming supervision on construction a silently-dead
+ * child would be reported healthy forever.
+ */
+test("a reloaded manager supervises a live child it did not start", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-sigma-stalled-reload-"));
+  const workspace = join(root, "workspace");
+  const sessionDir = join(root, "sessions");
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(sessionDir, { recursive: true });
+  const parentSessionPath = join(root, "parent.jsonl");
+  const store = new MemoryStore(root);
+  const silentTranscript = join(sessionDir, "silent.jsonl");
+  const writingTranscript = join(sessionDir, "writing.jsonl");
+  writeFileSync(silentTranscript, "{}\n", "utf8");
+  writeFileSync(writingTranscript, "{}\n", "utf8");
+  const thirtySecondsAgo = new Date(Date.now() - 30_000);
+  utimesSync(silentTranscript, thirtySecondsAgo, thirtySecondsAgo);
+
+  const seed = (taskId: string, sessionPath: string): string => {
+    const at = thirtySecondsAgo.toISOString();
+    store.upsert({
+      taskId,
+      parentSessionPath,
+      parentCwd: workspace,
+      role: "explorer",
+      taskTitle: `reloaded child ${taskId}`,
+      prompt: "seed",
+      status: "running",
+      createdAt: at,
+      startedAt: at,
+      updatedAt: at,
+      lastActivityAt: at,
+      currentPhase: "child working",
+      attemptNumber: 1,
+      attempts: [{ attemptId: `a-${taskId}`, sessionId: taskId, status: "running", startedAt: at, sessionPath }],
+      timeoutSeconds: 1800,
+      authorizedPaths: [],
+      pid: process.pid, // alive: this is exactly the case recoverStaleTasks keeps
+      childSessionPath: sessionPath,
+      reviveCount: 0,
+      followUps: [],
+      reviveHistory: [],
+    } satisfies TaskRecord);
+    return taskId;
+  };
+  const silentId = seed("aaaaaaaa-0000-0000-0000-000000000001", silentTranscript);
+  const writingId = seed("bbbbbbbb-0000-0000-0000-000000000002", writingTranscript);
+  const reports: string[] = [];
+
+  const manager = new TaskManager({
+    parentSessionPath,
+    parentCwd: workspace,
+    sessionDir,
+    store: store as never,
+    stalledThresholdMs: 800,
+    stalledTickMs: 50,
+    // No dispatch may happen for a recovered child: there is no runner here.
+    runChild: async () => { throw new Error("a recovered child must not be re-dispatched"); },
+    onActivityStalled: (task) => { reports.push(task.taskId); },
+  });
+
+  try {
+    const raised = await until(() => manager.get(silentId)?.stalled === true);
+    assert.ok(raised, "the tick must watch children inherited from the previous parent");
+    assert.equal(manager.get(silentId)?.status, "running", "reported, not cancelled");
+    assert.notEqual(manager.get(writingId)?.stalled, true,
+      "a child whose transcript is being written is alive even with zero progress events");
+
+    const status = manager.status(silentId);
+    assert.equal(status.stalled, true);
+    assert.equal(status.status, "running");
+    assert.match(status.currentPhase ?? "", /stalled/);
+    assert.deepEqual(reports, [silentId], "reported once, through the same callback the live path uses");
+
+    // Transcript activity only postpones the verdict: real silence is still
+    // reported once the budget passes.
+    manager.refreshStalled(Date.now() + 5_000);
+    assert.equal(manager.get(writingId)?.stalled, true);
+    assert.deepEqual(reports, [silentId, writingId]);
+    assert.equal(manager.board(Date.now() + 5_000).active.filter((entry) => entry.stalled).length, 2);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

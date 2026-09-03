@@ -21,7 +21,7 @@ import { openLiveViewer } from "./live-viewer.ts";
 import { runnerFor, selectBackend, type SigmaBackend } from "./backend.ts";
 import { Herdr, detectContext } from "./herdr.ts";
 import { StateStore } from "./storage.ts";
-import { TaskManager, attemptDurationSeconds } from "./task-manager.ts";
+import { TaskManager, attemptDurationSeconds, isStalled, stalledForSeconds, stalledPhase } from "./task-manager.ts";
 import { ROLES, type SigmaRole, type TaskRecord } from "./types.ts";
 import type { ChildProviderBridge } from "./types.ts";
 
@@ -99,6 +99,41 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       sessionDir: ctx.sessionManager.getSessionDir(),
       store: new StateStore(ctx.cwd),
       runChild: runnerFor(choice.backend),
+      // F1: report a degrading child once per episode and change nothing else.
+      // No cancel, no interrupt, no tab close — the user's exit stays /live -> x.
+      onActivityStalled: (task, info) => {
+        const count = stalledPushes.get(task.taskId) ?? 0;
+        if (!stalledPushEnabled || count >= STALLED_PUSH_LIMIT) return;
+        stalledPushes.set(task.taskId, count + 1);
+        // Same session guard as the terminal push: never wake a conversation
+        // the child was not dispatched from.
+        if (activeSessionFile && resolve(activeSessionFile) !== key) return;
+        activePi?.sendMessage(
+          {
+            customType: "sigma_stalled",
+            content:
+              `Pi Sigma ${task.role} ${task.taskId} is reporting no activity for ${info.idleSeconds}s `
+              + `(idle threshold ${info.thresholdSeconds}s). It is still running and has NOT been cancelled.\n\n`
+              + `Last phase before going quiet: ${task.phaseBeforeStall ?? task.currentPhase ?? "unknown"}\n\n`
+              + `Decide with this, not by guessing: watch it with /live ${task.taskId.slice(0, 8)}, ask it what it is waiting for `
+              + `with subagent_message, or cancel it with x in /live. A long single model round-trip or one long-running command `
+              + `also looks like this, so treat it as a prompt to look, not as a failure.`,
+            display: true,
+            details: {
+              taskId: task.taskId,
+              role: task.role,
+              status: task.status,
+              backend: entry.backend,
+              stalled: true,
+              idleSeconds: info.idleSeconds,
+              thresholdSeconds: info.thresholdSeconds,
+              sessionPath: task.childSessionPath,
+              parentSessionPath: task.parentSessionPath,
+            },
+          },
+          { triggerTurn: true, deliverAs: "steer" },
+        );
+      },
     });
     const entry = { key, manager, backend: choice.backend, reason: choice.reason } satisfies RuntimeEntry;
     runtimes.set(key, entry);
@@ -119,6 +154,20 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
    * a report that is already in context.
    */
   const pushSuppressed = new Set<string>();
+
+  /**
+   * F1 (DESIGN-v2 §15): how many times one task's silence has already been
+   * pushed into the parent session. A stall is a heuristic, so it gets a small
+   * budget rather than a repeating turn; the marker itself stays on the record
+   * and the Job Board for the whole episode. `PI_SIGMA_STALLED_PUSH=0` turns the
+   * wake-up off entirely and leaves the observation as pure board state.
+   */
+  const stalledPushes = new Map<string, number>();
+  const STALLED_PUSH_LIMIT = (() => {
+    const configured = Number(process.env.PI_SIGMA_STALLED_PUSH_LIMIT ?? 2);
+    return Number.isFinite(configured) && configured >= 0 ? Math.floor(configured) : 2;
+  })();
+  const stalledPushEnabled = process.env.PI_SIGMA_STALLED_PUSH !== "0";
 
   const suppressPush = (taskIds: readonly string[]): void => {
     for (const taskId of taskIds) pushSuppressed.add(taskId);
@@ -693,6 +742,9 @@ async function showTasks(ctx: ExtensionCommandContext, manager: TaskManager | un
     const followUps = task.followUps?.length ?? 0;
     const indicators = [
       isUnreconciled(task) ? "UNRECONCILED" : "",
+      // F1: an observation about a live child, shown next to the status that is
+      // still `running` — stalled is deliberately not a task status.
+      isStalled(task) ? `STALLED ${stalledForSeconds(task) ?? "?"}s` : "",
       task.reviveCount ? `REVIVED ${task.reviveCount}` : "",
       followUps ? `FOLLOW-UPS ${followUps}` : "",
       manager.reusable(task.taskId) ? "REUSABLE" : "",
@@ -720,7 +772,10 @@ function formatTask(task: TaskRecord, reusable = false): string {
     `Follow-ups: ${task.followUps?.length ?? 0} total · ${task.followUps?.filter((followUp) => !followUp.ackedAt).length ?? 0} unacked`,
     task.revivedFrom ? `Revived from: ${task.revivedFrom.attemptId} · ${task.revivedFrom.reason}` : "",
     `Reconciled: ${task.reconciled === true ? `yes${task.reconciledAt ? ` (${task.reconciledAt})` : ""}` : "no"}`,
-    `Phase: ${task.currentPhase ?? "unknown"}`,
+    `Phase: ${stalledPhase(task) ?? task.currentPhase ?? "unknown"}`,
+    isStalled(task)
+      ? `Stalled: reported after ${stalledForSeconds(task) ?? "?"}s without activity (idle threshold ${task.stalledThresholdSeconds ?? "?"}s); still running, nothing was cancelled — /live then x to cancel`
+      : "",
     task.lastActivityAt ? `Last RPC activity: ${task.lastActivityAt}` : "",
     task.childSessionPath ? `Session: ${task.childSessionPath}` : "Session: pending",
     task.reportPath ? `Report: ${task.reportPath}` : "Report: pending",
@@ -764,6 +819,11 @@ function taskDetails(task: TaskRecord, extra: Record<string, unknown> = {}): Rec
     role: task.role,
     title: task.taskTitle,
     attemptNumber: task.attemptNumber,
+    // F1: the stall marker travels with every tool result, so the parent model
+    // can see a degrading child without polling the board.
+    stalled: isStalled(task),
+    stalledForSeconds: stalledForSeconds(task),
+    stalledSinceAt: task.stalledSinceAt,
     attempts: task.attempts,
     model: task.model,
     prompt: task.prompt,

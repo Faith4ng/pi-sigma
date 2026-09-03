@@ -154,6 +154,23 @@ export interface TaskRecord {
   currentPhase?: string;
   /** Last valid RPC event observed from the active child. */
   lastActivityAt?: string;
+  /**
+   * F1 (DESIGN-v2 §15) — activity degradation, **report only**.
+   *
+   * Deliberately a marker and *not* a member of `TASK_STATUSES`: adding a
+   * status here would move the store schema and every switch on status, for an
+   * observation that cancels nothing, kills nothing and closes no tab. Cleared
+   * as soon as the child produces another signal, and never outlives the
+   * attempt that observed it (see `TaskManager.persist`).
+   */
+  stalled?: boolean;
+  /** When the stall was raised, as an ISO timestamp of the last activity seen.
+   * The `no activity for Ns` phase text grows from here. */
+  stalledSinceAt?: string;
+  /** The no-activity budget (seconds) in force when this stall was raised. */
+  stalledThresholdSeconds?: number;
+  /** Phase text the stall interrupted; restored when the child comes back. */
+  phaseBeforeStall?: string;
   /** Runtime-only streaming text; StateStore never writes this to disk. */
   liveOutput?: LiveOutputSnapshot;
   childSessionId?: string;
@@ -270,6 +287,12 @@ export interface TaskStatusView {
   title: string;
   currentPhase?: string;
   lastActivityAt?: string;
+  /** F1: the live child has produced no activity signal for `stalledAfterSeconds`. */
+  stalled?: boolean;
+  /** Seconds without activity, computed at read time while `stalled` is set. */
+  stalledForSeconds?: number;
+  /** The budget (seconds) that was exceeded — present only once stalled. */
+  stalledAfterSeconds?: number;
   attemptNumber: number;
   lastFailureKind?: ChildFailureKind;
   securityWarnings: string[];
@@ -292,8 +315,15 @@ export interface TaskBoard {
     role: SigmaRole;
     title: string;
     status: Extract<TaskStatus, "starting" | "running" | "retrying">;
+    /** Carries the `stalled: no activity for Ns` text while the marker is set. */
     phase: string;
     activeForSeconds: number;
+    /** F1: observation, not a status. Nothing is cancelled by it. */
+    stalled: boolean;
+    /** Seconds of silence so far; present only while `stalled` is true. */
+    stalledForSeconds?: number;
+    /** The budget (seconds) that was exceeded; present only while stalled. */
+    stalledAfterSeconds?: number;
     followUps: number;
     unackedFollowUps: number;
     reviveCount: number;

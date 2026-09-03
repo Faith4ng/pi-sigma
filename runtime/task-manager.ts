@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, unlinkSync } from "node:fs";
+import { existsSync, statSync, unlinkSync } from "node:fs";
 import { kill } from "node:process";
 import { dirname, join } from "node:path";
 import { readTextIfExists, writeTextAtomically, StateStore } from "./storage.ts";
@@ -39,6 +39,39 @@ import type {
 } from "./types.ts";
 import { DEFAULT_REUSE_CONFIG, MAX_ACTIVE_CHILDREN, MAX_ATTEMPTS, MAX_REVIVES } from "./types.ts";
 
+/**
+ * F1 (DESIGN-v2 §15) — 「stalled（活跃度退化）判定与上报」: report, never kill.
+ *
+ * Why 180s and not 60s (the number in the original §4 table): a *pane* child
+ * only reports progress when herdr's status **level changes**
+ * (`child working` → `child idle`), so `task.lastActivityAt` legitimately
+ * freezes for the whole length of one model round-trip or one long `run`. The
+ * longest quiet period this project is known to produce and still call healthy
+ * is roughly `READY_TIMEOUT_MS` (60s of waiting for a prompt) or a single
+ * `npm run probe:pane` (~40-60s of one command); the rpc backend's idle default
+ * is 120s. 180s sits above all of them with margin, and far below the 600s
+ * default / 1800s maximum wall clock — which is the failure this marker exists
+ * to surface early. Override with `PI_SIGMA_STALLED_MS`.
+ */
+export const DEFAULT_STALLED_THRESHOLD_MS = 180_000;
+
+/** Parse a positive-milliseconds env override, falling back on garbage. */
+function positiveMs(value: string | undefined, fallback: number): number {
+  if (value === undefined || value.trim() === "") return fallback;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
+}
+
+/** The configured budget, resolved against `env` (exported so the rule itself is testable). */
+export function stalledThresholdMs(env: NodeJS.ProcessEnv = process.env): number {
+  return positiveMs(env.PI_SIGMA_STALLED_MS, DEFAULT_STALLED_THRESHOLD_MS);
+}
+
+export const STALLED_THRESHOLD_MS = stalledThresholdMs();
+
+/** How often the supervision loop re-reads activity (floored, so a typo in the env cannot spin the event loop). */
+export const STALLED_TICK_MS = Math.max(250, positiveMs(process.env.PI_SIGMA_STALLED_TICK_MS, 5_000));
+
 interface SubmitOptions {
   allowedReadRoots?: string[];
   allowedWriteRoots?: string[];
@@ -60,6 +93,23 @@ interface TaskManagerOptions {
   runChild?: ChildRunner;
   /** Session reuse pool settings (E6); defaults to DEFAULT_REUSE_CONFIG. */
   reuse?: ReuseConfig;
+  /**
+   * F1: no-activity budget (ms) after which a live child is reported stalled.
+   * Defaults to `STALLED_THRESHOLD_MS` (env `PI_SIGMA_STALLED_MS`). Injectable
+   * so the regression test does not have to sleep for three real minutes.
+   */
+  stalledThresholdMs?: number;
+  /**
+   * F1: how often (ms) the supervision tick re-reads activity. Defaults to
+   * `STALLED_TICK_MS` (env `PI_SIGMA_STALLED_TICK_MS`), injected in tests so the
+   * timer-driven path is covered without waiting five real seconds.
+   */
+  stalledTickMs?: number;
+  /**
+   * F1: fired once per stall episode, after the marker and phase are persisted.
+   * Report-only by contract — it must not cancel, interrupt or close anything.
+   */
+  onActivityStalled?: (task: TaskRecord, info: { idleSeconds: number; thresholdSeconds: number }) => void;
 }
 
 type ChildRunner = (options: ChildRunOptions) => Promise<ChildRunResult>;
@@ -93,6 +143,8 @@ export class TaskManager {
   private readonly waiters = new Map<string, Waiter[]>();
   private readonly followUpChannels = new Map<string, ActiveFollowUpChannel>();
   private pumping = false;
+  /** F1 supervision tick; armed only while a child is live. */
+  private stalledTimer: NodeJS.Timeout | undefined;
 
   constructor(options: TaskManagerOptions) {
     this.options = { reuse: DEFAULT_REUSE_CONFIG, ...options };
@@ -100,6 +152,11 @@ export class TaskManager {
     this.initializePersistedRecords();
     this.recoverStaleTasks();
     this.cleanupExpiredScratchRoots();
+    // F1: `pump` only arms supervision for children *this* process starts. A
+    // parent that reloads on top of a live child (`recoverStaleTasks` kept the
+    // record because its pid is alive, so there is no runner here to report
+    // through) would otherwise never be watched unless new work were dispatched.
+    if ([...this.records.values()].some((task) => isChildActive(task.status))) this.watchActivity();
     void this.pump();
   }
 
@@ -139,6 +196,9 @@ export class TaskManager {
       title: task.taskTitle,
       currentPhase: task.currentPhase,
       lastActivityAt: task.lastActivityAt,
+      stalled: isStalled(task),
+      stalledForSeconds: stalledForSeconds(task),
+      stalledAfterSeconds: task.stalledThresholdSeconds,
       attemptNumber: task.attemptNumber,
       lastFailureKind: task.attempts.at(-1)?.failureKind,
       securityWarnings: [...(task.securityWarnings ?? [])],
@@ -165,9 +225,15 @@ export class TaskManager {
           role: task.role,
           title: task.taskTitle,
           status: task.status as "starting" | "running" | "retrying",
-          phase: task.currentPhase ?? "unknown",
+          // A degraded child reads as `stalled: no activity for Ns` in its phase;
+          // the text is recomputed at read time so the silence keeps counting.
+          phase: stalledPhase(task, now) ?? task.currentPhase ?? "unknown",
           // Resumed tasks would otherwise show the gap between rounds as runtime.
           activeForSeconds: attemptDurationSeconds(task, now) ?? elapsedSeconds(task.startedAt ?? task.createdAt, now),
+          // F1: an observation about a live child, never a status and never an action.
+          stalled: isStalled(task),
+          stalledForSeconds: stalledForSeconds(task, now),
+          stalledAfterSeconds: task.stalledThresholdSeconds,
           followUps: task.followUps?.length ?? 0,
           unackedFollowUps: task.followUps?.filter((followUp) => !followUp.ackedAt).length ?? 0,
           reviveCount: task.reviveCount ?? 0,
@@ -194,6 +260,131 @@ export class TaskManager {
           reusable: this.isReusable(task),
         })),
     };
+  }
+
+  /**
+   * F1: re-evaluate the activity of every live child and raise or clear the
+   * report-only `stalled` marker. Returns the tasks whose marker **changed**.
+   *
+   * Nothing in here kills, interrupts, cancels or closes a tab. A stall is a
+   * statement about a signal we stopped receiving, never evidence that the
+   * child is gone, so the parent's only exit stays `/live` -> `x`.
+   *
+   * Public, and taking `now`, because the computation has to be drivable
+   * deterministically: the interval tick calls it with the wall clock, the
+   * regression tests call it with synthetic timestamps.
+   */
+  refreshStalled(now = Date.now()): TaskRecord[] {
+    const changed: TaskRecord[] = [];
+    for (const task of this.list()) {
+      if (!isChildActive(task.status)) continue;
+      if (this.observeActivity(task, now)) changed.push(task);
+    }
+    return changed;
+  }
+
+  /**
+   * Raise or clear one task's stall marker against `now`. Returns true when the
+   * marker changed, which is what makes "report once per episode" fall out of
+   * the data structure instead of a separate counter.
+   */
+  private observeActivity(task: TaskRecord, now: number): boolean {
+    const thresholdMs = this.stalledBudgetMs();
+    const idleMs = now - this.activityAnchorMs(task, now, thresholdMs);
+
+    if (idleMs < thresholdMs) {
+      if (!task.stalled) return false;
+      // The child produced a signal again: the degradation is over, so drop the
+      // marker and put back the phase text the stall interrupted.
+      this.clearStalled(task, now, { restorePhase: true, emit: true });
+      return true;
+    }
+
+    if (task.stalled) return false;
+    const idleSeconds = Math.max(0, Math.round(idleMs / 1_000));
+    const thresholdSeconds = Math.max(1, Math.round(thresholdMs / 1_000));
+    task.stalled = true;
+    task.stalledSinceAt = new Date(now - idleMs).toISOString();
+    task.stalledThresholdSeconds = thresholdSeconds;
+    task.phaseBeforeStall = task.currentPhase;
+    task.currentPhase = stalledPhaseText(idleSeconds, thresholdSeconds);
+    task.updatedAt = new Date(now).toISOString();
+    this.persist(task);
+    // The runner's own channel, so the widget status line and any `wait: true`
+    // caller see the stall without asking for it.
+    this.emitProgress(task, { phase: task.currentPhase }, this.taskOptions.get(task.taskId) ?? {});
+    this.options.onActivityStalled?.(task, { idleSeconds, thresholdSeconds });
+    return true;
+  }
+
+  /**
+   * The most recent evidence that this child is alive, floored at the start of
+   * the *current* attempt. Same per-round rule as `attemptDurationSeconds`: the
+   * idle gap between two rounds belongs to neither of them, so a resumed child
+   * is never born already-stalled by the silence of its previous life.
+   */
+  private activityAnchorMs(task: TaskRecord, now: number, thresholdMs: number): number {
+    const roundStart = parseTime(task.attempts.at(-1)?.startedAt)
+      ?? parseTime(task.startedAt)
+      ?? parseTime(task.createdAt)
+      ?? now;
+    let anchor = Math.max(roundStart, parseTime(task.lastActivityAt) ?? 0);
+    // Healthy children cost nothing: only a task that already looks silent gets
+    // the (cheap, once per tick) look at its own transcript mtime.
+    if (now - anchor < thresholdMs) return anchor;
+    const transcript = transcriptActivityMs(task);
+    if (transcript !== undefined && transcript > anchor) anchor = transcript;
+    return Number.isFinite(anchor) ? anchor : now;
+  }
+
+  /** Clear the marker. `restorePhase` undoes the phase rewrite, `emit` re-reports. */
+  private clearStalled(
+    task: TaskRecord,
+    now: number,
+    { restorePhase = false, emit = false }: { restorePhase?: boolean; emit?: boolean } = {},
+  ): void {
+    const wasStalled = task.stalled === true;
+    this.clearStalledMarker(task, restorePhase);
+    if (!wasStalled) return;
+    task.updatedAt = new Date(now).toISOString();
+    this.persist(task);
+    if (emit) {
+      this.emitProgress(task, { phase: task.currentPhase ?? "child is working" }, this.taskOptions.get(task.taskId) ?? {});
+    }
+  }
+
+  private clearStalledMarker(task: TaskRecord, restorePhase = false): void {
+    task.stalled = false;
+    task.stalledSinceAt = undefined;
+    task.stalledThresholdSeconds = undefined;
+    if (!restorePhase) return;
+    if (task.phaseBeforeStall && isStalledPhase(task.currentPhase)) task.currentPhase = task.phaseBeforeStall;
+    task.phaseBeforeStall = undefined;
+  }
+
+  /** The budget in force for this manager (injected in tests, env otherwise). */
+  private stalledBudgetMs(): number {
+    return this.options.stalledThresholdMs ?? STALLED_THRESHOLD_MS;
+  }
+
+  /** Arm the supervision tick while children are live; unref'd, so it never holds the process. */
+  private watchActivity(): void {
+    if (this.stalledTimer) return;
+    const timer = setInterval(() => {
+      this.refreshStalled();
+      this.stopActivityWatch();
+    }, this.options.stalledTickMs ?? STALLED_TICK_MS);
+    timer.unref?.();
+    this.stalledTimer = timer;
+  }
+
+  private stopActivityWatch(): void {
+    if (!this.stalledTimer) return;
+    for (const task of this.records.values()) {
+      if (isChildActive(task.status)) return;
+    }
+    clearInterval(this.stalledTimer);
+    this.stalledTimer = undefined;
   }
 
   reconcile(idOrPrefix: string): boolean {
@@ -507,6 +698,10 @@ export class TaskManager {
     task.finishedAt = undefined;
     task.updatedAt = revivedAt;
     task.lastActivityAt = undefined;
+    // Round two must not inherit round one's degradation, its phase, or the
+    // idle gap between the two rounds (see `activityAnchorMs`).
+    this.clearStalledMarker(task);
+    task.phaseBeforeStall = undefined;
     delete task.liveOutput;
     task.error = undefined;
     task.pid = undefined;
@@ -761,6 +956,8 @@ export class TaskManager {
         if (!task || task.status === "cancelled") continue;
         const controller = new AbortController();
         this.active.set(taskId, controller);
+        // F1: activity supervision is only worth having while a child is live.
+        this.watchActivity();
         const submitOptions = this.taskOptions.get(taskId) ?? {};
         const pendingRevive = task.pendingRevive ? { ...task.pendingRevive } : undefined;
         void this.runTask(task, controller.signal, submitOptions, pendingRevive)
@@ -768,6 +965,7 @@ export class TaskManager {
           .finally(() => {
             this.active.delete(taskId);
             this.taskOptions.delete(taskId);
+            this.stopActivityWatch();
             this.emitChange();
             void this.pump();
           });
@@ -805,6 +1003,10 @@ export class TaskManager {
       if (pendingRevive) task.pendingRevive = undefined;
       task.childSessionId = attempt.sessionId;
       task.status = "starting";
+      // A new attempt starts a clean stall clock: no leftover marker, and no
+      // phase from a previous round for a clear to restore.
+      this.clearStalledMarker(task);
+      task.phaseBeforeStall = undefined;
       delete task.liveOutput;
       task.startedAt ??= new Date().toISOString();
       task.currentPhase = isRevive
@@ -898,8 +1100,21 @@ export class TaskManager {
           this.persist(task);
         },
         onProgress: (update) => {
+          if (update.activityAt) {
+            const observed = Date.parse(update.activityAt);
+            const previous = parseTime(task.lastActivityAt);
+            // The anchor only ever moves forward. The rpc runner's heartbeat
+            // re-sends the *previous* activity timestamp, and repeating a stale
+            // stamp is not a cure for a silence we are already reporting.
+            const fresh = Number.isFinite(observed) && (previous === undefined || observed > previous);
+            if (fresh) {
+              task.lastActivityAt = update.activityAt;
+              // A real signal is the cheapest possible stall cure — but it must
+              // not paint over the phase this very update is about to write.
+              if (task.stalled) this.clearStalled(task, Date.now());
+            }
+          }
           task.currentPhase = update.detail ? `${update.phase}: ${update.detail}` : update.phase;
-          if (update.activityAt) task.lastActivityAt = update.activityAt;
           if (update.liveOutput === null) delete task.liveOutput;
           else if (update.liveOutput !== undefined) task.liveOutput = update.liveOutput;
           const now = Date.now();
@@ -1082,6 +1297,9 @@ export class TaskManager {
   }
 
   private persist(task: TaskRecord): void {
+    // A stall describes a *live* child. It must never outlive the attempt that
+    // observed it, so settling a task also settles its marker.
+    if (task.stalled && !isChildActive(task.status)) this.clearStalledMarker(task);
     this.options.store.upsert(task);
     this.emitChange();
   }
@@ -1262,6 +1480,69 @@ function elapsedSeconds(startedAt: string, now: number): number {
   const started = Date.parse(startedAt);
   if (!Number.isFinite(started)) return 0;
   return Math.max(0, Math.floor((now - started) / 1_000));
+}
+
+type StalledView = Pick<TaskRecord, "status" | "stalled" | "stalledSinceAt" | "stalledThresholdSeconds">;
+
+/**
+ * A child process exists for these statuses. `queued` deliberately does not
+ * qualify: a task waiting for a slot is starved by the queue, not stalled by
+ * its child, and flagging it would blame the wrong thing.
+ */
+function isChildActive(status: TaskRecord["status"]): boolean {
+  return status === "starting" || status === "running" || status === "retrying";
+}
+
+function parseTime(value: string | undefined): number | undefined {
+  if (!value) return undefined;
+  const at = Date.parse(value);
+  return Number.isFinite(at) ? at : undefined;
+}
+
+/**
+ * mtime of the child's own transcript. A pi that keeps writing its session file
+ * is alive even when herdr's status level has not changed (a long tool run
+ * stays `working` the whole time), so this counts as an activity signal. A
+ * missing or unreadable transcript is never evidence of life.
+ */
+function transcriptActivityMs(task: TaskRecord): number | undefined {
+  for (const path of [task.attempts.at(-1)?.sessionPath, task.childSessionPath]) {
+    if (!path) continue;
+    try {
+      return statSync(path).mtimeMs;
+    } catch {
+      // Try the next candidate.
+    }
+  }
+  return undefined;
+}
+
+/** F1: is a *live* child currently degraded? Never reads as true for a settled task. */
+export function isStalled(task: StalledView): boolean {
+  return task.stalled === true && isChildActive(task.status);
+}
+
+/** How long the silence has run so far, while `stalled` is set. */
+export function stalledForSeconds(task: StalledView, now = Date.now()): number | undefined {
+  if (!isStalled(task)) return undefined;
+  const anchor = parseTime(task.stalledSinceAt);
+  if (anchor === undefined) return undefined;
+  return Math.max(0, Math.round((now - anchor) / 1_000));
+}
+
+/** `stalled: no activity for Ns`, recomputed at read time so the number keeps growing. */
+export function stalledPhase(task: StalledView, now = Date.now()): string | undefined {
+  const seconds = stalledForSeconds(task, now);
+  if (seconds === undefined) return undefined;
+  return stalledPhaseText(seconds, task.stalledThresholdSeconds);
+}
+
+function stalledPhaseText(idleSeconds: number, thresholdSeconds?: number): string {
+  return `stalled: no activity for ${idleSeconds}s${thresholdSeconds ? ` (idle threshold ${thresholdSeconds}s; reported, not killed)` : ""}`;
+}
+
+function isStalledPhase(phase: string | undefined): boolean {
+  return typeof phase === "string" && phase.startsWith("stalled:");
 }
 
 function normalizeTitle(title: string): string {
