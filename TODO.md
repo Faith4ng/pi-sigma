@@ -11,6 +11,19 @@ Job Board（去重 + notify 注入 + 静默降级）。
 `idle_timeout` 失败类别随之移除（旧台账由 `StateStore.load()` 宽容映射/丢弃），
 墙钟 `timeoutSeconds` 是唯一超时兜底。
 
+## P1 — 已知缺陷（本轮实测暂露）
+
+9. **`resume` 忽略 `model` 覆盖，模型失效会让保留会话永久不可用**。
+   工具声明 `model` 为 "Optional provider/model or model id override"（`runtime/main.ts:328`），
+   但 resume 分支的 `revive({ taskId, message, timeoutSeconds })` 根本不传 `model`
+   （`runtime/main.ts:396-403`），而每次 attempt 启动都使用持久化在 task 记录上的 `task.model`
+   （`runtime/task-manager.ts:1124`，记录写入见 `:976`）；`providerBridge` 同样取 `target.model`
+   （`runtime/main.ts:404`）。
+   实测后果：子会话因 provider 配额耗尽（429 Monthly usage limit）失败后，resume 会在数秒内
+   以同一个死模型重新拉起并再次 429，新传的 model 完全不生效，只能弃用会话另起任务。
+   修复方向（二选一或都做）：resume 时允许覆盖 `task.model`（并同步重捕获 providerBridge）；
+   或在错误信息里明说“resume 沿用原任务模型，无法更换”，不静默重试。
+
 ## P3 — 功能增量（按需，非欠债）
 
 5. **H2 结果卡渲染**：终态/stalled 推送目前是纯文本 content（`runtime/main.ts:203-210`）；
@@ -28,8 +41,10 @@ Job Board（去重 + notify 注入 + 静默降级）。
 
 ## 部署
 
-- 决策已定（symlink 承认派）：`install:runtime` 维护双 symlink，入口注释与 README 均已写清前提
-  （改 `runtime/` → `/reload` 生效；移动仓库需重跑 `install:runtime`）。
+- 决策已定（symlink 承认派）：`install:runtime`（`scripts/link-runtime.sh`）将 `runtime/` 以 **symlink**
+  接入 `~/.pi/agent/extensions/pi-sigma-runtime`，入口文件 `pi-sigma.ts` 则是仓库 `bootstrap/pi-sigma.ts` 的
+  **副本**（`cp` + `cmp` 校验，改入口必须改仓库源再跑安装）。日常改 `runtime/` → `/reload` 即生效；
+  移动/重命名仓库会断链，需在新位置重跑 `npm run install:runtime`。
 
 ## 历史文档
 
