@@ -457,6 +457,8 @@ npm test                                   # 期望 107/107 + typecheck 0/0
 | `703776f` | **F1 `stalled` 判定，只报不杀**（阈值 180s、三来源活动信号、5 个清标点、Job Board/`/tasks`/详情四处呈现、steer 推送上限 2） | 单测 8 条厚覆盖 **+ 真实孩子上 3/3 次观察到标记升起与清除**（`probe:stalled` 7/7，注入 20s 预算，监督 tick 独自判定） |
 | `2f7e1fb` | `idle-run` 对策略**透明**（递归校验 `--` 后的命令、resolved 绝对路径匹配、禁嵌套） | 单测钉住 `-- rm -rf` / `-- bash -c` / `-- node -e` 仍被拒 |
 | `dc06624` + `8a00703` | 撤回**从未存在**的转录 heal 的悬空 import；§16 假通过清单 | 见 §16.2，本会话最重要的教训 |
+| `7b3d462` | `scripts/probe-stalled.ts` + 5 条离线测试 + `probe:stalled` script（**3f 闭合**，子代理 `775c9629` 交付） | 父侧亲验 `npm test` 112/112、typecheck 0/0 |
+| `3cee2c8` | 本交接段的更正：3f 记为已闭、撤回“两次派发都被拒”那句错误论断、新增 §16.4 | 文档-only |
 
 **HEAD 里没有的（别以为有）**：
 
@@ -469,7 +471,9 @@ npm test                                   # 期望 107/107 + typecheck 0/0
 1x. **（原文，供对照）3i（取证，应拆成只读一步）**——把自己当样本：读自己那条 `tasks/*.json` 的 `childSessionPath` / `attempts[].sessionPath`，`test -e` 那个路径，再 `ls | grep <uuid>` 看同 uuid 文件名集合与 mtime（间隔 20s 采两次）。三选一结论：(A) 改名成立→才允许动 `runtime/task-manager.ts` + 新 `test/transcript-heal.test.ts`；(B) 不成立→F1 信号是好的，误报另有原因；(C) 样本不足。**建议改用 explorer 做第 1 步**（只读、无写权限诉求），把"若 (A) 才实现"作为第二跳——被拒原因未知，但把取证与实现塞进同一个 fixer 任务、且授权 `/home/oyxl/.pi/agent/sessions`（家目录子树），是嫌疑最大的两处。
 2. **3e（下一个最该做）**——给 `stalled` 加**活体门**：只有该任务仍有可指认的活 attempt（pane 存活 + 记录未被终态化）时才允许标 stalled，否则宁可什么都不报。3f 提供了约束性反例：真孩子的 mtime 信号完好，所以幽灵不可能来自“读不到活动”，只能来自“记录还活着而孩子早死了”。
 2x. **（已完成，任务书留档）3f（端到端观察 stalled）**——写 `scripts/probe-stalled.ts` + `package.json` 一条 `probe:stalled`：阈值用 **构造选项注入**（`TaskManager` 支持，见 `test/stalled.test.ts`；注意 `STALLED_THRESHOLD_MS` 是模块加载时从 env 算的，改 env 需重启父进程，别走这条路），跑 4 项断言：标起来 / 落下去（phase 恢复真实文本）/ 全程 `status===running` 且 `pid` 不变且 abort 未触发 / 顺带观测 `childSessionPath` 是否存在（**只观测不断言**，3i 在独立取证）。禁止改 `runtime/*`。
-3. **3g（真正的分辨率修复，落在 `pane-runner.ts`）**——`activityAt` 只在 herdr 状态**跃变**时发，所以阈值只能取 180s 兜；要降到 30-60s，需把 tool 级事件（`report_metadata --token sigma.tool=<name>`）或 `pane read` 尾部哈希变化接到同一个 `progress()`。这是 F1 的上限，不是它的补丁。
+3. **本会话终点**：工作树干净，`git log` 到 `3cee2c8`。没有未提交的代码改动，没有活跃子代理（`active: []`、`queued: []`）。父侧模块（`exec-policy`/`task-manager`/`probe-stalled`）需 `/reload` 后生效——**本轮已 reload 过一次**，所以 `7b3d462` 之后的两次提交只需再 reload 才会被下一次会话读到（文档改动不需 reload）。
+   环境侧一处遗留状态由父 agent 手动改回：`~/.pi/agent/settings.json` 已恢复原样（此前一次技能装试用 `enabledSkills` 白名单挡过 35 个陈旧的 `max/*`，现已撤销）；`maxplus` 技能**未安装**，`max:write-release-notes` 在 `~/.pi/agent/skills/max/` 下**不存在**——这两件事本会话未处理，别在交接里当成已完成。
+4. **3g（真正的分辨率修复，落在 `pane-runner.ts`）**——`activityAt` 只在 herdr 状态**跃变**时发，所以阈值只能取 180s 兜；要降到 30-60s，需把 tool 级事件（`report_metadata --token sigma.tool=<name>`）或 `pane read` 尾部哈希变化接到同一个 `progress()`。这是 F1 的上限，不是它的补丁。
 
 **纪律（本会话实证过的四条）**：脚本化编辑后立刻 `git diff --stat`，只有 import 变化就是没落地（§16.2）；绿灯只证明既有断言未坏；并发有孩子活着时**禁止按 `σ` 前缀批量回收 tab**，逐个核对 label 与自己孩子的短 id（`probe-stalled` 已把这条写成离线测试：只有本次运行自己的 tab 可被回收）；以及**判断派发结局只能看 `subagent_status` + 磁盘现场，不能看工具返回值**（§16.4）。
 
