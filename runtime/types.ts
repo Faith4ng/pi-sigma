@@ -14,7 +14,7 @@ export type SigmaRole = (typeof ROLES)[number];
  */
 export const ROLE_TOOLS: Record<SigmaRole, readonly string[]> = {
   explorer: ["read", "grep", "find", "ls"],
-  librarian: ["read", "grep", "find", "ls", "web_search", "web_fetch", "sigma_web_search", "sigma_web_fetch"],
+  librarian: ["read", "grep", "find", "ls", "web_search", "web_fetch"],
   // `run` is the verification tool (D19): a fixer that cannot execute cannot
   // honor "prove it works". Registered only for this role, twice-guarded.
   fixer: ["read", "grep", "find", "ls", "edit", "write", "run"],

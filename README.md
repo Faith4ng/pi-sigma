@@ -40,7 +40,7 @@ frontmatter 的 `tools` 是**唯一真相源**——它同时决定 `--tools` �
 | 角色 | 工具 | 说明 |
 |---|---|---|
 | `explorer` | `read, grep, find, ls` | **没有 bash**，只能读 |
-| `librarian` | `read, grep, find, ls, web_search, web_fetch, sigma_web_search, sigma_web_fetch` | 联网调研（`sigma_*` 是本仓库包过的版本） |
+| `librarian` | `read, grep, find, ls, web_search, web_fetch` | 联网调研（两个工具都是本仓库注册的；早先的 `sigma_web_*` 同义别名已删） |
 | `fixer` | `read, grep, find, ls, edit, write, run` | `run` 是受限执行器（见 `runtime/child/exec-policy.ts`），不是任意 shell |
 
 档案里出现未知工具名会**拒绝派发**，不会静默放宽边界。工具名集合由 `runtime/types.ts:15-21` 钉住，

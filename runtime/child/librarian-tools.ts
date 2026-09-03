@@ -76,9 +76,7 @@ const fetchParameters = Type.Object({
 });
 
 const webSearch = makeSearchTool("web_search", "Web Search", "Search with Exa first and automatically fall back to guarded DuckDuckGo; returns titles, URLs, and snippets.");
-const legacyWebSearch = makeSearchTool("sigma_web_search", "Web Search (legacy alias)", "Compatibility alias for web_search.");
 const webFetch = makeFetchTool("web_fetch", "Web Fetch", "Fetch an HTTP(S) page and return readable text for source verification.");
-const legacyWebFetch = makeFetchTool("sigma_web_fetch", "Web Fetch (legacy alias)", "Compatibility alias for web_fetch.");
 
 function makeSearchTool(name: string, label: string, description: string) {
   return defineTool({
@@ -613,10 +611,15 @@ function expandIpv6(address: string): number[] | undefined {
 }
 
 export default function registerLibrarianTools(pi: ExtensionAPI): void {
+  // Two tools, two names: the `sigma_web_*` aliases these carried through
+  // phase one are gone. `--tools` gates extension tools too (pi
+  // agent-session.js isAllowedTool over getAllRegisteredTools), so an alias is
+  // not an inert extra name — it is a second schema in every librarian request
+  // and a coin flip for the model. Narrowing a boundary needs no migration:
+  // a resumed transcript that insists on the old name just gets an unknown-tool
+  // error and corrects itself.
   pi.registerTool(webSearch);
-  pi.registerTool(legacyWebSearch);
   pi.registerTool(webFetch);
-  pi.registerTool(legacyWebFetch);
 }
 
 export interface SearchResult {
