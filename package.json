@@ -9,6 +9,7 @@
     "test:rpc:e4e6": "node scripts/verify-e4-e6.ts",
     "probe:herdr": "node scripts/probe-herdr.ts",
     "probe:pane": "node scripts/probe-pane-runner.ts",
+    "probe:stalled": "node scripts/probe-stalled.ts",
     "probe:agent-state": "node scripts/probe-agent-state.ts",
     "probe:herdr:plumb": "node scripts/probe-herdr.ts --no-prompt",
     "install:runtime": "bash scripts/link-runtime.sh",
