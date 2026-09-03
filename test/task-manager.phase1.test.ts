@@ -159,59 +159,6 @@ test("Job Board persists unreconciled reports and includeReport reconciles idemp
   }
 });
 
-test("live output snapshots are visible while running and cleared on completion", async () => {
-  const harness = createHarness();
-  let announceStarted!: () => void;
-  let finishChild!: () => void;
-  const started = new Promise<void>((resolve) => { announceStarted = resolve; });
-  const finish = new Promise<void>((resolve) => { finishChild = resolve; });
-  harness.manager = new TaskManager({
-    parentSessionPath: harness.parentSessionPath,
-    parentCwd: harness.workspace,
-    sessionDir: harness.sessionDir,
-    store: harness.store as never,
-    runChild: async (options) => {
-      const streamedAt = new Date().toISOString();
-      options.onProgress?.({
-        phase: "model responding",
-        activityAt: streamedAt,
-        transient: true,
-        liveOutput: { text: "partial answer", updatedAt: streamedAt },
-      });
-      announceStarted();
-      await finish;
-      options.onProgress?.({ phase: "assistant response complete", liveOutput: null });
-      const completedAt = new Date().toISOString();
-      return {
-        sessionId: options.sessionId,
-        report: "complete answer",
-        stderr: "",
-        exitCode: 0,
-        cancelled: false,
-        infraFailure: false,
-        retryable: false,
-        promptAccepted: true,
-        startedAt: streamedAt,
-        finishedAt: completedAt,
-      };
-    },
-  });
-
-  try {
-    const spawned = harness.manager.spawn(request(harness));
-    await started;
-    assert.equal(harness.manager.get(spawned.task.taskId)?.liveOutput?.text, "partial answer");
-
-    finishChild();
-    const result = await harness.manager.awaitTerminal(spawned.task.taskId, new AbortController().signal);
-    assert.equal(result?.task.status, "completed");
-    assert.equal(harness.manager.get(spawned.task.taskId)?.liveOutput, undefined);
-  } finally {
-    finishChild?.();
-    cleanup(harness);
-  }
-});
-
 test("duplicate guard suppresses the same unreconciled authorization envelope", async () => {
   const harness = createHarness();
   try {
@@ -493,7 +440,7 @@ test("running task accepts, persists, and acknowledges parent follow-ups", async
   }
 });
 
-test("running task without a ready RPC channel rejects follow-up clearly", async () => {
+test("running task without a ready follow-up channel rejects it clearly", async () => {
   const harness = createHarness();
   let release: (() => void) | undefined;
   const gate = new Promise<void>((resolve) => { release = resolve; });

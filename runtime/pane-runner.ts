@@ -2,11 +2,10 @@
  * Pane runner: launches a sigma child as a *real* pi TUI inside its own herdr
  * tab, supervises it, and extracts the report from the child's session JSONL.
  *
- * It satisfies the same `ChildRunOptions → ChildRunResult` contract as the
- * legacy RPC runner (`runner.ts`), so `TaskManager` can switch backends without
- * knowing it. The pane backend is what fixes the four v1 pain points
- * (DESIGN-v2 §1): the child has a real TTY, so nothing has to be truncated,
- * faked, or auto-cancelled.
+ * It satisfies the `ChildRunOptions → ChildRunResult` contract consumed by
+ * `TaskManager`. The pane backend is the only backend, and it is what fixed the
+ * four v1 pain points (DESIGN-v2 §1): the child has a real TTY, so nothing has
+ * to be truncated, faked, or auto-cancelled.
  *
  * Two supervision rules, both learned the hard way (DESIGN-v2 §14/§15):
  *  - **Level-triggered, never edge-triggered.** herdr state is a level; the
@@ -18,7 +17,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   SUPPORTED_HERDR_PROTOCOL,
   type AgentInfo,
@@ -33,7 +32,6 @@ import {
   toAgentName,
   toPaneLabel,
 } from "./herdr.ts";
-import { findSessionFile } from "./runner.ts";
 import { claimTab, classifyClaim, readTabClaim, releaseTabClaim } from "./tab-claims.ts";
 import {
   ROLE_TOOLS,
@@ -90,7 +88,11 @@ export interface PaneBackendAvailability {
   reason?: string;
 }
 
-/** Cheap gate so the dispatcher can fall back to the headless RPC runner. */
+/**
+ * Cheap gate for the only backend: is a usable herdr session present right now?
+ * The dispatcher uses it to *reject* subagent dispatch with a clear error when
+ * there is no herdr environment — there is no other backend to fall back to.
+ */
 export function paneBackendAvailable(): PaneBackendAvailability {
   const context = detectContext();
   if (!context.available) return { available: false, reason: context.reason };
@@ -103,6 +105,17 @@ export function paneBackendAvailable(): PaneBackendAvailability {
     };
   }
   return { available: true };
+}
+
+/**
+ * The dispatch gate's user-facing verdict: `undefined` when a subagent spawn
+ * (or resume) may proceed, otherwise a clear refusal explaining that Pi Sigma
+ * only dispatches children inside a herdr environment. Never a silent fallback.
+ */
+export function subagentDispatchBlocker(): string | undefined {
+  const gate = paneBackendAvailable();
+  if (gate.available) return undefined;
+  return `subagent dispatch requires a herdr environment (the pane backend is Pi Sigma's only backend): ${gate.reason ?? "herdr unavailable"}`;
 }
 
 interface TranscriptEntry {
@@ -133,6 +146,31 @@ function newestSessionFile(sessionDir: string, sessionId: string): string | unde
     }
   }
   return best?.path;
+}
+
+/**
+ * The transcript in `sessionDir` whose session header carries `sessionId`.
+ * Used when no deterministic launch path is available (probes, recovered
+ * tasks): pi names the file itself, so the header is the only reliable match.
+ */
+export function findSessionFile(sessionDir: string, sessionId: string): string | undefined {
+  try {
+    for (const name of readdirSync(sessionDir)) {
+      if (!name.endsWith(".jsonl")) continue;
+      const path = join(sessionDir, name);
+      try {
+        const prefix = readFileSync(path, "utf8").slice(0, 4096);
+        const first = prefix.split(/\r?\n/, 1)[0];
+        const header = JSON.parse(first) as { type?: string; id?: string };
+        if (header.type === "session" && header.id === sessionId) return resolve(path);
+      } catch {
+        // Ignore a file being concurrently written or a malformed legacy file.
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
 }
 
 function readEntries(sessionPath: string | undefined): TranscriptEntry[] {
@@ -191,23 +229,21 @@ export function envelopePath(options: ChildRunOptions): string {
 }
 
 /**
- * The text a child is actually handed — the single delivery contract shared by
- * both backends.
+ * The text a child is actually handed — the single delivery contract.
  *
- * `TaskManager` builds `childPrompt` for *every* attempt
- * (`task-manager.ts:834-856`): role instructions, permission roots, the report
- * contract, and on a revived run the `[Pi Sigma revive — resuming your previous
- * session] … Continue with: <pendingRevive.message>` (or `continuation …  New
- * requirements / feedback:`) section produced by `makeRevivePrompt` /
- * `makeContinuationPrompt`. The RPC runner sends exactly that value
- * (`runner.ts:542`), `systemSnapshot` is its hash, and `/live` renders it as the
- * effective prompt — so the pane backend must not invent a second channel: it
- * simply has to read the field it was already given. Delivering `options.prompt`
- * instead was D17 cause 4: the resumed child got yesterday's task and the resume
- * instruction never reached it.
+ * `TaskManager` builds `childPrompt` for *every* attempt: role instructions,
+ * permission roots, the report contract, and on a revived run the
+ * `[Pi Sigma revive — resuming your previous session] … Continue with:
+ * <pendingRevive.message>` (or `continuation … New requirements / feedback:`)
+ * section produced by `makeRevivePrompt` / `makeContinuationPrompt` in
+ * `runtime/child-prompt.ts`. `systemSnapshot` is that envelope's hash and
+ * `/live` renders it as the effective prompt — so the pane backend must not
+ * invent a second channel: it simply has to read the field it was already
+ * given. Delivering `options.prompt` instead was D17 cause 4: the resumed child
+ * got yesterday's task and the resume instruction never reached it.
  *
  * `prompt` stays as the fallback for hand-built `ChildRunOptions` (tests,
- * probes), which is also what the RPC runner does.
+ * probes).
  */
 export function childBrief(options: ChildRunOptions): string {
   return options.childPrompt?.trim() || options.prompt;
@@ -435,7 +471,6 @@ function jsonEnv(value: unknown): string {
 export function childEnv(options: ChildRunOptions): Record<string, string> {
   return {
     PI_SIGMA_CHILD: "1",
-    PI_SIGMA_BACKEND: "pane",
     PI_SIGMA_ROLE: options.role,
     PI_SIGMA_TASK_ID: options.taskId,
     PI_SIGMA_WORKSPACE_ROOT: options.workspaceRoot ?? "",
@@ -748,11 +783,9 @@ export function releaseTranscriptOwner(
 }
 
 export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunResult> {
-  // P1: `options.idleTimeoutSeconds` is deliberately a no-op here. The pane
-  // backend never idle-kills its child — a silent stretch is reported through
-  // the stalled channel (report-only) and the only exits are /live -> x or the
-  // wall timeout below. Only the rpc backend (`runPiChild`) implements an
-  // idle timeout; the field is rpc semantics carried by the shared contract.
+  // The pane backend never idle-kills its child — a silent stretch is reported
+  // through the stalled channel (report-only) and the only exits are /live -> x
+  // or the wall timeout below, which is the sole timeout backstop.
   const startedAt = new Date().toISOString();
   const herdr = new Herdr();
   if (!childTabsSwept) {
@@ -855,7 +888,7 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
 
   const gate = paneBackendAvailable();
   if (!gate.available) {
-    return finish({ failureKind: "spawn_error", error: `pane backend unavailable: ${gate.reason}` });
+    return finish({ failureKind: "spawn_error", error: subagentDispatchBlocker() ?? `pane backend unavailable: ${gate.reason}` });
   }
 
   if (options.resumeSessionPath) {
@@ -1256,8 +1289,7 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   });
 }
 
-/** Quit the child agent and reclaim its tab after the retention window. */
-async function closeLater(herdr: Herdr, agentTarget: string, tabId: string, delayMs: number): Promise<void> {
+/** Quit the child agent and reclaim its tab after the retention window. */async function closeLater(herdr: Herdr, agentTarget: string, tabId: string, delayMs: number): Promise<void> {
   if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
   try {
     herdr.quit(agentTarget);
@@ -1277,6 +1309,7 @@ export const __test__ = {
   childEnv,
   childExtensions,
   envelopePath,
+  findSessionFile,
   herdrStateCandidates,
   herdrStateIntegration,
   lastSettledReport,

@@ -36,7 +36,11 @@ Phase 1、Phase 2、Phase 3 已实现：
   `resume: <taskId>` 续跑 preserved child session（E6 / failed / cancelled / orphaned，权限不变，上限 3 次）
 - **`subagent_status`** — Job Board / 单任务 / `includeReport` 取报告 / `waitFor` 阻塞等多个孩子（超时不杀任务）；
   经此读走报告会同时抑制该任务的自动推送，避免重复灌入上下文
-- **`subagent_message`** — 向活动 child 发送带 correlated ack 的 follow-up（pane 后端经 JSONL follow-up channel）
+- **`subagent_message`** — 向活动 child 发送带 transcript-visible ack 的 follow-up
+
+**唯一后端是 pane（herdr）**：child 以真实 pi 会话跑在自己的 herdr tab 里。没有 herdr 环境时
+不提供 subagent 派发——`subagent` 直接返回清晰拒绝（“subagent dispatch requires a herdr
+environment”），不再有 headless rpc 自动 fallback（rpc 后端已彻底删除）。
 
 保留能力：terminal report 持久化对账、permission-aware duplicate guard 与 `allowDuplicate`、attempt-local
 历史报告与 follow-up / revive lineage、child 任务拒绝与失败重派纪律（内嵌 promptGuidelines）。
@@ -55,17 +59,15 @@ npm test
 npm run verify:runtime
 ```
 
-真实 Pi RPC 集成验证（会调用当前配置的 provider，产生模型用量）：
+真实 pane 集成验证（需 herdr 环境，会调用当前配置的 provider，产生模型用量）：
 
 ```bash
-npm run test:rpc:e1  # streaming 中 steer + correlated ack
-npm run test:rpc:e2  # cancel 后以同 task/session id revive
-npm run test:rpc:e4e6  # spawn×2 → 部分 collect → completed 会话 continuation
-npm run test:rpc:smoke  # rpc 逃生口最小 smoke：强制 rpc → 完成型 child → completed + 非空 report
+npm run verify:pane:resume  # resume 续跑同一 transcript，恰好一次投递（D17）
+npm run verify:pane:manager  # TaskManager 驱动 pane 后端：duplicate guard、lamp、parent link
+npm run probe:stalled  # stalled 只报不杀：真 child、真 supervision tick、注入小预算
+npm run probe:pane  # pane runner 全量 20 项检查
+npm run probe:agent-state  # child 状态上报（herdr lamp）探针
 ```
-
-**rpc 后端定位**：rpc 是无 herdr 环境（裸 SSH / CI）的**逃生口**，仅保 `test:rpc:smoke` 级最小验证，
-不与 pane 路径对等演进；新交付/验证能力只落在 pane 后端。
 
 `install:runtime` 不会删除已有 runtime；如目标不是正确 symlink，会先移动到 `/tmp` 备份。
 安装或修改 runtime 后，在当前 Pi 会话执行 `/reload`。

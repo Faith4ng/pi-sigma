@@ -18,9 +18,8 @@ import {
 } from "./path-policy.ts";
 import { openSessionPicker } from "./picker.ts";
 import { openLiveViewer } from "./live-viewer.ts";
-import { paneChildTabExists } from "./pane-runner.ts";
+import { paneChildTabExists, runPaneChild, subagentDispatchBlocker } from "./pane-runner.ts";
 import { SuppressedPushNotifier } from "./push-notify.ts";
-import { runnerFor, selectBackend, type SigmaBackend } from "./backend.ts";
 import { Herdr, detectContext } from "./herdr.ts";
 import { StateStore } from "./storage.ts";
 import { TaskManager, attemptDurationSeconds, isStalled, stalledForSeconds, stalledPhase } from "./task-manager.ts";
@@ -65,8 +64,6 @@ async function resolveSpawnContext(ctx: ExtensionContext, params: SpawnParams): 
 interface RuntimeEntry {
   key: string;
   manager: TaskManager;
-  backend: SigmaBackend;
-  reason: string;
 }
 
 export default function registerPiSigma(pi: ExtensionAPI): void {
@@ -146,31 +143,18 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
     const key = resolve(parent);
     const existing = runtimes.get(key);
     if (existing) return existing;
-    const choice = selectBackend();
     const manager = new TaskManager({
       parentSessionPath: key,
       parentCwd: ctx.cwd,
       sessionDir: ctx.sessionManager.getSessionDir(),
       store: new StateStore(ctx.cwd),
-      runChild: runnerFor(choice.backend),
+      runChild: runPaneChild,
       // P1 (stalled liveness gate): a stall is a report about a *live* child.
       // A child we can prove is already gone must not raise a ghost marker —
       // the runner's own exit detection / wall-clock path terminalizes it.
-      // "Cannot tell" (herdr unavailable, socket error, unknown pid) is
+      // "Cannot tell" (herdr unavailable, socket error, unknown tab) is
       // `undefined` and keeps the pure time+transcript judgment.
-      isChildAlive: (task) => {
-        if (choice.backend === "pane") return paneChildTabExists(task.role, task.taskId);
-        // rpc backend: the child is the process we launched; pid 0 signal only
-        // checks existence. EPERM means the process exists without permission
-        // to signal it — that is still alive. Unknown pid: cannot tell.
-        if (!task.pid) return undefined;
-        try {
-          process.kill(task.pid, 0);
-          return true;
-        } catch (error) {
-          return (error as NodeJS.ErrnoException).code === "EPERM";
-        }
-      },
+      isChildAlive: (task) => paneChildTabExists(task.role, task.taskId),
       // F1: report a degrading child once per episode and change nothing else.
       // No cancel, no interrupt, no tab close — the user's exit stays /live -> x.
       onActivityStalled: (task, info) => {
@@ -199,7 +183,6 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
               taskId: task.taskId,
               role: task.role,
               status: task.status,
-              backend: entry.backend,
               stalled: true,
               idleSeconds: info.idleSeconds,
               thresholdSeconds: info.thresholdSeconds,
@@ -211,7 +194,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         );
       },
     });
-    const entry = { key, manager, backend: choice.backend, reason: choice.reason } satisfies RuntimeEntry;
+    const entry = { key, manager } satisfies RuntimeEntry;
     runtimes.set(key, entry);
     return entry;
   };
@@ -285,7 +268,6 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
               taskId: task.taskId,
               role: task.role,
               status: task.status,
-              backend: runtime.backend,
               sessionPath: task.childSessionPath,
               // D21: the parent link lives here (sigma state), not inside pi's
               // session header — writing it there required newSession(), which
@@ -342,8 +324,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       role: Type.Union(ROLES.map((role) => Type.Literal(role))),
       task: Type.String({ description: "The complete task for the child" }),
       title: Type.Optional(Type.String({ description: "Deterministic display title; otherwise derived from task" })),
-      timeoutSeconds: Type.Optional(Type.Number({ description: "Child wall-clock timeout, default 1800 seconds" })),
-      idleTimeoutSeconds: Type.Optional(Type.Number({ description: "No-valid-RPC-activity timeout, default 120 seconds and capped by timeoutSeconds. Only used by the rpc backend; the pane backend never idle-kills its child (stalled is report-only; the only exits are /live -> x or the wall timeout)." })),
+      timeoutSeconds: Type.Optional(Type.Number({ description: "Child wall-clock timeout, default 1800 seconds — the only timeout backstop" })),
       model: Type.Optional(Type.String({ description: "Optional provider/model or model id override" })),
       workspaceRoot: Type.Optional(Type.String({ description: "Child local-read workspace; required for fixer and otherwise defaults to the parent cwd" })),
       authorizedPaths: Type.Optional(Type.Array(Type.String(), { description: "Additional local read roots, or fixer write roots, requiring visible authorization" })),
@@ -357,6 +338,17 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         return {
           content: [{ type: "text", text: "Pi Sigma cannot create a child from an in-memory parent session. Start a persisted session first." }],
           details: { status: "failed", reason: "parent session is not persisted" },
+        };
+      }
+
+      // The pane backend (a real pi session in its own herdr tab) is the only
+      // backend. Without a herdr environment dispatch is refused outright —
+      // never a silent fallback to a headless runner.
+      const dispatchBlocker = subagentDispatchBlocker();
+      if (dispatchBlocker) {
+        return {
+          content: [{ type: "text", text: `Pi Sigma subagent dispatch rejected: ${dispatchBlocker}` }],
+          details: { status: "failed", reason: dispatchBlocker },
         };
       }
 
@@ -406,7 +398,6 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
             taskId: target.taskId,
             message: params.task,
             timeoutSeconds: params.timeoutSeconds,
-            idleTimeoutSeconds: params.idleTimeoutSeconds,
           },
           resumeSignal,
           {
@@ -456,7 +447,6 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         task: params.task,
         title: params.title,
         timeoutSeconds: params.timeoutSeconds,
-        idleTimeoutSeconds: params.idleTimeoutSeconds,
         model: spawnContext.model,
         workspaceRoot: spawnContext.workspaceRoot,
         authorizedPaths: params.authorizedPaths ?? [],
@@ -537,12 +527,12 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
           {
             type: "text",
             text:
-              `Spawned ${params.role} child ${spawned.task.taskId} (${runtime.backend} backend). `
+              `Spawned ${params.role} child ${spawned.task.taskId}. `
               + `It runs in the background and its complete report will be delivered to you automatically `
               + `when it settles. Do not poll for it; either end your turn or do other independent work.`,
           },
         ],
-        details: { ...taskDetails(spawned.task), delivery: "push", backend: runtime.backend },
+        details: { ...taskDetails(spawned.task), delivery: "push" },
       };
     },
   });
@@ -720,9 +710,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         ctx.ui.notify("Pi Sigma live viewing requires a persisted parent session", "warning");
         return;
       }
-      await openLiveViewer(ctx, runtime.manager, args.trim() || undefined, {
-        preferTab: runtime.backend === "pane",
-      });
+      await openLiveViewer(ctx, runtime.manager, args.trim() || undefined);
     },
   });
 

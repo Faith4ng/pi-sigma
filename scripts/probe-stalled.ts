@@ -13,7 +13,7 @@
  * feature is only proven green in a fake.
  *
  * So this script drives the *production* path end to end:
- *   `TaskManager` + `runnerFor("pane")` → `runPaneChild` → real child tab,
+ *   `TaskManager` + `runPaneChild` → real child tab,
  *   the real supervision `setInterval`, and a *small injected budget*
  *   (`stalledThresholdMs`, the same seam `test/stalled.test.ts` uses) so the
  *   verdict is reachable in 20s instead of the production 180s.
@@ -47,10 +47,9 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSyn
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { runnerFor, selectBackend } from "../runtime/backend.ts";
 import { detectContext, Herdr } from "../runtime/herdr.ts";
 import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
-import { paneBackendAvailable } from "../runtime/pane-runner.ts";
+import { paneBackendAvailable, runPaneChild } from "../runtime/pane-runner.ts";
 import { StateStore } from "../runtime/storage.ts";
 import { releaseTabClaim } from "../runtime/tab-claims.ts";
 import { DEFAULT_STALLED_THRESHOLD_MS, TaskManager } from "../runtime/task-manager.ts";
@@ -251,11 +250,7 @@ async function main(): Promise<void> {
   mkdirSync(sessionDir, { recursive: true });
   writeFileSync(parentSessionPath, "{}\n", "utf8");
 
-  const backend = selectBackend();
-  if (backend.backend !== "pane") {
-    console.error(`FAIL this probe needs the pane backend, got ${backend.backend} (${backend.reason})`);
-    process.exit(1);
-  }
+  // The pane gate above is the only backend gate; if it passed, pane is what runs.
 
   // ── the observation buffers ────────────────────────────────────────────────
   const progressEvents: Array<{ at: number; phase: string; activityAt?: string; stalled: boolean; status: string }> = [];
@@ -269,7 +264,7 @@ async function main(): Promise<void> {
     parentCwd: workspace,
     sessionDir,
     store: new StateStore(runRoot),
-    runChild: runnerFor("pane"),
+    runChild: runPaneChild,
     // §15 3f: the injection seam. Everything else is production code paths.
     stalledThresholdMs: budgetMs,
     stalledTickMs: TICK_MS,

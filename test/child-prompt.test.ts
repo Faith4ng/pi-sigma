@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { makeChildPrompt, makeFollowUpPrompt, makeRevivePrompt } from "../runtime/runner.ts";
+import { makeChildPrompt, makeFollowUpPrompt, makeRevivePrompt } from "../runtime/child-prompt.ts";
 import type { SigmaRole } from "../runtime/types.ts";
 
 const REJECTION_INSTRUCTION = "If the task is outside your role or cannot be completed with your available tools, stop early and report the reason.";

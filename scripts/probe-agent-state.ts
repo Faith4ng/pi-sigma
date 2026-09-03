@@ -25,7 +25,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { makeChildPrompt } from "../runtime/runner.ts";
+import { makeChildPrompt } from "../runtime/child-prompt.ts";
 import {
   paneBackendAvailable,
   paneRunTarget,
@@ -118,7 +118,7 @@ console.log(`[probe] tabs at start: ${JSON.stringify(rawTabs().map((tab: any) =>
 const running = runPaneChild({
   role,
   prompt: task,
-  // The same envelope contract the RPC backend delivers (D17): the child must be
+  // The same envelope contract as a managed dispatch (D17): the child must be
   // handed the manager's `childPrompt`, never the bare task text.
   childPrompt: makeChildPrompt(role, task, [], [workspace], scratchRoot),
   name: `${role}: probe agent state`,
@@ -135,7 +135,6 @@ const running = runPaneChild({
   blockedReadRoots: [],
   model: undefined,
   timeoutSeconds: 240,
-  idleTimeoutSeconds: 180,
   signal: new AbortController().signal,
 });
 

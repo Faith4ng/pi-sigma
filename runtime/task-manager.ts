@@ -13,7 +13,9 @@ import {
   resolveAuthorizedReadRoots,
   resolveAuthorizedRoots,
 } from "./path-policy.ts";
-import { CHILD_CONTEXT_SOURCES, createAttemptId, findSessionFile, makeChildPrompt, makeChildSessionName, makeContinuationPrompt, makeRevivePrompt, makeSystemSnapshot, runPiChild } from "./runner.ts";
+import { CHILD_CONTEXT_SOURCES, createAttemptId, makeChildPrompt, makeChildSessionName, makeContinuationPrompt, makeRevivePrompt, makeSystemSnapshot } from "./child-prompt.ts";
+import { findSessionFile } from "./pane-runner.ts";
+import { runPaneChild } from "./pane-runner.ts";
 import { reportSuppressed, runGuarded } from "./timer-guard.ts";
 import type {
   AttemptRecord,
@@ -49,10 +51,10 @@ import { DEFAULT_REUSE_CONFIG, MAX_ACTIVE_CHILDREN, MAX_ATTEMPTS, MAX_REVIVES } 
  * freezes for the whole length of one model round-trip or one long `run`. The
  * longest quiet period this project is known to produce and still call healthy
  * is roughly `READY_TIMEOUT_MS` (60s of waiting for a prompt) or a single
- * `npm run probe:pane` (~40-60s of one command); the rpc backend's idle default
- * is 120s. 180s sits above all of them with margin, and far below the 600s
- * default / 1800s maximum wall clock — which is the failure this marker exists
- * to surface early. Override with `PI_SIGMA_STALLED_MS`.
+ * `npm run probe:pane` (~40-60s of one command). 180s sits above all of them
+ * with margin, and far below the 600s default / 1800s maximum wall clock —
+ * which is the failure this marker exists to surface early. Override with
+ * `PI_SIGMA_STALLED_MS`.
  */
 export const DEFAULT_STALLED_THRESHOLD_MS = 180_000;
 
@@ -114,7 +116,7 @@ interface TaskManagerOptions {
   /**
    * P1 (stalled liveness gate): best-effort verdict on whether `task`'s child
    * still exists outside this process's bookkeeping — a live pane/tab for the
-   * pane backend, a live pid for the rpc backend. `undefined` means "cannot
+   * (only) pane backend. `undefined` means "cannot
    * tell" and keeps the pure time+transcript judgment; `false` vetoes the
    * raise, because a confirmed-dead child is terminalized by the runner's own
    * exit detection / wall-clock path and the stalled channel must never
@@ -495,7 +497,7 @@ export class TaskManager {
     };
   }
 
-  /** The native session directory used by child RPC sessions. */
+  /** The native session directory used by child sessions. */
   getSessionDir(): string {
     return this.options.sessionDir;
   }
@@ -737,10 +739,6 @@ export class TaskManager {
     task.childSessionId = sessionId;
     task.childSessionPath = sessionPath;
     task.timeoutSeconds = clampTimeout(request.timeoutSeconds ?? task.timeoutSeconds);
-    task.idleTimeoutSeconds = clampIdleTimeout(
-      request.idleTimeoutSeconds ?? task.idleTimeoutSeconds,
-      task.timeoutSeconds,
-    );
     task.status = "queued";
     task.currentPhase = "waiting for a child slot to revive the preserved session";
     task.finishedAt = undefined;
@@ -750,7 +748,6 @@ export class TaskManager {
     // idle gap between the two rounds (see `activityAnchorMs`).
     this.clearStalledMarker(task);
     task.phaseBeforeStall = undefined;
-    delete task.liveOutput;
     task.error = undefined;
     task.pid = undefined;
     task.finalReport = undefined;
@@ -814,7 +811,6 @@ export class TaskManager {
     task.status = "cancelled";
     task.error = reason;
     task.currentPhase = "cancelled";
-    delete task.liveOutput;
     task.finishedAt = new Date().toISOString();
     task.updatedAt = task.finishedAt;
     task.pendingRevive = undefined;
@@ -878,7 +874,6 @@ export class TaskManager {
   private initializePersistedRecords(): void {
     for (const task of this.records.values()) {
       let changed = false;
-      if (task.liveOutput) { delete task.liveOutput; changed = true; }
       if (!task.followUps) { task.followUps = []; changed = true; }
       if (task.reviveCount === undefined) { task.reviveCount = 0; changed = true; }
       if (!task.reviveHistory) { task.reviveHistory = []; changed = true; }
@@ -978,7 +973,6 @@ export class TaskManager {
       attemptNumber: 0,
       attempts: [],
       timeoutSeconds,
-      idleTimeoutSeconds: clampIdleTimeout(request.idleTimeoutSeconds, timeoutSeconds),
       model: request.model,
       workspaceRoot: request.workspaceRoot,
       authorizedPaths: request.authorizedPaths ?? [],
@@ -1055,7 +1049,6 @@ export class TaskManager {
       // phase from a previous round for a clear to restore.
       this.clearStalledMarker(task);
       task.phaseBeforeStall = undefined;
-      delete task.liveOutput;
       task.startedAt ??= new Date().toISOString();
       task.currentPhase = isRevive
         ? `starting revived attempt ${task.attemptNumber}`
@@ -1117,7 +1110,7 @@ export class TaskManager {
       this.persist(task);
       this.emitProgress(task, { phase: task.currentPhase }, submitOptions);
 
-      const result = await (this.options.runChild ?? runPiChild)({
+      const result = await (this.options.runChild ?? runPaneChild)({
         role: task.role,
         taskId: task.taskId,
         prompt: task.prompt,
@@ -1137,7 +1130,6 @@ export class TaskManager {
         blockedReadRoots: [this.options.store.legacyDir, dirname(this.options.store.dir)],
         allowedWriteRoots: allowedRoots,
         timeoutSeconds: task.timeoutSeconds,
-        idleTimeoutSeconds: clampIdleTimeout(task.idleTimeoutSeconds, task.timeoutSeconds),
         signal,
         onStarted: (pid, sessionPath) => {
           task.pid = pid;
@@ -1152,9 +1144,8 @@ export class TaskManager {
           if (update.activityAt) {
             const observed = Date.parse(update.activityAt);
             const previous = parseTime(task.lastActivityAt);
-            // The anchor only ever moves forward. The rpc runner's heartbeat
-            // re-sends the *previous* activity timestamp, and repeating a stale
-            // stamp is not a cure for a silence we are already reporting.
+            // The anchor only ever moves forward, and repeating a stale stamp
+            // is not a cure for a silence we are already reporting.
             const fresh = Number.isFinite(observed) && (previous === undefined || observed > previous);
             if (fresh) {
               task.lastActivityAt = update.activityAt;
@@ -1164,8 +1155,6 @@ export class TaskManager {
             }
           }
           task.currentPhase = update.detail ? `${update.phase}: ${update.detail}` : update.phase;
-          if (update.liveOutput === null) delete task.liveOutput;
-          else if (update.liveOutput !== undefined) task.liveOutput = update.liveOutput;
           const now = Date.now();
           task.updatedAt = new Date(now).toISOString();
           if (!update.transient || now - lastTransientPersistAt >= 10_000) {
@@ -1204,7 +1193,6 @@ export class TaskManager {
       attempt.sessionPath = result.sessionPath ?? attempt.sessionPath;
       task.childSessionPath = result.sessionPath ?? task.childSessionPath;
       task.pid = undefined;
-      delete task.liveOutput;
       attempt.finishedAt = result.finishedAt;
       attempt.exitCode = result.exitCode;
       attempt.failureKind = result.failureKind;
@@ -1291,7 +1279,6 @@ export class TaskManager {
       task.finishedAt ??= new Date().toISOString();
       task.updatedAt = new Date().toISOString();
       task.currentPhase = "cancelled";
-      delete task.liveOutput;
       task.finalReport ??= cancellationReport(task, task.error);
       this.writeReportArtifact(task, task.finalReport);
       this.scheduleScratchCleanup(task);
@@ -1315,7 +1302,6 @@ export class TaskManager {
     task.error = message;
     task.finishedAt = new Date().toISOString();
     task.currentPhase = "manager failure";
-    delete task.liveOutput;
     task.finalReport = failureReport(task);
     this.writeReportArtifact(task, task.finalReport);
     this.scheduleScratchCleanup(task);
@@ -1332,7 +1318,6 @@ export class TaskManager {
         task.status = "orphaned";
         task.error = "Pi Sigma was restarted before this task reached a terminal state";
         task.currentPhase = "orphaned";
-        delete task.liveOutput;
         task.finishedAt = new Date().toISOString();
         task.updatedAt = task.finishedAt;
         task.reconciled = false;
@@ -1620,17 +1605,6 @@ function clampTimeout(value: number | undefined): number {
   return Math.max(1, Math.min(24 * 60 * 60, Math.floor(value as number)));
 }
 
-/**
- * rpc-backend semantics: only `runPiChild` enforces this budget (its idle
- * check interval). The pane runner deliberately ignores the field — a pane
- * child is never idle-killed; see the note in `runPaneChild`.
- */
-function clampIdleTimeout(value: number | undefined, wallTimeoutSeconds: number): number {
-  const fallback = Math.min(120, wallTimeoutSeconds);
-  if (!Number.isFinite(value)) return fallback;
-  return Math.max(1, Math.min(wallTimeoutSeconds, Math.floor(value as number)));
-}
-
 function retryDelay(attemptNumber: number): number {
   return [250, 750][Math.max(0, Math.min(1, attemptNumber - 1))] ?? 750;
 }
@@ -1703,10 +1677,9 @@ function failureReport(task: TaskRecord): string {
     "",
     `Role: ${task.role}`,
     `Task: ${task.taskTitle}`,
-    `Wall timeout: ${task.timeoutSeconds}s`,
-    `Idle timeout: ${task.idleTimeoutSeconds ?? Math.min(120, task.timeoutSeconds)}s`,
+    `Wall timeout: ${task.timeoutSeconds}s (the only timeout backstop)`,
     `Follow-ups: ${task.followUps?.length ?? 0} total; ${unackedFollowUps.length} unacknowledged`,
-    task.lastActivityAt ? `Last RPC activity: ${task.lastActivityAt}` : "Last RPC activity: none recorded",
+    task.lastActivityAt ? `Last activity: ${task.lastActivityAt}` : "Last activity: none recorded",
     "",
     "## Uncertainty and risks",
     "",

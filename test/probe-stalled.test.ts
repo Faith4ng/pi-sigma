@@ -108,5 +108,5 @@ test("the probe never raises or clears the marker by hand and never sweeps forei
   }
   // …and it really does inject the seam instead of editing the runtime.
   assert.ok(codeLines.includes("stalledThresholdMs:") && codeLines.includes("stalledTickMs:"));
-  assert.ok(codeLines.includes("runChild: runnerFor(\"pane\")"), "a real pane child, not a fake runner");
+  assert.ok(codeLines.includes("runChild: runPaneChild"), "a real pane child, not a fake runner");
 });

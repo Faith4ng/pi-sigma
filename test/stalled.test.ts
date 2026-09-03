@@ -341,11 +341,11 @@ test("a heartbeat that repeats the previous activity timestamp does not un-stall
     harness.manager.refreshStalled(activityAt + 240_000);
     assert.equal(task.stalled, true);
 
-    // The rpc runner's heartbeat re-sends the previous activity timestamp and
-    // only moves the phase text. That is not evidence of life.
+    // A heartbeat that re-sends the previous activity timestamp and only moves
+    // the phase text is not evidence of life.
     child.onProgress?.({
       phase: "child working",
-      detail: "last RPC activity 240s ago",
+      detail: "last activity 240s ago",
       activityAt: new Date(activityAt).toISOString(),
       transient: true,
     });

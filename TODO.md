@@ -3,10 +3,13 @@
 以代码现实为唯一事实来源。每条必须带证据（文件:行）；完成即删除该条，不留划线尸体。
 审计基线：V2 主干（pane 后端、3 工具面、push 交付、stalled 只报不杀、pane resume）与 E1-E8 全部已实现；
 P0 stale-ctx 崩溃已修（`8787834`）；tab 身份已统一到 taskId（`c39669e`）；P1 两条已收口
-（idleTimeoutSeconds 描述改明仅 rpc 后端生效；stalled 判定加活体门 isChildAlive，pane 查 pane、rpc 查 pid）；
+（stalled 判定加活体门 isChildAlive，pane 查 tab）；
 P2 两条已收口：推送被抑制（session 切换）时经 `runtime/push-notify.ts` 发一次性 herdr 桌面通知指向
-Job Board（去重 + notify 注入 + 静默降级）；rpc 定位写死为无 herdr 环境的逃生口，仅保
-`npm run test:rpc:smoke` 最小 smoke，不与 pane 路径对等演进。
+Job Board（去重 + notify 注入 + 静默降级）。
+**rpc 后端已彻底删除**（pane 是唯一后端）：无 herdr 环境时 subagent 派发直接返回清晰拒绝
+（`subagentDispatchBlocker()`，`runtime/pane-runner.ts`），不再有 headless rpc 自动 fallback；
+`idle_timeout` 失败类别随之移除（旧台账由 `StateStore.load()` 宽容映射/丢弃），
+墙钟 `timeoutSeconds` 是唯一超时兜底。
 
 ## P3 — 功能增量（按需，非欠债）
 

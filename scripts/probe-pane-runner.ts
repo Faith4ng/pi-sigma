@@ -44,7 +44,6 @@ function baseOptions(overrides: Partial<ChildRunOptions>): {
     sessionDir: SESSIONS,
     sessionId: `probe-${Math.random().toString(16).slice(2, 10)}`,
     timeoutSeconds: 180,
-    idleTimeoutSeconds: 120,
     signal: controller.signal,
     ...overrides,
   };

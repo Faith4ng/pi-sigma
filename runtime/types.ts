@@ -7,8 +7,8 @@ export const ROLES = ["explorer", "librarian", "fixer"] as const;
 export type SigmaRole = (typeof ROLES)[number];
 
 /**
- * The single source of truth for the child tool boundary. The runner uses it
- * to build Pi's native `--tools` allowlist; the child guard uses the same
+ * The single source of truth for the child tool boundary. The pane runner uses
+ * it to build Pi's native `--tools` allowlist; the child guard uses the same
  * value to reject a tool that somehow appears through another registration
  * path.
  */
@@ -35,7 +35,6 @@ export type TaskStatus = (typeof TASK_STATUSES)[number];
 export const CHILD_FAILURE_KINDS = [
   "spawn_error",
   "startup_timeout",
-  "idle_timeout",
   "wall_timeout",
   "rpc_rejected",
   "process_error",
@@ -43,6 +42,12 @@ export const CHILD_FAILURE_KINDS = [
   "missing_report",
   "settle_timeout",
 ] as const;
+/**
+ * Failure classification of one child attempt. Legacy persisted ledgers may
+ * carry kinds that are no longer produced (e.g. the removed rpc runner's
+ * `idle_timeout`); `StateStore.load()` normalizes them so old records load
+ * instead of surfacing an impossible classification.
+ */
 export type ChildFailureKind = (typeof CHILD_FAILURE_KINDS)[number];
 
 export interface AttemptRecord {
@@ -131,14 +136,6 @@ export interface ChildProviderBridge {
   config: Record<string, unknown>;
 }
 
-/** Bounded, process-local preview of the assistant text currently streaming. */
-export interface LiveOutputSnapshot {
-  text: string;
-  updatedAt: string;
-  /** Earlier text was discarded so the long-running preview stays bounded. */
-  truncated?: boolean;
-}
-
 export interface TaskRecord {
   taskId: string;
   parentSessionPath: string;
@@ -171,8 +168,6 @@ export interface TaskRecord {
   stalledThresholdSeconds?: number;
   /** Phase text the stall interrupted; restored when the child comes back. */
   phaseBeforeStall?: string;
-  /** Runtime-only streaming text; StateStore never writes this to disk. */
-  liveOutput?: LiveOutputSnapshot;
   childSessionId?: string;
   childSessionPath?: string;
   reportPath?: string;
@@ -206,8 +201,6 @@ export interface TaskRecord {
   attemptNumber: number;
   attempts: AttemptRecord[];
   timeoutSeconds: number;
-  /** No-valid-RPC-event deadline. Optional on legacy persisted records. */
-  idleTimeoutSeconds?: number;
   model?: string;
   workspaceRoot?: string;
   authorizedPaths: string[];
@@ -232,7 +225,6 @@ export interface TaskRequest {
   task: string;
   title?: string;
   timeoutSeconds?: number;
-  idleTimeoutSeconds?: number;
   workspaceRoot?: string;
   authorizedPaths?: string[];
   model?: string;
@@ -244,7 +236,6 @@ export interface ReviveRequest {
   taskId: string;
   message: string;
   timeoutSeconds?: number;
-  idleTimeoutSeconds?: number;
 }
 
 export interface SpawnResult {
@@ -350,12 +341,10 @@ export interface TaskBoard {
 export interface ProgressUpdate {
   phase: string;
   detail?: string;
-  /** Timestamp of the most recent valid child RPC event. */
+  /** Timestamp of the most recent valid child activity signal. */
   activityAt?: string;
-  /** High-frequency/heartbeat update; persistence may be throttled. */
+  /** High-frequency update; persistence may be throttled. */
   transient?: boolean;
-  /** Replaces the live text preview; null clears it after the message ends. */
-  liveOutput?: LiveOutputSnapshot | null;
 }
 
 export interface ChildRunOptions {
@@ -391,7 +380,6 @@ export interface ChildRunOptions {
   allowedWriteRoots?: string[];
   allowedReadRoots?: string[];
   timeoutSeconds: number;
-  idleTimeoutSeconds: number;
   signal: AbortSignal;
   onStarted?: (pid: number | undefined, sessionPath: string | undefined) => void;
   onProgress?: (update: ProgressUpdate) => void;

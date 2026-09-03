@@ -77,9 +77,10 @@ test("a child tab is addressable from role + taskId alone", () => {
   assert.ok(target.agentName.includes(taskId.slice(0, 8)));
 });
 
-// D17: both backends must hand the child the *same* thing. The resume
-// instruction only exists inside the manager's envelope (`childPrompt`), so a
-// backend that reads `prompt` re-runs the original task instead of continuing.
+// D17: the child must be handed the *same* thing the manager recorded. The
+// resume instruction only exists inside the manager's envelope (`childPrompt`),
+// so a runner that reads `prompt` re-runs the original task instead of
+// continuing.
 test("a child is delivered the manager's envelope, not the bare task", () => {
   const rawTask = "Remember the number 7";
   const envelope = [
@@ -112,7 +113,6 @@ test("a fresh child names a new session, a resumed child continues the file (D16
     attemptId: "d977bc19-dc25-454b-bd63-d530f911448a",
     taskId: "7f3c9d2a-b1e4-4c86-9a20-5d6e7f8a9b0c",
     timeoutSeconds: 60,
-    idleTimeoutSeconds: 60,
     signal: new AbortController().signal,
   };
   const transcript = "/tmp/pi-sigma-unit-sessions/016c70c0.jsonl";
@@ -311,6 +311,7 @@ function fakeHerdr(tabId: string) {
 
 function writeForeignClaim(tabId: string, pid: number, expiresAt: string): void {
   const dir = tabClaimsDir();
+  mkdirSync(dir, { recursive: true });
   writeFileSync(
     join(dir, `${tabId.replace(/[^A-Za-z0-9_.-]/g, "_")}.json`),
     JSON.stringify({ pid, tabId, claimedAt: new Date().toISOString(), expiresAt }),

@@ -15,10 +15,10 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { runnerFor, selectBackend } from "../runtime/backend.ts";
 import { StateStore } from "../runtime/storage.ts";
 import { TaskManager } from "../runtime/task-manager.ts";
 import { Herdr, detectContext } from "../runtime/herdr.ts";
+import { paneBackendAvailable, runPaneChild } from "../runtime/pane-runner.ts";
 
 const root = join("/tmp", `sigma-resume-${randomUUID().slice(0, 8)}`);
 const workspace = realpathSync(join(import.meta.dirname, ".."));
@@ -27,9 +27,9 @@ mkdirSync(join(root, "state", "pi-sigma"), { recursive: true });
 const parentSessionPath = join(root, "parent.jsonl");
 writeFileSync(parentSessionPath, "{}\n", "utf8");
 
-const choice = selectBackend();
-if (choice.backend !== "pane") {
-  console.error(`FAIL: backend is ${choice.backend} (${choice.reason})`);
+const gate = paneBackendAvailable();
+if (!gate.available) {
+  console.error(`FAIL: no usable herdr environment (${gate.reason})`);
   process.exit(1);
 }
 const manager = new TaskManager({
@@ -37,7 +37,7 @@ const manager = new TaskManager({
   parentCwd: workspace,
   sessionDir: join(root, "sessions"),
   store: new StateStore(root),
-  runChild: runnerFor("pane"),
+  runChild: runPaneChild,
 });
 const signal = new AbortController().signal;
 const options = { allowedReadRoots: ["/tmp"], allowedWriteRoots: [] };

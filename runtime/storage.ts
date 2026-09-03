@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { canonicalExistingAncestor, ensureDirectoryWithoutSymlinks, safeTempRoot } from "./path-policy.ts";
-import type { AttemptRecord, PersistedState, TaskRecord } from "./types.ts";
+import { CHILD_FAILURE_KINDS, type AttemptRecord, type ChildFailureKind, type PersistedState, type TaskRecord } from "./types.ts";
 import { SIGMA_VERSION } from "./types.ts";
 
 const EMPTY_STATE: PersistedState = { version: SIGMA_VERSION, tasks: {} };
@@ -57,10 +57,12 @@ export class StateStore {
       return {
         version: SIGMA_VERSION,
         tasks: Object.fromEntries(
-          Object.entries(parsed.tasks).filter((entry): entry is [string, TaskRecord] => {
-            const value = entry[1];
-            return Boolean(value && typeof value === "object" && typeof value.taskId === "string");
-          }),
+          Object.entries(parsed.tasks)
+            .filter((entry): entry is [string, TaskRecord] => {
+              const value = entry[1];
+              return Boolean(value && typeof value === "object" && typeof value.taskId === "string");
+            })
+            .map(([taskId, task]) => [taskId, normalizeLoadedTask(task)] as const),
         ),
       };
     } catch {
@@ -97,6 +99,39 @@ export class StateStore {
 
 function cloneState(state: PersistedState): PersistedState {
   return JSON.parse(JSON.stringify(state)) as PersistedState;
+}
+
+/**
+ * Tolerant parse of legacy ledger records (decided when the rpc backend was
+ * removed): the failure taxonomy shrank, and an old ledger must load instead
+ * of surfacing a failure kind nothing can produce any more. The rpc runner's
+ * `idle_timeout` was the same 124-exit timeout semantics as `wall_timeout`, so
+ * it maps there; anything else unrecognized is simply dropped — the attempt
+ * keeps its error text and retryable flag, which is what the report surfaces.
+ */
+const LEGACY_FAILURE_KIND_MAP: Record<string, ChildFailureKind | undefined> = {
+  idle_timeout: "wall_timeout",
+};
+
+function normalizeFailureKind(value: unknown): ChildFailureKind | undefined {
+  if (typeof value !== "string") return undefined;
+  if ((CHILD_FAILURE_KINDS as readonly string[]).includes(value)) return value as ChildFailureKind;
+  return LEGACY_FAILURE_KIND_MAP[value];
+}
+
+function normalizeLoadedTask(task: TaskRecord): TaskRecord {
+  if (!Array.isArray(task.attempts)) return task;
+  let changed = false;
+  const attempts = task.attempts.map((attempt) => {
+    const normalized = normalizeFailureKind(attempt.failureKind);
+    if (normalized === attempt.failureKind) return attempt;
+    changed = true;
+    const copy = { ...attempt } as AttemptRecord;
+    if (normalized) copy.failureKind = normalized;
+    else delete copy.failureKind;
+    return copy;
+  });
+  return changed ? { ...task, attempts } : task;
 }
 
 export function writeTextAtomically(filePath: string, content: string): void {
@@ -217,7 +252,6 @@ function taskForDisk(task: TaskRecord): TaskRecord {
   const copy = JSON.parse(JSON.stringify(task)) as TaskRecord;
   delete copy.finalReport;
   delete copy.partialReport;
-  delete copy.liveOutput;
   copy.attempts = (Array.isArray(copy.attempts) ? copy.attempts : []).map((attempt) => {
     const attemptCopy = { ...attempt } as AttemptRecord;
     delete attemptCopy.report;

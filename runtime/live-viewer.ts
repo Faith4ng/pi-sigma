@@ -9,9 +9,7 @@ import {
 import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { findTaskById, isActiveTask, resolveLiveJump } from "./live-policy.ts";
-import { mergeTranscriptWithLiveOutput } from "./live-output.ts";
-import { focusChildTab, openSessionTab } from "./pane-runner.ts";
-import { findSessionFile } from "./runner.ts";
+import { findSessionFile, focusChildTab, openSessionTab } from "./pane-runner.ts";
 import type { TaskManager } from "./task-manager.ts";
 import { MAX_REVIVES, type TaskRecord, type TaskStatus } from "./types.ts";
 
@@ -521,25 +519,21 @@ export class SigmaLiveViewer implements Component, Focusable {
   private renderTranscriptContent(task: TaskRecord | undefined, width: number): string[] {
     if (!task) return ["Task record disappeared; press Esc to return."];
     const path = taskSessionPath(task, this.sessionDir);
-    if (!path && !task.liveOutput?.text) {
+    if (!path) {
       return [
         "Child process is starting; native session file is not visible yet.",
         `Current phase: ${task.currentPhase ?? "unknown"}`,
         "This view will refresh automatically.",
       ];
     }
-    if (this.transcript.length === 0 && !task.liveOutput?.text) {
+    if (this.transcript.length === 0) {
       return [
         "Native session file is open; waiting for the first persisted message.",
         `Session: ${path}`,
         `Current phase: ${task.currentPhase ?? "unknown"}`,
       ];
     }
-    return mergeTranscriptWithLiveOutput(this.transcript, task.liveOutput).flatMap((line) => {
-      if (!line.startsWith("child-live ")) return [line];
-      const body = line.slice("child-live ".length);
-      return wrapText(body, Math.max(1, width - 9)).map((wrapped) => `child-live ${wrapped}`);
-    });
+    return this.transcript;
   }
 
   private styleTranscriptLine(line: string): string {
@@ -547,7 +541,6 @@ export class SigmaLiveViewer implements Component, Focusable {
     const kind = separator > 0 ? line.slice(0, separator) : line;
     const body = separator > 0 ? line.slice(separator + 1) : "";
     if (kind === "child") return this.theme.fg("accent", `◆ CHILD  ${body}`);
-    if (kind === "child-live") return this.theme.fg("accent", `◆ CHILD  ${body}`);
     if (kind === "tool") return this.theme.fg("muted", `↳ TOOL   ${body}`);
     if (kind === "tool-result") return this.theme.fg("muted", `← RESULT ${body}`);
     if (kind === "system") return this.theme.fg("dim", `• SYSTEM ${body}`);
@@ -569,7 +562,6 @@ export async function openLiveViewer(
   ctx: ExtensionCommandContext,
   manager: TaskManager,
   taskId?: string,
-  options: { preferTab?: boolean } = {},
 ): Promise<void> {
   const tasks = sortedTasks(manager.list());
   if (tasks.length === 0) {
@@ -580,9 +572,9 @@ export async function openLiveViewer(
     ctx.ui.notify(`Pi Sigma task not found: ${taskId}`, "warning");
     return;
   }
-  // Pane backend: the child *is* a real pi TUI in its own tab, so the best
-  // viewer is that tab. When several children are alive the choice stays with
-  // the user — the list below doubles as a tab switcher instead of guessing.
+  // The child *is* a real pi TUI in its own herdr tab, so the best viewer is
+  // that tab. When several children are alive the choice stays with the user —
+  // the list below doubles as a tab switcher instead of guessing.
   const jumpToTab = async (target: TaskRecord): Promise<{ ok: boolean; label?: string; reason?: string }> => {
     const focused = focusChildTab(target);
     if (focused.ok) {
@@ -609,24 +601,22 @@ export async function openLiveViewer(
     return { ok: false, reason: reopened.reason ?? "cannot reopen the tab" };
   };
 
-  if (options.preferTab) {
-    // `alive` is not decoration: the branch below reports *why* there is no
-    // single target (several children vs none). Dropping it made `/live` throw
-    // `alive is not defined` for every case except exactly one active child —
-    // which is also why it passed unnoticed: the 1-child path returns early.
-    const { target: solo, alive } = resolveLiveJump(tasks, taskId);
-    if (solo) {
-      const jumped = await jumpToTab(solo);
-      if (jumped.ok) return;
-      ctx.ui.notify(`Cannot reach that child's tab (${jumped.reason}); showing the transcript here.`, "info");
-    } else {
-      ctx.ui.notify(
-        alive.length > 1
-          ? `${alive.length} Pi Sigma children are running \u2014 pick which one to jump to.`
-          : "No child is running \u2014 pick one to reopen its tab.",
-        "info",
-      );
-    }
+  // `alive` is not decoration: the branch below reports *why* there is no
+  // single target (several children vs none). Dropping it made `/live` throw
+  // `alive is not defined` for every case except exactly one active child —
+  // which is also why it passed unnoticed: the 1-child path returns early.
+  const { target: solo, alive } = resolveLiveJump(tasks, taskId);
+  if (solo) {
+    const jumped = await jumpToTab(solo);
+    if (jumped.ok) return;
+    ctx.ui.notify(`Cannot reach that child's tab (${jumped.reason}); showing the transcript here.`, "info");
+  } else {
+    ctx.ui.notify(
+      alive.length > 1
+        ? `${alive.length} Pi Sigma children are running \u2014 pick which one to jump to.`
+        : "No child is running \u2014 pick one to reopen its tab.",
+      "info",
+    );
   }
 
   if (!ctx.hasUI || ctx.mode !== "tui") {
@@ -642,8 +632,8 @@ export async function openLiveViewer(
     tui,
     done,
     taskId,
-    onJumpToTab: options.preferTab ? jumpToTab : undefined,
-    chooser: options.preferTab === true,
+    onJumpToTab: jumpToTab,
+    chooser: true,
   }), {
     overlay: true,
     overlayOptions: { width: "96%", maxHeight: "85%" },

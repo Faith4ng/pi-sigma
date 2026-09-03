@@ -7,10 +7,9 @@ import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { runnerFor, selectBackend } from "../runtime/backend.ts";
 import { StateStore } from "../runtime/storage.ts";
 import { Herdr, detectContext } from "../runtime/herdr.ts";
-import { paneRunTarget } from "../runtime/pane-runner.ts";
+import { paneBackendAvailable, runPaneChild } from "../runtime/pane-runner.ts";
 import { TaskManager } from "../runtime/task-manager.ts";
 
 process.env.PI_SIGMA_CLI_ENTRY ??= realpathSync(execFileSync("which", ["pi"], { encoding: "utf8" }).trim());
@@ -23,10 +22,10 @@ mkdirSync(sessionDir, { recursive: true });
 mkdirSync(join(root, "state", "pi-sigma"), { recursive: true });
 writeFileSync(parentSessionPath, "{}\n", "utf8");
 
-const choice = selectBackend();
-console.log(`[backend] ${choice.backend} — ${choice.reason}`);
-if (choice.backend !== "pane") {
-  console.error("this verification requires the pane backend");
+const gate = paneBackendAvailable();
+console.log(`[backend] pane — ${gate.reason ?? "available"}`);
+if (!gate.available) {
+  console.error("this verification requires the pane backend (a herdr environment)");
   process.exit(1);
 }
 
@@ -35,7 +34,7 @@ const manager = new TaskManager({
   parentCwd: workspace,
   sessionDir,
   store: new StateStore(root),
-  runChild: runnerFor("pane"),
+  runChild: runPaneChild,
 });
 const signal = new AbortController().signal;
 
