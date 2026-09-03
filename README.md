@@ -1,98 +1,153 @@
-# pi-sigma-enhancements
+# pi-sigma —— pi 的子代理编排扩展
 
-升级 pi-sigma extension 的 subagent 派发与交互能力：去百家之长，按自身架构消化重组，不绑定任何单一参考实现。
+把 `subagent` 委派变成日常可用的工具：每个孩子（child）在**自己的 herdr tab 里跑一个真实 pi 会话**，
+你能看、能插话、能续跑；结果以折叠卡回到父会话；孩子卡在"等真人"时会主动提醒你。
 
-- 待办清单：[TODO.md](./TODO.md)（设计文档已删，考古见文末说明）
-- Runtime source：[`runtime/`](./runtime/)
-- Pi bootstrap source：[`bootstrap/pi-sigma.ts`](./bootstrap/pi-sigma.ts)
-- Live runtime：`~/.pi/agent/extensions/pi-sigma-runtime`（指向本仓库 `runtime/` 的 symlink）
-- 参考实现：[alvinunreal/oh-my-opencode-slim](https://github.com/alvinunreal/oh-my-opencode-slim)（`src/agents/orchestrator.ts`、`src/hooks/task-session-manager/`、`docs/background-orchestration.md`）
+- 待办、实测约束、已知风险：[TODO.md](./TODO.md)（**设计文档已删**，一切以代码与 TODO 为准）
+- Runtime 源码：[`runtime/`](./runtime/) ｜ 入口源码：[`bootstrap/pi-sigma.ts`](./bootstrap/pi-sigma.ts)
+- 生效位置：`~/.pi/agent/extensions/pi-sigma-runtime`（指向本仓库 `runtime/` 的 symlink）
 
-## 借鉴来源
-
-各取所长，均已在实现中落地或留有代码注释引用：
-
-- [alvinunreal/oh-my-opencode-slim](https://github.com/alvinunreal/oh-my-opencode-slim)（omo-slim）
-  — 编排骨架的最初蓝本：orchestrator 与 task-session-manager 的派发/会话管理思路，
-  以及背景编排的交互模型（`docs/background-orchestration.md`）
-- hazat/pi-extension、amosblomqvist 的 pi-extension subagents
-  — 子代理生命周期的对照实现（activity/status/session/subagent-done 分层、
-  `agents/*.md` 角色档案的形态，后者是 TODO 中 H3 的参照）
-- tmux-pilot 与 libtmux 的自动化惯例
-  — pane 就绪判定：生命周期状态 + "回到可接受输入的 prompt"双条件、永远带硬超时
-  —— "Timing is a guess; a marker is a fact"（见 `runtime/pane-runner.ts` 注释）
-- herdr（本地 CLI）— pane/tab 基础设施本身：真实 TUI tab、
-  agent 状态上报、notify 与事件订阅（`runtime/herdr.ts`）
-- pi 官方 extension API 的边界即约束：session 生命周期、stale-ctx 语义、无内置 subagent ——
-  见各 timer/push 处注释（P0 修复 `8787834` 即源于此）
-
-## 状态
-
-Phase 1、Phase 2、Phase 3 已实现：
-
-工具面为 **3 个**：
-
-- **`subagent`** — 派发（默认 fire-and-forget，报告自动以 steer 唤醒父回合）；`wait: true` 保留同步语义；
-  `resume: <taskId>` 续跑 preserved child session（E6 / failed / cancelled / orphaned，权限不变，上限 3 次）
-- **`subagent_status`** — Job Board / 单任务 / `includeReport` 取报告 / `waitFor` 阻塞等多个孩子（超时不杀任务）；
-  经此读走报告会同时抑制该任务的自动推送，避免重复灌入上下文
-- **`subagent_message`** — 向活动 child 发送带 transcript-visible ack 的 follow-up
-
-**唯一后端是 pane（herdr）**：child 以真实 pi 会话跑在自己的 herdr tab 里。没有 herdr 环境时
-不提供 subagent 派发——`subagent` 直接返回清晰拒绝（“subagent dispatch requires a herdr
-environment”），不再有 headless rpc 自动 fallback（rpc 后端已彻底删除）。
-
-保留能力：terminal report 持久化对账、permission-aware duplicate guard 与 `allowDuplicate`、attempt-local
-历史报告与 follow-up / revive lineage、child 任务拒绝与失败重派纪律（内嵌 promptGuidelines）。
-- attempt-local 历史报告、follow-up / revive lineage 持久化
-- child 任务拒绝指令和失败重派纪律（内嵌于工具 promptGuidelines）
-- `/tasks` 展示未对账、follow-up、revived 与 REUSABLE 标记
-- **`/live`（pane 后端）** 优先把 herdr 焦点切到 child 的真实 pi tab；tab 已被回收时按 session 重开只读 `↺` tab；两者都不适用才回落到只读 transcript overlay。多个孩子活跃时进 chooser（Enter / 1-9 跳 tab，`t` 面板内读 transcript）
-
-编排能力完全内嵌于工具面，不再依赖外部 orchestrator SKILL（已移除，备份于 /tmp）。
-
-## 安装与验证
+## 30 秒上手
 
 ```bash
-npm run install:runtime
-npm test
-npm run verify:runtime
+npm run install:runtime     # 把 runtime/ 以 symlink 接入 ~/.pi/agent/extensions
+npm test                    # 202 项单测 + typecheck，不调模型
 ```
 
-真实 pane 集成验证（需 herdr 环境，会调用当前配置的 provider，产生模型用量）：
+然后在当前 pi 会话里执行 `/reload`（改 `runtime/` 只需 `/reload`；改入口要重跑安装）。
+验证它真的活着：`npm run probe:pane`（**会真调模型**，约 1 分钟，20 项检查）。
 
-```bash
-npm run verify:pane:resume  # resume 续跑同一 transcript，恰好一次投递（D17）
-npm run verify:pane:manager  # TaskManager 驱动 pane 后端：duplicate guard、lamp、parent link
-npm run probe:stalled  # stalled 只报不杀：真 child、真 supervision tick、注入小预算
-npm run probe:pane  # pane runner 全量 20 项检查
-npm run probe:agent-state  # child 状态上报（herdr lamp）探针
-```
+## 你会用到的工具与命令
 
-`install:runtime` 不会删除已有 runtime；如目标不是正确 symlink，会先移动到 `/tmp` 备份。
-安装或修改 runtime 后，在当前 Pi 会话执行 `/reload`。
+所有编排能力都在上面这张表里，**不依赖任何外部 orchestrator skill**（原来那个已移除，只在 `/tmp` 留了备份）。
 
-**部署形态（有意为之）**：`install:runtime` 把本仓库的 `runtime/` 以 **symlink** 接入
-`~/.pi/agent/extensions/pi-sigma-runtime`；入口文件 `pi-sigma.ts` 则是仓库 `bootstrap/pi-sigma.ts` 的
-**副本**（`cp` + `cmp` 校验）。因此：日常改 `runtime/` → `/reload` 即生效；改入口必须改仓库源
-再重跑安装；**移动或重命名本仓库会断链**，需在新位置重跑 `npm run install:runtime`。
+| 名称 | 干什么 | 一句话用法 |
+|---|---|---|
+| `subagent` | 派发孩子。默认**发射后不管**，它settled 时报告自动以 steer 唤醒父回合 | `wait: true` 同步等；`resume: <taskId>` 续跑同一个会话 |
+| `subagent_status` | 看 Job Board、看单任务、`includeReport` 取报告、`waitFor` 等多个孩子 | 经此读走的报告**不再重复推送**（不灌两遍上下文）；等待超时不杀任务 |
+| `subagent_message` | 给还在跑的孩子补一句指令或更正 | 孩子会把这条 follow-up 记进 lineage，并在 transcript 里可见 ack |
+| `/tasks` | Job Board：活跃/排队/未对账、follow-up、revive 次数、可续跑标记 | |
+| `/live` | 把 herdr 焦点切到孩子的真实 tab；tab 已回收则按 session 重开只读 `↺` tab；都不适用才回落只读 overlay | 多个孩子在跑时进 chooser：`↑/↓` 选、Enter/1-9 跳 tab、`t` 看 transcript、`r` 刷新、Esc 关（提示串在 `runtime/live-viewer.ts:344`） |
+| `/session-info` | 看当前会话与父子关系 | |
 
-**折叠卡行数可调**：`PI_SIGMA_CARD_LINES`（默认 5，限定 1-20）控制折叠态卡片显示多少行报告；
-展开态（ctrl+o）始终给完整报告，所以这个参数只调节“免按 ctrl+o 能看多远”。
+`resume` 有上限（3 次），且**沿用原任务的权限根**；`model` 可覆盖，用于"原 provider 挂了/配额耗尽"时换模型继续。
 
-**H5：孩子等真人时会告谉你**。孩子扩展 `runtime/child/blocked-bridge.ts` 监听 pi 的
-`ui_prompt_start` / `ui_prompt_end`（对话框真的挂着才会触发），由**孩子自己**往 herdr 写
-`state_labels.blocked`（格式 `sigma:permission …` / `sigma:prompt …`）；父侧与 agent 状态机
-**正交**地读标签（不依赖 `agent_status=blocked`，原因见 `TODO.md` 的“herdr 线上事实”），效果是：
-Job Board 显示 `awaiting input`、tab 标题加 `⏸`、桌面通知**首次立即 + 每 5 分钟重复、上限 6 次**后静默。
-父侧**只有取消权**：批准必须真人进 tab（`/live`），回答只能靠
-`herdr agent send-keys <pane> enter`（`agent prompt` 在 blocked 时会被 herdr 拒）。
+### 三种角色，工具边界写在档案里
+
+角色档案在 [`runtime/agents/`](./runtime/agents/)（`explorer.md` / `librarian.md` / `fixer.md`），
+frontmatter 的 `tools` 是**唯一真相源**——它同时决定 `--tools` 和 `PI_SIGMA_ALLOWED_TOOLS`，两处同源由测试钉住。
+
+| 角色 | 工具 | 说明 |
+|---|---|---|
+| `explorer` | `read, grep, find, ls` | **没有 bash**，只能读 |
+| `librarian` | `read, grep, find, ls, web_search, web_fetch, sigma_web_search, sigma_web_fetch` | 联网调研（`sigma_*` 是本仓库包过的版本） |
+| `fixer` | `read, grep, find, ls, edit, write, run` | `run` 是受限执行器（见 `runtime/child/exec-policy.ts`），不是任意 shell |
+
+档案里出现未知工具名会**拒绝派发**，不会静默放宽边界。工具名集合由 `runtime/types.ts:15-21` 钉住，
+profile 只能从这个集合里挑（`KNOWN_TOOLS`，`runtime/role-profile.ts:56,132-137`）——**profile 加不了
+`bash`**，那需要改代码。
+
+### 并发与重试上限（`runtime/types.ts:2-4`）
+
+- 同时最多 **3** 个活跃孩子，多余的排队（`task-manager.ts:1110`）
+- 可重试类失败**自动**重派，最多 3 次尝试（`MAX_ATTEMPTS`）；手动 `resume` 不叠加自动重试（只跑一次）
+- 手动 `resume`（revive）上限 3 次（`MAX_REVIVES`）
+
+## 后端前提：只有 pane（herdr）
+
+`subagent` 只在 herdr 环境里工作。**没有 herdr 就直接拒绝**（返回 `subagent dispatch requires a
+herdr environment`），不会偷偷降级——headless rpc 后端已彻底删除，因为"看不见孩子在干什么"的
+子代理没有价值。
+
+## 孩子等真人的时候会发生什么
+
+pi 里只有扩展自己的对话框（`ctx.ui.select/confirm/input/editor/custom`）会真的挂住等人——内置工具
+越界一律返回错误、不弹框。所以本扩展的处理是：
+
+1. **孩子自己**往 herdr 写一个等待标签（`runtime/child/blocked-bridge.ts`，随 pi 的
+   `ui_prompt_start/end` 生灭）
+2. 父侧**独立于 agent 状态机**读这个标签：Job Board 显示 `awaiting input`、孩子 tab 标题加 `⏸`、
+   桌面通知**首次立即 + 每 5 分钟一次、上限 6 次**后静默（等待态一直留在板上）
+3. **父侧只有取消权，没有批准权**。要放行必须你本人进 tab 操作；程序化提交在这种时刻会被 herdr 拒
+   （`agent prompt` → `agent_blocked`），只能 `herdr agent send-keys <pane> enter`
+
+为什么不直接用 herdr 的 `blocked` 状态：实测释放它时 4 次有 3 次会插入一个 `done`，而 `done` 对
+supervisor 是终止信号——那等于"你刚答完话，任务就被判死"。完整实测记录见 TODO 的
+「herdr 线上事实」一节，**改这块之前先读它**。
+
+## 配置
+
+### 行为调节（父侧，随时可改，改完 `/reload`）
 
 | 环境变量 | 默认 | 作用 |
 |---|---|---|
-| `PI_SIGMA_BLOCKED_LABEL_TTL_MS` | 120000 | 等待标签存活时长；**也是退休机制**（herdr 不吃显式清除）与陈旧 `⏸` 的上界 |
-| `PI_SIGMA_BLOCKED_LABEL_REFRESH_MS` | 30000 | 对话框挂着时的续期间隔，必远小于 TTL |
-| `PI_SIGMA_BLOCKED_REPEAT_MS` | 300000 | 重复通知间隔 |
-| `PI_SIGMA_BLOCKED_NOTIFY_LIMIT` | 6 | 单次等待的通知上限，过后只留在板上不再告谉 |
+| `PI_SIGMA_CARD_LINES` | `5`（限 1-20） | 折叠结果卡显示几行报告；展开态（ctrl+o）始终给完整报告 |
+| `PI_SIGMA_DONE_GRACE_MS` | `30000` | herdr 在孩子还在产出时插 `done` 的宽限期；`0` 退回旧行为（当场判 `missing_report`） |
+| `PI_SIGMA_STALLED_MS` | `180000` | 多久无活动算 stalled（**只报不杀**） |
+| `PI_SIGMA_STALLED_TICK_MS` | `5000` | stalled 巡检节拍 |
+| `PI_SIGMA_STALLED_PUSH` | 开 | `=0` 完全关闭 stalled 推送（标记仍留在板上） |
+| `PI_SIGMA_STALLED_PUSH_LIMIT` | `2` | 同一次 silence 最多推送几次 |
+| `PI_SIGMA_TAB_TTL_MS` | `300000` | 孩子结束后其 tab 的保留时长 |
+| `PI_SIGMA_REUSE_WINDOW_MINUTES` | `120` | 重复派发抑制窗口（同任务不静默重跑） |
+| `PI_SIGMA_REUSE_MAX_PER_ROLE` | `2` | 窗口内同角色可保留的任务数 |
+| `PI_SIGMA_BLOCKED_REPEAT_MS` | `300000` | 等待提醒的重复间隔 |
+| `PI_SIGMA_BLOCKED_NOTIFY_LIMIT` | `6` | 单次等待的通知上限，过后只留在板上 |
+| `PI_SIGMA_BLOCKED_LABEL_TTL_MS` | `120000` | 等待标签存活时长；因为 herdr 不吃显式清除，**它同时是陈旧 `⏸` 的上界** |
+| `PI_SIGMA_BLOCKED_LABEL_REFRESH_MS` | `30000` | 对话框挂着时的续期间隔，必须远小于 TTL |
+| `PI_SIGMA_BLOCKED_BRIDGE` | 开 | `=0` 关掉子侧等待上报（只影响标签与通知，不影响对话框本身） |
 
-子侧可用 `PI_SIGMA_BLOCKED_BRIDGE=0` 关掉整个上报（仅影响标签与通知，不影响对话框本身）。
+### 部署相关（一般不用碰）
+
+| 环境变量 | 默认 | 作用 |
+|---|---|---|
+| `PI_SIGMA_PI_BIN` | `pi` | 孩子用哪个 pi 可执行文件 |
+| `PI_SIGMA_PANE_LAUNCH` | `run` | `run` = 直接跑本轮 prompt；`start`/`agent` = 起会话后再投递（与父链接、`resume` 不兼容） |
+
+`PI_SIGMA_CHILD` / `PI_SIGMA_ROLE` / `PI_SIGMA_TASK_ID` / `PI_SIGMA_WORKSPACE_ROOT` /
+`PI_SIGMA_ALLOWED_*` / `PI_SIGMA_BLOCKED_READ_ROOTS` / `PI_SIGMA_SCRATCH_ROOT` 等是**父子之间的协议变量**，
+由 `childEnv()` 注入；手设不会提高权限（守卫只认自己算出来的根）。
+
+## 部署形态（有意为之，别踩）
+
+`npm run install:runtime` 把本仓库 `runtime/` 以 **symlink** 接入
+`~/.pi/agent/extensions/pi-sigma-runtime`；入口 `pi-sigma.ts` 是 `bootstrap/pi-sigma.ts` 的**副本**
+（`cp` + `cmp` 校验）。因此：
+
+- 改 `runtime/` → `/reload` 即生效
+- 改入口 → 必须改仓库源并重跑安装
+- **移动或重命名本仓库会断链** → 在新位置重跑 `npm run install:runtime`
+- 安装器不删已有 runtime；若目标不是正确的 symlink，会先移到 `/tmp` 备份
+
+## 验证
+
+不调模型（可随时跑）：
+
+```bash
+npm test                          # typecheck + 单测
+npm run verify:runtime            # 部署链路校验（symlink / 入口一致性）
+```
+
+调真模型、真开 pane（会花用量，逐条按需跑）：
+
+```bash
+npm run probe:pane                # pane runner 全量 20 项（就绪判定、投递、steer、取消、清扫）
+npm run probe:stalled             # 7 项：stalled 只报不杀
+npm run probe:blocked             # 23 项：等待标签 / 通知预算 / ⏸ / 谁能写标签
+npm run probe:agent-state         # 孩子状态上报（herdr lamp）
+npm run verify:pane:resume        # resume 续跑同一 transcript，恰好一次投递
+npm run verify:pane:manager       # TaskManager 驱动 pane：duplicate guard、lamp、父子链接
+```
+
+## 借鉴来源
+
+编排骨架与交互模型的出处，均已落地并在代码注释中引用：
+
+- [alvinunreal/oh-my-opencode-slim](https://github.com/alvinunreal/oh-my-opencode-slim)（omo-slim）
+  — orchestrator / task-session-manager 的派发与会话管理思路，背景编排交互模型
+- hazat/pi-extension、amos Blomqvist 的 pi-extension subagents — 子代理生命周期分层
+  （activity / status / session / done）与 `agents/*.md` 角色档案形态
+- tmux-pilot、libtmux 的自动化惯例 — pane 就绪的双条件判定与"永远带硬超时"
+  （*Timing is a guess; a marker is a fact*，见 `runtime/pane-runner.ts`）
+- herdr（本地 CLI）— pane / tab / agent 状态 / notify / 事件订阅，本项目的唯一后端
+- pi 官方 extension API 的边界即约束 — session 生命周期、stale-ctx 语义、**没有内置 subagent**
+  （P0 修复 `8787834` 即源于此）
