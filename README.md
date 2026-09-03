@@ -71,3 +71,7 @@ npm run probe:agent-state  # child 状态上报（herdr lamp）探针
 
 `install:runtime` 不会删除已有 runtime；如目标不是正确 symlink，会先移动到 `/tmp` 备份。
 安装或修改 runtime 后，在当前 Pi 会话执行 `/reload`。
+
+**部署形态（symlink，有意为之）**：`install:runtime` 把本仓库的 `runtime/` 与入口文件 symlink 进
+`~/.pi/agent/extensions/`。日常改 `runtime/` → `/reload` 即生效；**移动或重命名本仓库会断链**，
+需在新位置重跑 `npm run install:runtime`。

@@ -28,9 +28,8 @@ Job Board（去重 + notify 注入 + 静默降级）。
 
 ## 部署
 
-8. **自包含矛盾**：入口注释（`~/.pi/agent/extensions/pi-sigma.ts:4-5`）声称 runtime "installed beside this
-   entrypoint" 且不依赖开发仓库，实际 `pi-sigma-runtime` 是指向本仓库的 symlink。
-   决策：改为真安装（copy + 安装脚本），或改注释承认 symlink 部署并写清前提。
+- 决策已定（symlink 承认派）：`install:runtime` 维护双 symlink，入口注释与 README 均已写清前提
+  （改 `runtime/` → `/reload` 生效；移动仓库需重跑 `install:runtime`）。
 
 ## 历史文档
 
