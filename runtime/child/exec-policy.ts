@@ -196,6 +196,50 @@ function checkHerdr(args: readonly string[]): ExecDecision {
 }
 
 /**
+ * The idle-run wrapper (`idle-run <idle> [<max>] -- cmd ...`).
+ *
+ * It exists so a long command gets *idle* semantics instead of the harness's
+ * wall-clock kill, and my own briefs tell children to use it — so the policy has
+ * to know about it, or it blocks the one tool it just mandated. But `idle-run`
+ * ends in `setsid "$@"`: it execs **anything** you put after `--`. Allowing it by
+ * name would make the whole allowlist decorative (`idle-run 5 5 -- rm -rf ~`).
+ *
+ * So the policy is *transparent* to the wrapper instead of permitting it: the
+ * shape is checked, and the wrapped command is re-validated by the same rules.
+ * Matching is on the resolved absolute path (it is not on `PATH`, so a bare
+ * `idle-run` cannot reach a different file), and nesting is refused — one layer
+ * keeps the recursion honest and stops `idle-run -- idle-run -- …` shenanigans.
+ */
+const IDLE_RUN_PATH = resolve(process.env.PI_SIGMA_IDLE_RUN ?? "/home/oyxl/Tools/scripts/idle-run");
+
+function isIdleRun(program: string): boolean {
+  if (program.length === 0 || program.startsWith("-")) return false;
+  return resolve(program) === IDLE_RUN_PATH;
+}
+
+function positiveInt(value: string | undefined): boolean {
+  return value !== undefined && /^[1-9][0-9]*$/.test(value);
+}
+
+function checkIdleRun(args: readonly string[], context: ExecPolicyContext): ExecDecision {
+  const rest = [...args];
+  if (!positiveInt(rest.shift())) {
+    return deny("idle-run: <idle-seconds> must be a positive integer", "idle-run");
+  }
+  if (positiveInt(rest[0])) rest.shift(); // optional <max-seconds>
+  if (rest.shift() !== "--") {
+    return deny("idle-run: expected `--` before the wrapped command", "idle-run");
+  }
+  const inner = rest;
+  if (inner.length === 0) return deny("idle-run: no command after `--`", "idle-run");
+  if (isIdleRun(inner[0] as string)) {
+    return deny("idle-run: nesting the wrapper is not allowed", "idle-run");
+  }
+  // The real check: whatever is inside must pass on its own merits.
+  return validateExecRequest(inner, context);
+}
+
+/**
  * Validate a requested command. Pure and dependency-free on purpose: the
  * judgment must stay assertable without the pi runtime.
  */
@@ -212,6 +256,7 @@ export function validateExecRequest(
     if (FORBIDDEN_ARG_PATTERN.test(arg)) return deny("nul byte in argument");
   }
   const [program, ...args] = command as [string, ...string[]];
+  if (isIdleRun(program)) return checkIdleRun(args, context);
   if (!ALLOWED_PROGRAMS.has(program)) {
     return deny(
       `"${program}" is not allowed. Allowed: npm (test/probe/verify scripts), node (scripts/*.ts), git (read-only), herdr (read + child-tab cleanup).`,

@@ -75,6 +75,29 @@ test("metacharacters are literal arguments, not syntax", () => {
   assert.deepEqual([...withPipe.argv!], ["node", "scripts/a.ts", "--filter=x|y"]);
 });
 
+const IDLE_RUN = "/home/oyxl/Tools/scripts/idle-run";
+
+test("idle-run is transparent to the policy, not a hole in it", () => {
+  const reason = (cmd: string[]) => validateExecRequest(cmd, ctx).reason ?? "";
+  // Permitted only because what is inside is permitted on its own merits.
+  assert.equal(validateExecRequest([IDLE_RUN, "60", "780", "--", "npm", "run", "probe:pane"], ctx).ok, true);
+  assert.equal(validateExecRequest([IDLE_RUN, "60", "--", "git", "status"], ctx).ok, true);
+  // The bypass this design exists to stop: idle-run ends in `setsid "$@"`.
+  assert.match(reason([IDLE_RUN, "60", "780", "--", "rm", "-rf", "/tmp/x"]), /"rm" is not allowed/);
+  assert.match(reason([IDLE_RUN, "60", "780", "--", "node", "-e", "process.exit(1)"]), /shell in disguise/);
+  assert.match(reason([IDLE_RUN, "60", "780", "--", "bash", "-c", "echo hi"]), /"bash" is not allowed/);
+  // Malformed shapes are refused rather than guessed at.
+  assert.match(reason([IDLE_RUN, "soon", "--", "npm", "test"]), /positive integer/);
+  assert.match(reason([IDLE_RUN, "60", "npm", "test"]), /expected `--`/);
+  assert.match(reason([IDLE_RUN, "60", "780", "--"]), /no command after/);
+  assert.match(reason([IDLE_RUN, "60", "--", IDLE_RUN, "60", "--", "npm", "test"]), /nesting/);
+  // Matching is on the resolved path: another file with the same name is still an
+  // unknown program, so the wrapper cannot be adopted by renaming something.
+  assert.match(reason(["/tmp/idle-run", "60", "--", "npm", "test"]), /is not allowed/);
+  // And `..` segments cannot dress a different file up as the wrapper.
+  assert.equal(validateExecRequest(["/tmp/../home/oyxl/Tools/scripts/idle-run", "60", "--", "npm", "test"], ctx).ok, true);
+});
+
 test("scripts must live under the workspace scripts root", () => {
   assert.equal(isWorkspaceScript("scripts/x.ts", cwd), true);
   assert.equal(isWorkspaceScript(`${cwd}/scripts/nested/x.ts`, cwd), true);
