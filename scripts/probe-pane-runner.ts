@@ -10,6 +10,7 @@
  */
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { Herdr, detectContext, toAgentName } from "../runtime/herdr.ts";
 import { paneBackendAvailable, runPaneChild } from "../runtime/pane-runner.ts";
 import type { ChildFollowUpResult, ChildFollowUpSender, ChildRunOptions, ChildRunResult } from "../runtime/types.ts";
@@ -35,6 +36,7 @@ function baseOptions(overrides: Partial<ChildRunOptions>): {
   const controller = new AbortController();
   const options: ChildRunOptions = {
     role: "explorer",
+    taskId: randomUUID(),
     prompt: "",
     name: "sigma pane probe",
     cwd: "/tmp",
@@ -56,12 +58,12 @@ function baseOptions(overrides: Partial<ChildRunOptions>): {
  * `pane run` mode we never register a name, herdr auto-detects the agent and
  * picks its own, so `herdr.get(name)` finds nothing and the tabs leaked (measured
  * 3 leftovers). The tab label is stable across both modes — the runner always
- * ends it with the 4-char run id — so match on that and close through the CLI
+ * ends it with the 4-char task id — so match on that and close through the CLI
  * (this script's Herdr handle does not own the tab; the runner's does, and
  * closing the tab is what terminates pi anyway).
  */
-async function reclaim(name: string, runId = ""): Promise<void> {
-  const short = runId.slice(0, 4);
+async function reclaim(name: string, taskId = ""): Promise<void> {
+  const short = taskId.slice(0, 4);
   const byLabel = herdr
     .listTabs()
     .find((tab) => /^(σ|✓|↺)/.test(String(tab.label ?? "")) && (!short || String(tab.label).endsWith(short)));
@@ -169,7 +171,7 @@ async function main(): Promise<void> {
   const { options: shortOptions } = baseOptions({
     prompt: "只回复一行：PANE-OK 后跟一个 1-10 的整数。不要使用任何工具。",
   });
-  const shortName = toAgentName(shortOptions.role, shortOptions.sessionId.slice(0, 8));
+  const shortName = toAgentName(shortOptions.role, shortOptions.taskId.slice(0, 8));
   let startedPid: number | undefined;
   let startedPath: string | undefined;
   const phases: string[] = [];
@@ -195,7 +197,7 @@ async function main(): Promise<void> {
     phases.some((p) => /stable prompt|prompt not stable yet/.test(p)),
     phases.filter((p) => /prompt/.test(p)).join(" | ") || "no readiness phase emitted",
   );
-  await reclaim(shortName, shortOptions.sessionId);
+  await reclaim(shortName, shortOptions.taskId);
 
   // ── 3. live steer, acked through the child transcript
   let sender: ChildFollowUpSender | undefined;
@@ -206,7 +208,7 @@ async function main(): Promise<void> {
       sender = fn;
     },
   });
-  const steerName = toAgentName(steerOptions.role, steerOptions.sessionId.slice(0, 8));
+  const steerName = toAgentName(steerOptions.role, steerOptions.taskId.slice(0, 8));
   const steerRun = runPaneChild(steerOptions);
   const senderSeen = await waitFor(() => Boolean(sender), 45_000, "follow-up channel");
   check("follow-up channel registered", senderSeen.ok, senderSeen.detail);
@@ -228,21 +230,21 @@ async function main(): Promise<void> {
     steerResult.exitCode === 0 && !replayedFirstTurn,
     `${steerResult.report.length}B answer=${JSON.stringify(steerResult.report.slice(-40))}${/STEER-ACK/.test(steerResult.report) ? "" : " (token not echoed by the model)"}`,
   );
-  await reclaim(steerName, steerOptions.sessionId);
+  await reclaim(steerName, steerOptions.taskId);
 
   // ── 4. cancel a long-running child mid-turn
   const { options: longOptions, abort } = baseOptions({
     prompt: "从 1 开始逐行往下数，一直数到 5000 再停。不要使用任何工具，不要总结。",
     timeoutSeconds: 240,
   });
-  const longName = toAgentName(longOptions.role, longOptions.sessionId.slice(0, 8));
+  const longName = toAgentName(longOptions.role, longOptions.taskId.slice(0, 8));
   const run = runPaneChild(longOptions);
   await new Promise((resolve) => setTimeout(resolve, 14_000));
   abort();
   const longResult: ChildRunResult = await run;
   check("cancel returns cancelled", longResult.cancelled === true, `exit=${longResult.exitCode} kind=${longResult.failureKind ?? "-"} partial=${longResult.report.length}B`);
   check("cancel keeps transcript", Boolean(longResult.sessionPath && existsSync(longResult.sessionPath)), longResult.sessionPath ?? "none");
-  await reclaim(longName, longOptions.sessionId);
+  await reclaim(longName, longOptions.taskId);
 
   const mine = new Set([shortName, steerName, longName]);
   const leftovers = herdr.listAgents().filter((agent) => mine.has(agent.name ?? ""));

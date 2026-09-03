@@ -437,7 +437,7 @@ export function childEnv(options: ChildRunOptions): Record<string, string> {
     PI_SIGMA_CHILD: "1",
     PI_SIGMA_BACKEND: "pane",
     PI_SIGMA_ROLE: options.role,
-    PI_SIGMA_TASK_ID: options.sessionId,
+    PI_SIGMA_TASK_ID: options.taskId,
     PI_SIGMA_WORKSPACE_ROOT: options.workspaceRoot ?? "",
     PI_SIGMA_SCRATCH_ROOT: options.scratchRoot ?? "",
     PI_SIGMA_ALLOWED_READ_ROOTS: jsonEnv(options.allowedReadRoots),
@@ -461,9 +461,14 @@ export function childEnv(options: ChildRunOptions): Record<string, string> {
 }
 
 /**
- * The herdr handle for one child *run*. `runId` is the attempt id, not the
- * session id: a resumed task keeps its session to continue the transcript, but
- * it must not reuse the agent name of a run whose tab is still retained (D16).
+ * Tab identity for one child *task*. `paneRunTarget` derives the label and the
+ * herdr agent name from the **task id** (the Job Board id), not the session id
+ * or the attempt id: the taskId is stable across revive and automatic-sibling
+ * attempts, so one task has exactly one tab identity, and the tab, the Job
+ * Board, `subagent_status` and the pushed reports all show the same prefix.
+ * A resumed task keeps its session (and transcript continuity, D16/D17) but
+ * re-uses its tab identity — the previous attempt's tab was renamed/retired
+ * by teardown before the next attempt spawns.
  */
 /**
  * Create the child transcript up front, already carrying `parentSession`.
@@ -499,25 +504,23 @@ export function writeChildSessionHeader(params: {
   return { path, wrote: true };
 }
 
-export function paneRunTarget(role: ChildRunOptions["role"], runId: string): { agentName: string; label: string } {
+export function paneRunTarget(role: ChildRunOptions["role"], taskId: string): { agentName: string; label: string } {
   return {
-    agentName: toAgentName(role, runId.slice(0, 8)),
-    label: toPaneLabel(role, runId.slice(0, 4)),
+    agentName: toAgentName(role, taskId.slice(0, 8)),
+    label: toPaneLabel(role, taskId.slice(0, 4)),
   };
 }
 
 /**
  * Focus the child's real herdr tab (pane backend). The tab is fully
- * reconstructable from (role, sessionId) — no stored handle is needed, so this
+ * reconstructable from (role, taskId) — no stored handle is needed, so this
  * also works after a `/reload` wiped the in-process ownership registry.
  */
 export function focusChildTab(task: TaskRecord): { ok: boolean; label?: string; reason?: string } {
   const herdr = new Herdr(detectContext());
   if (!herdr.available) return { ok: false, reason: "not running inside herdr" };
-  const attempt = task.attempts?.[task.attempts.length - 1];
-  const runId = attempt?.attemptId ?? attempt?.sessionId;
-  if (!runId) return { ok: false, reason: "child has no attempt id yet" };
-  const { label } = paneRunTarget(task.role, runId);
+  if (!task.taskId) return { ok: false, reason: "child has no task id yet" };
+  const { label } = paneRunTarget(task.role, task.taskId);
   const tab = herdr.findTabByLabel(label);
   if (!tab) return { ok: false, reason: `no tab labelled ${label}`, label };
   // Claim only for the duration of this call: the fence exists to stop us from
@@ -769,9 +772,8 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   }
   const childOptions: ChildRunOptions = { ...options, sessionLaunchPath };
 
-  const runId = options.attemptId ?? options.sessionId;
-  const shortId = runId.slice(0, 4);
-  const { agentName, label } = paneRunTarget(options.role, runId);
+  const taskId = options.taskId;
+  const { agentName, label } = paneRunTarget(options.role, taskId);
   // Every herdr call after the child is up addresses the *pane*, not a name:
   // `pane run` lets herdr auto-detect the agent, and it picks its own name.
   // Herdr documents that "targets accept unique agent names and pane ids that
@@ -810,7 +812,7 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   const teardown = (mark: string, releaseNow = false) => {
     if (!paneId || !tabId) return;
     try {
-      herdr.renamePane(paneId, toPaneLabel(options.role, shortId, mark));
+      herdr.renamePane(paneId, toPaneLabel(options.role, taskId.slice(0, 4), mark));
     } catch (error: any) {
       note(`rename failed: ${error?.message ?? error}`);
     }

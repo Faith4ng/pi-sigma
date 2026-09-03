@@ -68,8 +68,8 @@ test("everything the probe types at a child is free of shell syntax", () => {
 });
 
 test("only this run's own tab can ever be reclaimed", () => {
-  const own = { role: "explorer", runId: "abcd-0000-1111-2222", tabId: "wA:t99" };
-  assert.deepEqual(ownTabLabels("explorer", own.runId), [
+  const own = { role: "explorer", taskId: "abcd-0000-1111-2222", tabId: "wA:t99" };
+  assert.deepEqual(ownTabLabels("explorer", own.taskId), [
     "\u03c3 explorer\u00b7abcd",
     "\u2713 explorer\u00b7abcd",
     "! explorer\u00b7abcd",

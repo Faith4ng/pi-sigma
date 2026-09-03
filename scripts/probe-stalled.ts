@@ -102,17 +102,17 @@ export function shellSyntaxIn(text: string): string[] {
  * reported, `!` when the runner gave up. Exact match, never a prefix scan — a
  * prefix scan is how another parent's child gets closed (D15/D20a lesson).
  */
-export function ownTabLabels(role: string, runId: string): string[] {
-  const short = runId.slice(0, 4);
+export function ownTabLabels(role: string, taskId: string): string[] {
+  const short = taskId.slice(0, 4);
   return ["\u03c3", "\u2713", "!"].map((mark) => `${mark} ${role}\u00b7${short}`);
 }
 
 /** Is this tab ours to close? */
 export function isOwnChildTab(
   tab: { label?: unknown; tab_id?: unknown },
-  own: { role: string; runId: string; tabId: string },
+  own: { role: string; taskId: string; tabId: string },
 ): boolean {
-  return ownTabLabels(own.role, own.runId).includes(String(tab.label ?? "")) && String(tab.tab_id ?? "") === own.tabId;
+  return ownTabLabels(own.role, own.taskId).includes(String(tab.label ?? "")) && String(tab.tab_id ?? "") === own.tabId;
 }
 
 /** How the marker actually got cured. */
@@ -315,7 +315,7 @@ async function main(): Promise<void> {
   await waitFor(() => Boolean(task.attempts.at(-1)?.attemptId), 15_000, "attempt id assigned");
   const attempt = task.attempts.at(-1);
   const sessionId = attempt?.sessionId ?? "";
-  const expectedLabels = ownTabLabels("explorer", attempt?.attemptId ?? taskId);
+  const expectedLabels = ownTabLabels("explorer", taskId);
 
   // The abort controller TaskManager hands the runner. Reaching a private field
   // is deliberate: "the stalled path never pulled this trigger" is the whole
@@ -495,7 +495,7 @@ async function main(): Promise<void> {
   const stillStalledAfterSettle = settledTask?.stalled === true;
 
   console.log(`[tabs] herdr tab list before reclaim: ${rawTabList()}`);
-  closedTabs = reclaimOwnTab(herdr, { role: "explorer", runId: attempt?.attemptId ?? taskId, tabId: ownTab?.tab_id ?? "" });
+  closedTabs = reclaimOwnTab(herdr, { role: "explorer", taskId, tabId: ownTab?.tab_id ?? "" });
   const tabsNow = herdr.listTabs().map((tab) => `${tab.tab_id}=${tab.label}`);
   const leftovers = tabsNow.filter((entry) => /^[\u03c3\u2713\u21ba]/.test(entry.split("=").slice(1).join("=")));
   // A foreign tab can legitimately vanish (its own parent finished it on a TTL).
@@ -543,13 +543,13 @@ async function main(): Promise<void> {
 }
 
 /** Close exactly one tab: the one this run created and recorded. */
-function reclaimOwnTab(herdr: Herdr, own: { role: string; runId: string; tabId: string }): string[] {
+function reclaimOwnTab(herdr: Herdr, own: { role: string; taskId: string; tabId: string }): string[] {
   const tabId = own.tabId;
-  const expectedLabels = ownTabLabels(own.role, own.runId);
+  const expectedLabels = ownTabLabels(own.role, own.taskId);
   if (!tabId) return [];
   const closed: string[] = [];
   const tabs = herdr.listTabs();
-  // `isOwnChildTab` needs BOTH the exact label of this run's attempt id and the
+  // `isOwnChildTab` needs BOTH the exact label of this run's task id and the
   // exact tab id we recorded. No prefix scan, no "all σ tabs", no sweep.
   const mine = tabs.filter((tab) => isOwnChildTab(tab, own));
   if (!mine.length) {

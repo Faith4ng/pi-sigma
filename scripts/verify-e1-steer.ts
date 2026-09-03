@@ -38,6 +38,7 @@ const resultPromise = runPiChild({
   parentSessionPath,
   sessionDir,
   sessionId: crypto.randomUUID(),
+  taskId: crypto.randomUUID(),
   model: configuredModel,
   allowedReadRoots: [workspace, "/tmp", scratchRoot],
   workspaceRoot: workspace,

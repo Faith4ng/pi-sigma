@@ -370,6 +370,14 @@ export interface ChildRunOptions {
    * `sessionId` is deliberately preserved across attempts to continue the
    * transcript (DESIGN-v2 §15 D16). */
   attemptId?: string;
+  /**
+   * Stable task identity (the Job Board id). Pane tab labels and herdr agent
+   * names derive from it, so the tab, the Job Board, `subagent_status` and the
+   * pushed reports all show the same prefix. Unlike `attemptId` it does NOT
+   * change across revive/automatic-sibling boundaries: one task, one tab
+   * identity.
+   */
+  taskId: string;
   /** Existing transcript to continue (`pi --session <path>`); never `--session-id`. */
   resumeSessionPath?: string;
   /** Transcript path the child is launched with, pre-created by the runner (D21). */

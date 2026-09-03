@@ -1088,6 +1088,7 @@ export class TaskManager {
 
       const result = await (this.options.runChild ?? runPiChild)({
         role: task.role,
+        taskId: task.taskId,
         prompt: task.prompt,
         name: childName,
         cwd: task.parentCwd,

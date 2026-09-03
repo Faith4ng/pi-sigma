@@ -12,6 +12,7 @@ import type { ChildRunOptions } from "../runtime/types.ts";
 
 const base = {
   role: "explorer",
+  taskId: "1f0e7b8c-2d3a-4e5f-9a0b-1c2d3e4f5a6b",
   sessionId: "85c8b9c2-7809-4038-bcf1-eaa7b507563f",
   sessionDir: "/tmp/sessions",
   name: "explorer: 只回复一行 PONG，别用工具",

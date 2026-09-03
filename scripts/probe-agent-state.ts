@@ -38,8 +38,8 @@ const herdrBin = process.env.HERDR_BIN_PATH || "herdr";
 const context = detectContext();
 const workspaceId = context.workspaceId ?? "";
 const role = "explorer" as const;
-const attemptId = randomUUID();
-const { agentName, label } = paneRunTarget(role, attemptId);
+const taskId = randomUUID();
+const { agentName, label } = paneRunTarget(role, taskId);
 
 /** Raw `herdr tab list`, `result` unwrapped. Nothing in this probe trusts the
  * runtime's own decoding, because that decoding is part of what is being tested. */
@@ -127,7 +127,8 @@ const running = runPaneChild({
   parentSessionPath,
   sessionDir,
   sessionId: randomUUID(),
-  attemptId,
+  taskId,
+  attemptId: taskId,
   scratchRoot,
   allowedReadRoots: [workspace, scratchRoot],
   allowedWriteRoots: [],

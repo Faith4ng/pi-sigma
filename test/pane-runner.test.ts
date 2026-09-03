@@ -69,12 +69,12 @@ test("multiple text blocks are joined", () => {
 
 // The tab handle is never stored anywhere; `/live` reconstructs it from these
 // two fields, so the label format is a contract, not a cosmetic choice.
-test("a child tab is addressable from role + sessionId alone", () => {
-  const sid = "8ee75e3f-bb97-4146-873c-317693ad6645";
-  const target = paneRunTarget("explorer", sid);
+test("a child tab is addressable from role + taskId alone", () => {
+  const taskId = "8ee75e3f-bb97-4146-873c-317693ad6645";
+  const target = paneRunTarget("explorer", taskId);
   assert.equal(target.label, "\u03c3 explorer\u00b78ee7");
   assert.ok(target.agentName.includes("explorer"));
-  assert.ok(target.agentName.includes(sid.slice(0, 8)));
+  assert.ok(target.agentName.includes(taskId.slice(0, 8)));
 });
 
 // D17: both backends must hand the child the *same* thing. The resume
@@ -110,6 +110,7 @@ test("a fresh child names a new session, a resumed child continues the file (D16
     sessionId: "016c70c0-ce03-4adc-bbff-69756c5edec5",
     sessionDir: "/tmp/pi-sigma-unit-sessions",
     attemptId: "d977bc19-dc25-454b-bd63-d530f911448a",
+    taskId: "7f3c9d2a-b1e4-4c86-9a20-5d6e7f8a9b0c",
     timeoutSeconds: 60,
     idleTimeoutSeconds: 60,
     signal: new AbortController().signal,
@@ -219,7 +220,7 @@ test("focusChildTab degrades to a reason, never a throw", () => {
 
   const unstarted = focusChildTab({ role: "explorer", attempts: [] } as never);
   assert.equal(unstarted.ok, false);
-  assert.match(unstarted.reason ?? "", /attempt id/);
+  assert.match(unstarted.reason ?? "", /task id/);
 });
 
 // `/live` must not guess when there is more than one obvious child (live-policy.ts,
@@ -260,22 +261,31 @@ test("/live on a finished board offers the picker, not a guess", async () => {
   assert.equal(done.chooser, true);
 });
 
-// D16: a resumed attempt keeps the session id (transcript continuity) but must
-// not reuse the agent name of a run whose tab is still retained.
-test("run identity is per attempt, while the transcript stays per session", () => {
+// Tab identity unification: the label and agent name derive from the **task
+// id** (the Job Board id), which is stable across revive and automatic-sibling
+// attempts — one task, one tab identity, aligned with every report. The
+// session id stays per-transcript and is no longer part of the tab identity
+// (this replaces the old per-attempt rule of D16).
+test("tab identity is per task: stable across attempts, distinct across tasks", () => {
   const sid = "016c70c0-ce03-4adc-bbff-69756c5edec5";
-  const attemptOne = "d977bc19-dc25-454b-bd63-d530f911448a";
-  const attemptTwo = "9e01e26d-b7d6-4942-8d31-38cfe55308b8";
-  const a = paneRunTarget("explorer", attemptOne);
-  const b = paneRunTarget("explorer", attemptTwo);
-  assert.notEqual(a.agentName, b.agentName);
-  assert.notEqual(a.label, b.label);
-  // focusChildTab resolves the newest attempt, so it follows the live run.
+  const taskOne = "d977bc19-dc25-454b-bd63-d530f911448a";
+  const taskTwo = "9e01e26d-b7d6-4942-8d31-38cfe55308b8";
+  const attemptOne = "44d0a8c6-1f2e-4a3b-8c5d-6e7f8a9b0c1d";
+  const attemptTwo = "77b3e2f9-0a1b-4c8d-9e2f-3a4b5c6d7e8f";
+  const a1 = paneRunTarget("explorer", taskOne);
+  const a2 = paneRunTarget("explorer", taskOne);
+  assert.equal(a1.agentName, a2.agentName, "same task keeps its agent name across attempts");
+  assert.equal(a1.label, a2.label, "same task keeps its label across attempts");
+  const b = paneRunTarget("explorer", taskTwo);
+  assert.notEqual(a1.agentName, b.agentName);
+  assert.notEqual(a1.label, b.label);
+  // focusChildTab resolves by taskId, so it follows the task, not the attempt.
   const focus = focusChildTab({
     role: "explorer",
+    taskId: taskOne,
     attempts: [{ attemptId: attemptOne, sessionId: sid }, { attemptId: attemptTwo, sessionId: sid }],
   } as never);
-  assert.equal(focus.label, b.label);
+  assert.equal(focus.label, a1.label);
 });
 
 // D20a: a sweep run by one process used to destroy another parent's *retained*
