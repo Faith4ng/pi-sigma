@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, statSync, unlinkSync, readdirSync } from "node:fs";
+import { existsSync, statSync, unlinkSync } from "node:fs";
 import { kill } from "node:process";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { readTextIfExists, writeTextAtomically, StateStore } from "./storage.ts";
 import {
   SIGMA_SCRATCH_TTL_MS,
