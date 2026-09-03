@@ -16,6 +16,9 @@ H3 角色档案已落地：`runtime/agents/<role>.md`（frontmatter `tools:` + �
 （`subagentDispatchBlocker()`，`runtime/pane-runner.ts`），不再有 headless rpc 自动 fallback；
 `idle_timeout` 失败类别随之移除（旧台账由 `StateStore.load()` 宽容映射/丢弃），
 墙钟 `timeoutSeconds` 是唯一超时兜底。
+H2 结果卡已落地：`runtime/report-card.ts` 为纯数据模块（不 import pi/pi-tui，24 条单测），`runtime/main.ts` 给
+`sigma_result`/`sigma_stalled` 注册同一渲染器（折叠=一行头+摘要，ctrl+o 展开全文）；`content`/`details` 契约未动，
+渲染异常一律回落纯 `Text(content)`。常驻 widget（`ctx.ui.setWidget`）明确不做。
 P1 已清空：除上述两条，`resume` 忽略 `model` 覆盖也已收口——`ReviveRequest.model` 由 `revive()` 在非空且与
 `task.model` 不同时覆盖并 `persist`（未传即沿用旧模型，行为逐字不变），`main.ts` 透传 `params.model` 且
 providerBridge 按**生效模型**捕获；provider/配额类错误（`looksLikeProviderQuotaError`，不新增失败类别）在
@@ -58,13 +61,13 @@ role + 客观文本 + 权限根，model 不参与指纹，所以覆盖既不扰�
 
 ## P3 — 功能增量（按需，非欠债）
 
-5. **H2 结果卡渲染**：终态/stalled 推送目前是纯文本 content（`runtime/main.ts:203-210`）；
-   pi 支持 `registerMessageRenderer`，可做结构化结果卡。附带决策：是否要常驻 widget（`ctx.ui.setWidget`）。
-6. **H5 blocked 路由**：权限类 blocked 挂起等真人 + 桌面通知重复提醒，父侧只有取消权、无批准权
+5. **H5 blocked 路由**：权限类 blocked 挂起等真人 + 桌面通知重复提醒，父侧只有取消权、无批准权
    （地基 D18 已通：`herdr-agent-state` 的 blocked 上报；`CHILD_FAILURE_KINDS` 尚无 `permission_blocked`，`runtime/types.ts:35-45`）。
 
 ## 未验证（环境依赖，遇到再验，不主动排期）
 
+- H2-V：卡片在真人 TUI 的**折叠/展开两态观感**（缩进、背景、是否仍淹没屏幕）无法在测试中验证
+  （测试不导入 pi-tui），需主会话 `/reload` 后实收一条推送并按 ctrl+o 看。
 - V6b：第三方扩展自弹 dialog 如何归类为 `sigma:permission`（需 sigma-child 包 `ctx.ui`）
 - V4b：herdr socket 断线重连与事件丢失窗口（只测过 150s 健康窗口）
 - V11：报告长度逼近 TUI 极限时 jsonl 是否仍完整

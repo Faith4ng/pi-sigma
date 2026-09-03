@@ -1,10 +1,20 @@
 import { Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Box, Text } from "@earendil-works/pi-tui";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { installAutoName } from "./auto-name.ts";
 import { createProviderBridge } from "./child/provider-bridge.ts";
 import { installSessionCompatibility, uninstallSessionCompatibility } from "./compatibility.ts";
+import {
+  RESULT_CUSTOM_TYPE,
+  STALLED_CUSTOM_TYPE,
+  cardLines,
+  contentText,
+  formatElapsedSeconds,
+  renderCard,
+} from "./report-card.ts";
+import { reportSuppressed } from "./timer-guard.ts";
 import {
   automaticReadRoots,
   canonicalExistingAncestor,
@@ -25,6 +35,66 @@ import { StateStore } from "./storage.ts";
 import { TaskManager, attemptDurationSeconds, isStalled, looksLikeProviderQuotaError, stalledForSeconds, stalledPhase } from "./task-manager.ts";
 import { ROLES, type SigmaRole, type TaskRecord } from "./types.ts";
 import type { ChildProviderBridge } from "./types.ts";
+
+/**
+ * H2: the terminal (`sigma_result`) and stalled (`sigma_stalled`) pushes render
+ * as a structured result card instead of a wall of prose.
+ *
+ * This is a display-layer hook only. pi keeps the custom message in the LLM
+ * context exactly as pushed — `content` and `details` are untouched here (see
+ * `runtime/report-card.ts` for why the derivation itself lives in a pure
+ * module) — and `registerMessageRenderer` only decides how the human sees it.
+ *
+ * Folding follows pi's own `expanded` state (ctrl+o): collapsed shows the
+ * one-line header plus a summary line, expanded adds the meta rows, the full
+ * report body and the transcript path.
+ *
+ * Degradation is total: `renderCard` never throws, and component construction
+ * is guarded here as well, because an exception escaping into pi's event
+ * dispatch would take the host session down for a purely cosmetic failure —
+ * the same rule `runtime/timer-guard.ts` and `deliverPiMessage` exist for. Any
+ * failure falls back to the plain `content` text, i.e. exactly what pi rendered
+ * before this feature.
+ *
+ * The renderer's parameter types are taken from pi's own `registerMessageRenderer`
+ * signature rather than re-declared here: `MessageRenderer<unknown>` hands the
+ * callback its real `CustomMessage` / render-options / theme types, so a pi
+ * version that renames a field fails the typecheck instead of quietly rendering
+ * something wrong at the user. Every value read off the message is still
+ * validated in `runtime/report-card.ts`, which treats `content` and `details`
+ * as untrusted input.
+ */
+type PiMessageRenderer = Parameters<ExtensionAPI["registerMessageRenderer"]>[1];
+
+const renderSigmaCardMessage: PiMessageRenderer = (message, options, theme) => {
+  try {
+    const render = renderCard({
+      customType: message.customType,
+      content: message.content,
+      details: message.details,
+      expanded: options.expanded === true,
+    });
+    const lines = render.mode === "card" ? cardLines(render.card, render.expanded) : [{ tone: "plain" as const, text: render.text }];
+    const configured = options.outputPad;
+    const pad = typeof configured === "number" && Number.isFinite(configured) ? Math.max(0, Math.floor(configured)) : 0;
+    const box = new Box(pad, 0, (text: string) => theme.bg("customMessageBg", text));
+    for (const line of lines) {
+      box.addChild(new Text(line.tone === "plain" ? line.text : theme.fg(line.tone, line.text)));
+    }
+    return box;
+  } catch (error) {
+    reportSuppressed("result card renderer", error);
+    try {
+      // Degradation: the message's own text, unadorned — what pi showed before
+      // the card existed. `renderCard` is total, so reaching pi with an
+      // exception is not an option this guard covers alone.
+      return new Text(contentText(message.content));
+    } catch {
+      // Nothing usable: `undefined` lets pi fall back to its default rendering.
+      return undefined;
+    }
+  }
+};
 
 interface SpawnParams {
   role: SigmaRole;
@@ -74,6 +144,11 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
   if (process.env.PI_SIGMA_CHILD === "1") return;
 
   installAutoName(pi);
+
+  // H2: both pushes share one card renderer; the custom type selects the family
+  // inside `renderCard`, so an unknown type still degrades to plain text.
+  pi.registerMessageRenderer(RESULT_CUSTOM_TYPE, renderSigmaCardMessage);
+  pi.registerMessageRenderer(STALLED_CUSTOM_TYPE, renderSigmaCardMessage);
 
   const runtimes = new Map<string, RuntimeEntry>();
   /**
@@ -170,7 +245,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         }
         deliverPiMessage(
           {
-            customType: "sigma_stalled",
+            customType: STALLED_CUSTOM_TYPE,
             content:
               `Pi Sigma ${task.role} ${task.taskId} is reporting no activity for ${info.idleSeconds}s `
               + `(idle threshold ${info.thresholdSeconds}s). It is still running and has NOT been cancelled.\n\n`
@@ -198,9 +273,6 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
     runtimes.set(key, entry);
     return entry;
   };
-
-  const formatElapsedSeconds = (value: number | undefined): string =>
-    value === undefined ? "" : value < 60 ? `${value}s` : `${Math.floor(value / 60)}m${String(value % 60).padStart(2, "0")}s`;
 
   /**
    * Push a terminal report back into the parent session (DESIGN-v2 §0 decision 6).
@@ -261,7 +333,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
           : "";
         deliverPiMessage(
           {
-            customType: "sigma_result",
+            customType: RESULT_CUSTOM_TYPE,
             content: `${head}\n\n${result.report || task.error || "(no report)"}${followUp}`,
             display: true,
             details: {

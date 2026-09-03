@@ -1,0 +1,450 @@
+/**
+ * H2: the data half of the terminal/stalled *result card*.
+ *
+ * `runtime/main.ts` pushes two custom messages back into the parent session —
+ * `sigma_result` (a child settled) and `sigma_stalled` (a live child went
+ * quiet). Until now both rendered as their raw `content` text, i.e. a wall of
+ * prose whose most important facts (who, which task, what outcome, how long)
+ * were buried in the first line.
+ *
+ * pi's `registerMessageRenderer` is a *display-layer* hook: the custom message
+ * still enters the LLM context through `content`, and `details` is handed over
+ * verbatim. So this module only re-lays-out what is already there:
+ *
+ *   - `content` is NOT changed by anything here (it is the model's copy);
+ *   - `details` is NOT changed (push-notify, dedupe and `subagent_status`
+ *     reconciliation read it);
+ *   - every fact shown on the card is derived from those two inputs, and every
+ *     derivation is total — a missing, malformed or unexpected field degrades
+ *     to plain text instead of throwing.
+ *
+ * The file deliberately imports nothing from `pi` or `pi-tui` (the same rule as
+ * `runtime/live-policy.ts`): `node --test` does not type-strip-import those
+ * packages here, and the repo's typecheck only tolerates the unresolved-pi-
+ * module error at the entry points that actually load them. Keeping the logic
+ * pure is what makes the card unit-testable; `main.ts` keeps a thin renderer
+ * that turns the lines produced here into TUI components.
+ */
+
+/** The two custom types pushed by `runtime/main.ts`. */
+export const RESULT_CUSTOM_TYPE = "sigma_result";
+export const STALLED_CUSTOM_TYPE = "sigma_stalled";
+
+/** Keys accepted by `theme.fg(...)`; `"plain"` means "no colour at all". */
+export type CardTone = "accent" | "warning" | "success" | "muted" | "dim" | "plain";
+
+/** Which family this card belongs to. */
+export type CardKind = "result" | "stalled";
+
+/** The fields `main.ts` puts in `details` for the two pushes. All optional: an
+ * older record or a hand-made message must still render. */
+export interface ReportCardDetails {
+  taskId?: string;
+  role?: string;
+  status?: string;
+  stalled?: boolean;
+  idleSeconds?: number;
+  thresholdSeconds?: number;
+  sessionPath?: string;
+  parentSessionPath?: string;
+  elapsedSeconds?: number;
+  error?: string;
+  [key: string]: unknown;
+}
+
+export interface ReportCard {
+  kind: CardKind;
+  /** Colour of the one-line header. */
+  tone: CardTone;
+  /** `✓ fixer · d41d8cd9 · completed (4m03s)` — always exactly one line. */
+  header: string;
+  /** First-line digest of the report (or, for a stall, of the observation). */
+  summary: string;
+  /** Supporting `label: value` rows, shown when expanded. */
+  metaLines: string[];
+  /** The report / observation body, split into lines, shown when expanded. */
+  bodyLines: string[];
+  /** Transcript path when it is knowable, shown when expanded. */
+  transcriptPath?: string;
+  /** Folding hint, shown when expanded. */
+  hint: string;
+}
+
+export interface CardLine {
+  text: string;
+  tone: CardTone;
+}
+
+/**
+ * The renderer's whole decision, computed without touching the TUI: either a
+ * card (folded to header+summary, or expanded) or plain text. Plain text is
+ * both the unknown-type case and the degradation case, so the thin wrapper in
+ * `main.ts` has exactly two branches to get right.
+ */
+export type CardRender =
+  | { mode: "card"; expanded: boolean; card: ReportCard }
+  | { mode: "text"; text: string };
+
+export interface CardInput {
+  customType: unknown;
+  /** The message `content` — a string or pi's content-block array. */
+  content: unknown;
+  details: unknown;
+  expanded: boolean;
+}
+
+const SUMMARY_MAX_CHARS = 100;
+const TASK_ID_DISPLAY_LENGTH = 8;
+/**
+ * Cap on the expanded body. A child report is arbitrary prose and can run to
+ * thousands of lines; the card is a display surface, and pi has no documented
+ * behaviour for a renderer that chokes. The full text always remains available
+ * to the model (it is the message `content`) and on disk (transcript path).
+ */
+export const MAX_BODY_LINES = 400;
+const EXPAND_HINT = "ctrl+o: expand / collapse";
+
+/** Bound the expanded body, saying so instead of silently cutting. */
+export function boundBody(lines: string[]): string[] {
+  if (lines.length <= MAX_BODY_LINES) return lines;
+  const hidden = lines.length - MAX_BODY_LINES;
+  return [
+    ...lines.slice(0, MAX_BODY_LINES),
+    `\u2026 ${hidden} more line(s) not shown \u2014 read the full report with subagent_status`,
+  ];
+}
+
+/**
+ * Wall-clock seconds as `45s` / `4m03s`. Moved here unchanged from
+ * `runtime/main.ts` so the card header and the pushed text format elapsed time
+ * identically — and so the formatting is unit-testable.
+ */
+export function formatElapsedSeconds(value: number | undefined): string {
+  return value === undefined
+    ? ""
+    : value < 60
+      ? `${value}s`
+      : `${Math.floor(value / 60)}m${String(value % 60).padStart(2, "0")}s`;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
+function asText(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function asCount(value: unknown): number | undefined {
+  const numeric = typeof value === "string" && value.trim() ? Number(value) : value;
+  if (typeof numeric !== "number" || !Number.isFinite(numeric) || numeric < 0) return undefined;
+  return Math.floor(numeric);
+}
+
+/**
+ * `content` in the shape the pushed message actually carries: a string today,
+ * pi's `{ type: "text", text }[]` block array in principle. Never throws.
+ */
+export function contentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (content === null || content === undefined) return "";
+  if (Array.isArray(content)) {
+    return content
+      .map((block) => asText(asRecord(block).text) ?? "")
+      .filter((block) => block.length > 0)
+      .join("\n\n");
+  }
+  return String(content);
+}
+
+/** Coerce `details` without trusting it: unknown shapes read as "no fields". */
+export function cardDetails(details: unknown): ReportCardDetails {
+  const raw = asRecord(details);
+  return {
+    taskId: asText(raw.taskId),
+    role: asText(raw.role),
+    status: asText(raw.status),
+    stalled: typeof raw.stalled === "boolean" ? raw.stalled : undefined,
+    idleSeconds: asCount(raw.idleSeconds),
+    thresholdSeconds: asCount(raw.thresholdSeconds),
+    sessionPath: asText(raw.sessionPath),
+    parentSessionPath: asText(raw.parentSessionPath),
+    elapsedSeconds: asCount(raw.elapsedSeconds),
+    error: asText(raw.error),
+  };
+}
+
+/**
+ * One-line summary: collapse whitespace/markdown noise, then hard-truncate with
+ * an ellipsis. The full text always stays available in the expanded card (and
+ * in the model's copy of `content`), so truncation here loses nothing.
+ */
+export function summarizeLine(value: string | undefined, maxChars = SUMMARY_MAX_CHARS): string {
+  const text = (value ?? "").replace(/\s+/g, " ").replace(/^#+\s*/, "").trim();
+  if (!text) return "";
+  const limit = Math.max(1, Math.floor(maxChars));
+  return text.length <= limit ? text : `${text.slice(0, limit - 1).trimEnd()}…`;
+}
+
+/** Status glyph. Unknown statuses fall back to the neutral marker. */
+export function statusIcon(status: string | undefined): string {
+  switch (status) {
+    case "completed": return "✓";
+    case "failed": return "✗";
+    case "cancelled": return "⊘";
+    case "orphaned": return "?";
+    default: return "◆";
+  }
+}
+
+/**
+ * Colour keys, kept as *keys* (not `theme.fg` calls) so this module has no TUI
+ * dependency and the distinction is testable.
+ *
+ * The two families must never read alike: a settled task is accent (with
+ * warning for the unhappy terminal statuses), a stall is warning — it is a
+ * prompt to look, not a failure, and its lines are dimmed so it recedes next
+ * to a real result.
+ */
+export function cardTone(kind: CardKind, status: string | undefined): CardTone {
+  if (kind === "stalled") return "warning";
+  return status === "failed" || status === "cancelled" || status === "orphaned" ? "warning" : "accent";
+}
+
+export function metaTone(kind: CardKind): CardTone {
+  return kind === "stalled" ? "dim" : "muted";
+}
+
+/** The leading pushed-head line (`Pi Sigma fixer <id> completed (4m03s).`) —
+ * redundant on a card that shows the same facts as its header. */
+function isPushHead(line: string): boolean {
+  return /^Pi Sigma\b/.test(line.trim());
+}
+
+function splitLines(text: string): string[] {
+  return text.split(/\r?\n/);
+}
+
+function firstMeaningfulLine(lines: string[], skip: (line: string) => boolean): string | undefined {
+  for (const line of lines) {
+    if (!line.trim() || skip(line)) continue;
+    return line.trim();
+  }
+  return undefined;
+}
+
+/** Section headings carry no information on their own (`# Conclusion`), so the
+ * folded summary prefers the first line that actually says something; a report
+ * that is *only* a heading still shows it. */
+/** Section labels are structure, not substance — see `summarySource`. */
+const SECTION_LABEL_MAX_CHARS = 48;
+/** Never wander more than this far into a report looking for content. */
+const MAX_SKIPPED_LEADING_LINES = 5;
+
+/**
+ * Is this line a section label the report contract asks for
+ * (`1. Conclusion`, `## 证据 / 来源`, `5. Next steps`) rather than a sentence?
+ *
+ * Measured on real pushes: a folded card that quotes `1. Conclusion` says
+ * nothing, because every child report opens with that label and the substance is
+ * on the next line. The guard against swallowing real content is threefold — the
+ * line must be short, and must not end like a sentence.
+ */
+export function isSectionLabel(line: string): boolean {
+  const bare = line.replace(/\*/g, "").trim();
+  if (/^#{1,6}\s/.test(bare)) return true;
+  if (!/^\d+[.)、]\s*\S/.test(bare)) return false;
+  if (bare.length > SECTION_LABEL_MAX_CHARS) return false;
+  const body = bare.replace(/^\d+[.)、]\s*/, "");
+  return !/[。！？!?.]$/.test(body);
+}
+
+/**
+ * One-line summary source: the first line that carries content. Bounded so a
+ * heading-only report still shows something instead of an empty card.
+ */
+function summarySource(lines: string[]): string | undefined {
+  let skipped = 0;
+  for (const line of lines) {
+    const text = line.trim();
+    if (!text) continue;
+    if (skipped < MAX_SKIPPED_LEADING_LINES && isSectionLabel(text)) {
+      skipped += 1;
+      continue;
+    }
+    return text;
+  }
+  // Every line was a label: fall back to the first non-empty line.
+  return firstMeaningfulLine(lines, () => false);
+}
+
+function extractTranscript(lines: string[]): { path?: string; rest: string[] } {
+  const rest: string[] = [];
+  let path: string | undefined;
+  for (const line of lines) {
+    const match = /^\s*Transcript:\s*(\S+)\s*$/i.exec(line);
+    if (match && !path) path = match[1];
+    else rest.push(line);
+  }
+  return { path, rest };
+}
+
+/** The phase a stalled child was last seen in — `content` carries it, the
+ * pushed `details` does not, and the contract must not change. */
+function extractStalledPhase(text: string): string | undefined {
+  const match = /Last phase before going quiet:\s*([^\n]+)/i.exec(text);
+  const phase = match?.[1]?.trim();
+  return phase && phase !== "unknown" ? phase : undefined;
+}
+
+function elapsedPart(seconds: number | undefined): string {
+  const formatted = formatElapsedSeconds(seconds);
+  return formatted ? ` (${formatted})` : "";
+}
+
+/**
+ * Build the terminal-result card. `content` supplies the report body (its
+ * pushed head line and trailing transcript line are folded into the card
+ * instead of being duplicated); `details` supplies the structured facts.
+ */
+export function buildResultCard(details: ReportCardDetails, text: string): ReportCard {
+  const all = splitLines(text);
+  const { path: transcriptFromContent, rest } = extractTranscript(all.filter((line) => !isPushHead(line)));
+  const status = details.status ?? "settled";
+  const header = [
+    `${statusIcon(status)} ${details.role ?? "child"}`,
+    details.taskId ? details.taskId.slice(0, TASK_ID_DISPLAY_LENGTH) : "unknown",
+    `${status}${elapsedPart(details.elapsedSeconds)}`,
+  ].join(" · ");
+
+  const metaLines: string[] = [];
+  if (details.elapsedSeconds !== undefined) metaLines.push(`wall time: ${formatElapsedSeconds(details.elapsedSeconds)}`);
+  if (details.error) metaLines.push(`error: ${summarizeLine(details.error, 160)}`);
+
+  return {
+    kind: "result",
+    tone: cardTone("result", details.status),
+    header,
+    summary: summarizeLine(summarySource(rest)) || "(no report)",
+    metaLines,
+    bodyLines: boundBody(rest),
+    transcriptPath: details.sessionPath ?? transcriptFromContent,
+    hint: EXPAND_HINT,
+  };
+}
+
+/**
+ * Build the stalled-observation card. The pushed text is: one headline, the
+ * last phase, then the "decide with this, not by guessing" guidance — the
+ * guidance is exactly what belongs in the expanded view, the headline in the
+ * folded one.
+ */
+export function buildStalledCard(details: ReportCardDetails, text: string): ReportCard {
+  const all = splitLines(text);
+  const phase = extractStalledPhase(text);
+  const header = [
+    `⚠ ${details.role ?? "child"}`,
+    details.taskId ? details.taskId.slice(0, TASK_ID_DISPLAY_LENGTH) : "unknown",
+    details.idleSeconds !== undefined
+      ? `stalled ${formatElapsedSeconds(details.idleSeconds)}${details.thresholdSeconds !== undefined ? ` > ${formatElapsedSeconds(details.thresholdSeconds)} idle` : ""}`
+      : "stalled",
+  ].join(" · ");
+
+  const metaLines: string[] = [];
+  if (phase) metaLines.push(`last phase: ${summarizeLine(phase, 160)}`);
+  if (details.status) metaLines.push(`task status: ${details.status} (running, not cancelled)`);
+  if (details.idleSeconds !== undefined && details.thresholdSeconds !== undefined) {
+    metaLines.push(`idle: ${details.idleSeconds}s · threshold: ${details.thresholdSeconds}s`);
+  }
+
+  // Drop the headline (it is the summary) and the phase line (it is a meta row).
+  const bodyLines = all.filter((line) => {
+    const trimmed = line.trim();
+    return trimmed
+      && !isPushHead(trimmed)
+      && !/^Last phase before going quiet:/i.test(trimmed);
+  });
+
+  return {
+    kind: "stalled",
+    tone: cardTone("stalled", details.status),
+    header,
+    summary: summarizeLine(firstMeaningfulLine(all, (line) => isSectionLabel(line.trim())
+      || /^Last phase before going quiet:/i.test(line.trim())))
+      || "No activity reported; the child is still running and was NOT cancelled.",
+    metaLines,
+    bodyLines: boundBody(bodyLines),
+    transcriptPath: details.sessionPath,
+    hint: EXPAND_HINT,
+  };
+}
+
+/** `undefined` when the custom type is not a Pi Sigma push. */
+export function buildCard(customType: unknown, details: ReportCardDetails, text: string): ReportCard | undefined {
+  if (customType === RESULT_CUSTOM_TYPE) return buildResultCard(details, text);
+  if (customType === STALLED_CUSTOM_TYPE) return buildStalledCard(details, text);
+  return undefined;
+}
+
+/** Folded view: header + summary, nothing else. Never a wall of text. */
+export function collapsedLines(card: ReportCard): CardLine[] {
+  const lines: CardLine[] = [{ text: card.header, tone: card.tone }];
+  if (card.summary) lines.push({ text: card.summary, tone: "plain" });
+  return lines;
+}
+
+/** Expanded view: header, summary, meta rows, the full body, transcript, hint. */
+export function expandedLines(card: ReportCard): CardLine[] {
+  const lines = collapsedLines(card);
+  const tone = metaTone(card.kind);
+  for (const meta of card.metaLines) lines.push({ text: meta, tone });
+  if (card.bodyLines.length > 0) {
+    lines.push({ text: "", tone: "plain" });
+    for (const body of card.bodyLines) lines.push({ text: body, tone: "plain" });
+  }
+  if (card.transcriptPath) lines.push({ text: `transcript: ${card.transcriptPath}`, tone });
+  lines.push({ text: card.hint, tone: "dim" });
+  return lines;
+}
+
+export function cardLines(card: ReportCard, expanded: boolean): CardLine[] {
+  return expanded ? expandedLines(card) : collapsedLines(card);
+}
+
+/**
+ * The one entry point `main.ts` uses. Total by construction: any throw — from
+ * parsing, from an unexpected `content` shape, from a `details` object that is
+ * not an object — collapses to `{ mode: "text" }`, which renders exactly what
+ * pi rendered before this feature existed. A display layer must never be able
+ * to break message delivery.
+ */
+export function renderCard(input: CardInput): CardRender {
+  let text = "";
+  try {
+    // Reading `content` is itself inside the guard: a message object with a
+    // throwing accessor must degrade, not escape into pi's event dispatch.
+    text = contentText(input.content);
+    const details = cardDetails(input.details);
+    const card = buildCard(input.customType, details, text);
+    if (!card) return { mode: "text", text };
+    return { mode: "card", expanded: input.expanded === true, card };
+  } catch {
+    return { mode: "text", text };
+  }
+}
+
+/**
+ * Fold the render decision into colored text lines. Kept here (rather than in
+ * `main.ts`) because it is the part with behaviour worth testing; `main.ts`
+ * only hands the resulting strings to pi-tui components and has its own
+ * try/catch around component construction.
+ */
+export function renderCardLines(input: CardInput): { tone: CardTone; text: string }[] {
+  const render = renderCard(input);
+  if (render.mode === "text") return [{ tone: "plain", text: render.text }];
+  return cardLines(render.card, render.expanded);
+}
