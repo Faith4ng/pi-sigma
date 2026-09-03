@@ -99,6 +99,69 @@ export function childClaimTtlMs(timeoutSeconds: number): number {
   return wall * 1000 + FINISHED_PANE_TTL_MS + CLAIM_GRACE_MS;
 }
 
+/** Default width of the V13 mid-run-`done` grace window. */
+export const DEFAULT_DONE_GRACE_MS = 30_000;
+
+/**
+ * Parse `PI_SIGMA_DONE_GRACE_MS`. `0` is a legal value — it restores the old
+ * behaviour exactly (a `done` without a report is terminal on the spot). Junk,
+ * negatives and NaN fall back to the default rather than propagating, so a typo
+ * can never produce an infinite or a `NaN` window (same shape as
+ * `blocked-policy.ts`'s `positiveNumber`, with 0 allowed on purpose).
+ */
+export function doneGraceMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.PI_SIGMA_DONE_GRACE_MS?.trim();
+  if (raw === undefined || raw === "") return DEFAULT_DONE_GRACE_MS;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : DEFAULT_DONE_GRACE_MS;
+}
+
+/** Monotonic milliseconds; immune to a wall-clock adjustment mid-window. Falls
+ * back to the wall clock only where no monotonic source exists at all. */
+export function monotonicMs(): number {
+  return typeof performance !== "undefined" && typeof performance.now === "function"
+    ? Math.round(performance.now())
+    : Date.now();
+}
+
+/** Per-run state of the mid-run-`done` grace window. `seenAtMs` is the monotonic
+ * timestamp of the **first** `done` that arrived without a final report. */
+export interface DoneWindow {
+  seenAtMs: number | null;
+  graceMs: number;
+  nowMs: () => number;
+}
+
+export function createDoneWindow(graceMs: number, nowMs: () => number = monotonicMs): DoneWindow {
+  return { seenAtMs: null, graceMs, nowMs };
+}
+
+export type DoneVerdict =
+  | { kind: "grace"; elapsedMs: number; remainingMs: number }
+  | { kind: "missing_report"; elapsedMs: number; reason: "disabled" | "pane_dead" | "grace_expired" };
+
+/**
+ * The bounded judgement for `done` without a final report (V13).
+ *
+ * herdr derives `done`; pi's reporter only sends `blocked|working|idle`
+ * (`~/.pi/agent/extensions/herdr-agent-state.ts::desiredState`), and a real
+ * measurement showed `done` published while the child was still streaming
+ * (`25s:done`, pane text still landing at 131.9s — TODO V13). So a `done` with no
+ * report is only terminal once one of these holds: the window ran out, the pane
+ * is not live, or the grace was switched off. Everything else keeps polling, with
+ * the wall clock as the final backstop.
+ *
+ * Opens the window on the first sighting so a caller can timestamp it once.
+ */
+export function doneVerdict(window: DoneWindow, paneLive: boolean): DoneVerdict {
+  if (window.graceMs <= 0) return { kind: "missing_report", elapsedMs: 0, reason: "disabled" };
+  if (window.seenAtMs === null) window.seenAtMs = window.nowMs();
+  const elapsedMs = Math.max(0, window.nowMs() - window.seenAtMs);
+  if (!paneLive) return { kind: "missing_report", elapsedMs, reason: "pane_dead" };
+  if (elapsedMs >= window.graceMs) return { kind: "missing_report", elapsedMs, reason: "grace_expired" };
+  return { kind: "grace", elapsedMs, remainingMs: window.graceMs - elapsedMs };
+}
+
 /** Tools a reopened view may use: browsing an old answer must not write. */
 const VIEW_ONLY_TOOLS = ["read", "grep", "find", "ls"];
 const FOLLOW_UP_ACK_TIMEOUT_MS = 20_000;
@@ -826,12 +889,31 @@ export function releaseTranscriptOwner(
   return { closed };
 }
 
+/**
+ * ⚠ TEST-ONLY injection seam. Production code never assigns it: while both slots
+ * are null `runPaneChild` is byte-for-byte the old path (real `Herdr` client,
+ * real `HerdrSocket`, real availability gate). The only caller is
+ * `test/done-grace.test.ts`.
+ *
+ * Why it exists: the terminal judgement lives *inline* in `runPaneChild` (the H5
+ * pins in `test/pane-runner.test.ts` say so: "no seam to drive it from a unit
+ * test"), and the V13 mid-run-`done` defect is only visible as a *sequence* of
+ * herdr statuses. The seam substitutes the two I/O sources — the herdr client and
+ * the event socket — never the judgement: the supervision loop, `settledTranscript()`
+ * and the post-loop fallback block are the shipped ones.
+ */
+export const __testOnly: {
+  herdrFactory: (() => Herdr) | null;
+  socketFactory: ((socketPath: string) => HerdrSocket) | null;
+} = { herdrFactory: null, socketFactory: null };
+
 export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunResult> {
   // The pane backend never idle-kills its child — a silent stretch is reported
   // through the stalled channel (report-only) and the only exits are /live -> x
   // or the wall timeout below, which is the sole timeout backstop.
   const startedAt = new Date().toISOString();
-  const herdr = new Herdr();
+  // Test-only substitution point (see `__testOnly`); null in every real run.
+  const herdr = __testOnly.herdrFactory ? __testOnly.herdrFactory() : new Herdr();
   if (!childTabsSwept) {
     childTabsSwept = true;
     sweepDeadChildTabs(herdr);
@@ -933,7 +1015,11 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
     timer.unref?.();
   };
 
-  const gate = paneBackendAvailable();
+  // With an injected herdr there is no real server to gate against; a production
+  // run always asks `paneBackendAvailable()`.
+  const gate: PaneBackendAvailability = __testOnly.herdrFactory
+    ? { available: true }
+    : paneBackendAvailable();
   if (!gate.available) {
     return finish({ failureKind: "spawn_error", error: subagentDispatchBlocker() ?? `pane backend unavailable: ${gate.reason}` });
   }
@@ -1068,7 +1154,9 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   );
 
   // ── subscribe BEFORE delivery, so a fast child cannot slip past us ───────
-  socket = new HerdrSocket(context.socketPath!);
+  socket = __testOnly.socketFactory
+    ? __testOnly.socketFactory(context.socketPath ?? "")
+    : new HerdrSocket(context.socketPath!);
   // Re-armable wakeup: events only accelerate the poll loop, they are never the
   // sole source of truth (a one-shot promise would stop waking after event #1).
   let wakeListeners: Array<() => void> = [];
@@ -1283,6 +1371,9 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   let failureKind: ChildRunResult["failureKind"];
   let errorText: string | undefined;
   let timedOut = false;
+  // V13: the mid-run-`done` grace window, one per run. Display-only metadata: it
+  // never adds a status or a failure kind, and `idle` keeps its old meaning.
+  const doneWindow = createDoneWindow(doneGraceMs());
 
   const settledTranscript = (): string | null => {
     sessionPath = sessionPath && existsSync(sessionPath) ? sessionPath : findSessionFile(options.sessionDir, options.sessionId) ?? sessionPath;
@@ -1331,12 +1422,29 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
       // `missing_report` on a child that was alive and about to answer. The
       // waiting state is therefore metadata all the way, and a human stays the
       // only way out of it (`/live` -> x cancels; nothing approves).
+      //
+      // V13 footnote (the only thing that DID change here): a `done` that arrives
+      // with no final report is no longer terminal on the spot — see the bounded
+      // grace below. What stays unchanged is that this whole block still knows
+      // nothing about the waiting state, and `idle` still means what it always
+      // meant.
       report = settledTranscript();
       if (report !== null) {
         exitCode = 0;
         break;
       }
       if (statusName === "done") {
+        // V13: this is a *mid-run* `done` — herdr settled a pane whose child is
+        // still producing (measured on a real dialog release: `25s:done` with
+        // model text still landing at 131.9s). `done` is derived, the transcript
+        // is the fact, so the window below decides, not the label.
+        if (doneWindow.seenAtMs === null) {
+          doneWindow.seenAtMs = doneWindow.nowMs();
+          if (doneWindow.graceMs > 0) {
+            progress("mid-run done", `herdr settled without a final report; grace ${Math.round(doneWindow.graceMs / 1000)}s`);
+            note(`mid-run done: grace window open (${doneWindow.graceMs}ms)`);
+          }
+        }
         // `done` means the tab settled unseen; give the transcript one more beat
         // (transcript writes can lag a status transition) and then re-check.
         await new Promise((resolve) => setTimeout(resolve, 2000));
@@ -1345,10 +1453,18 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
           exitCode = 0;
           break;
         }
-        note("status settled without a final assistant report");
-        failureKind = "missing_report";
-        exitCode = 1;
-        break;
+        const verdict = doneVerdict(doneWindow, herdr.isPaneLive(paneId!));
+        if (verdict.kind === "grace") {
+          // Not terminal: keep polling. The wall clock (`wallDeadline`) and
+          // `isPaneLive` remain the backstops underneath this.
+          note(`mid-run done: still no final report, ${verdict.remainingMs}ms of grace left`);
+        } else {
+          note(`mid-run done: grace closed (${verdict.reason}, ${verdict.elapsedMs}ms)`);
+          note("status settled without a final assistant report");
+          failureKind = "missing_report";
+          exitCode = 1;
+          break;
+        }
       }
     }
 

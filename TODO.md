@@ -80,6 +80,8 @@ role + 客观文本 + 权限根，model 不参与指纹，所以覆盖既不扰�
    而 `runtime/pane-runner.ts:1245` 把 `idle|done` 当终止 → 会把“真人刚答完话”的孩子误判成
    `missing_report` 并永久丢报告。H5 改成标签与状态正交，灯用 tab 的 `⏸` 补
    （`rename` 不是状态上报，不碰 `runtime/pane-runner.ts:1157-1163` 的 D21 钉子）。
+   上述行号为当时快照（现 `idle|done` 判据在 `:1414`）；而“误判成 `missing_report`”这一步本身已由
+   V13 修掉：`done` 不再当场终局化，见上文「已修：V13」。
 
 ## P3 — 功能增量（按需，非欠债）
 
@@ -92,10 +94,40 @@ role + 客观文本 + 权限根，model 不参与指纹，所以覆盖既不扰�
 - V11：报告长度逼近 TUI 极限时 jsonl 是否仍完整
 - V12：子侧 `blocked-bridge` 只测过 `confirm`；`select/input/editor/custom` 同源，但 `custom()`
   固定不带 title（`dist/core/extensions/runner.js:279-280`）→ 永远只能归 `sigma:prompt`
-- V13：**mid-run `done` 既有风险**——完全不碰状态机时 herdr 也会在孩子运行中插 `done`
-  （probe 实录 `3s:idle -> 24s:working -> 25s:done -> 131s:done`，25s 那次转写里没有最终报告）。
-  probe 的轮询是模拟的，所以未证实生产会触发 `pane-runner.ts:1245→:1251→missing_report`；
-  要证实需一个带真对话框的长跑任务
+- V14：`test/stalled.test.ts:645`（“supervision tick raises the stall marker…”）**计时敏感**，
+  真定时器自触发使其偶发 fail（实测：一次 46ms 就返回，正常应 ~1650ms；H5/V13 两轮共出现 1 次）。
+  修法是把那个用例改成注入时钟（与 `runtime/blocked-policy.ts` 的 `now` 参数化先例一致）；
+  故意不在 V13 轮里顺手改（禁止扩范围），但必须留档，否则下个人会把它当成新回归去查
+
+### 已修：V13 —— mid-run `done` 不再当场终局化孩子
+
+herdr 会在**孩子还在产出**时插一个 `done`（`npm run probe:blocked` 实录
+`3s:idle -> 24s:working -> 25s:done -> 131s:done`，25s 那次转写里没有定稿、pane tail 131.9s 仍有模型
+正文）。`done` 是 herdr 侧派生态（`~/.pi/agent/extensions/herdr-agent-state.ts` 的 `desiredState()`
+只会产生 `blocked|working|idle`），而旧判据把「`done` + 转写无定稿」直接终态化 →
+`missing_report`，孩子随后产出的真报告被永久丢弃。
+
+修复只收紧 `done` 这一条（`idle` 分支逐字不变，`idle|done` 的**识别**也未动）：命中 `done` 且仍无定稿时
+先进入**有界宽限窗口**，窗口内继续轮询；出现定稿 → 成功。只有 (a) 窗口到期或 (b) `isPaneLive` 为假才落
+`missing_report`，墙钟 `wall_timeout` 仍是最终兜底。窗口起点用单调时钟（`monotonicMs()`），事件以
+`mid-run done` phase + stderr note 暴露给 Job Board；**不新增失败类别、不动 `TASK_STATUSES` /
+`CHILD_FAILURE_KINDS`**。开关 `PI_SIGMA_DONE_GRACE_MS`（默认 30000，`0` = 完全退回旧行为，垃圾值回落默认）。
+
+- 代码：判据 `runtime/pane-runner.ts:1430-1462`（`done` 分支），窗口状态 `:1376`，
+  `DEFAULT_DONE_GRACE_MS` / `doneGraceMs()` / `monotonicMs()` / `doneVerdict()` `:103-165`。
+- 测试（先红后绿）：`test/done-grace.test.ts` —
+  `a mid-run done keeps polling and still returns the report the child writes later` /
+  `the grace is bounded: a done with no report still ends in missing_report, after the window` /
+  `PI_SIGMA_DONE_GRACE_MS=0 restores the old immediate judgement` /
+  `PI_SIGMA_DONE_GRACE_MS defaults to 30s, allows 0 as the kill switch, never propagates junk` /
+  `the grace is measured on a monotonic clock and closes on a dead pane immediately`。
+  修复前 2 例 fail（`actual: 'missing_report'`），修复后 `npm test` 202/202（基线 197 + 5）。
+- 注入缝：`runtime/pane-runner.ts` 的 `__testOnly`（herdr/socket 工厂）。仅测试赋值，生产路径上始终为
+  `null`；被替换的只是两个 I/O 源，驱动的是生产轮询循环本体（含 `settledTranscript()` 与终局后的
+  interrupt/兜底块）。H5 的四条静态钉子（`test/pane-runner.test.ts`）全部仍绿，`reportAgentState()`
+  钉子未被触碰。
+- 实测回归：`npm run probe:pane` 20/20，正常路径的 `done` 仍在 `task delivered` 之后立即定稿
+  （`child ready in pane | child at a stable prompt | child working | task delivered | child done`，exit=0）。
 
 ## 部署
 
