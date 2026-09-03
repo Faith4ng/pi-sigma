@@ -692,6 +692,22 @@ export class TaskManager {
       throw new Error(`task ${task.taskId} permission envelope no longer matches its original fingerprint; dispatch a new task instead`);
     }
 
+    // P1 (resume model override): every attempt reads its model off the task
+    // record, so a session that died on a dead provider/model would be revived
+    // onto the same dead model forever. An explicit, non-empty override is
+    // written onto the record *here* — after every precondition that can reject
+    // the revive, so a rejected revive never mutates the task — and persisted
+    // immediately so the switch survives even if queueing fails. Blank or
+    // absent means the recorded model stands, exactly as before.
+    // The duplicate fingerprint deliberately ignores `model` (see
+    // `makeDuplicateFingerprint`), so overriding the model never weakens the
+    // duplicate-dispatch guard nor trips the permission-envelope check above.
+    const requestedModel = request.model?.trim();
+    if (requestedModel && requestedModel !== task.model) {
+      task.model = requestedModel;
+      this.persist(task);
+    }
+
     const priorReport = this.reportBody(task);
     if (priorReport && (!sourceAttempt.reportPath || !existsSync(sourceAttempt.reportPath))) {
       this.writeAttemptReportArtifact(task, sourceAttempt, priorReport);
@@ -1660,6 +1676,28 @@ function extractConclusion(report: string): string | undefined {
   return text.length > 600 ? `${text.slice(0, 597)}...` : text;
 }
 
+/**
+ * P1 (actionable failures): does this error read like a *provider* rejection —
+ * quota, rate limit, usage limit — rather than a defect in the task? Kept
+ * deliberately narrow so an ordinary child failure is never dressed up as one.
+ *
+ * This is not a failure classification: `CHILD_FAILURE_KINDS` stays as it is and
+ * nothing here changes status, retryability or the retry budget. It only decides
+ * whether the extra "override the model and resume" line is worth appending to a
+ * terminal report (and to the resume failure notification in `main.ts`).
+ */
+export function looksLikeProviderQuotaError(text: string | undefined): boolean {
+  if (!text) return false;
+  return /\b(?:429|too many requests|usage limit|rate[ -]?limit(?:ed|ing)?|quota|insufficient (?:credits?|funds|balance)|monthly limit)\b/i.test(text);
+}
+
+/** The most recent error text a settled task carries, for the heuristic above. */
+function latestErrorText(task: TaskRecord): string {
+  return [task.error, ...[...task.attempts].reverse().map((attempt) => attempt.error)]
+    .filter((value): value is string => Boolean(value))
+    .join("\n");
+}
+
 function failureReport(task: TaskRecord): string {
   const attempts = task.attempts.map((attempt, index) => {
     const error = attempt.error ?? "unknown child failure";
@@ -1707,6 +1745,9 @@ function failureReport(task: TaskRecord): string {
         ? `The task has reached its revive limit (${MAX_REVIVES}); dispatch materially revised work as a new task.`
         : "No preserved child session is available; dispatch materially revised work as a new task.",
     "Re-dispatch rules: an identical unreconciled re-dispatch will be suppressed by the duplicate guard. Adjust the task scope, evidence, role, or permissions before retrying; use allowDuplicate only when an external failure has been fixed and a clean rerun is intentional.",
+    ...(looksLikeProviderQuotaError(latestErrorText(task))
+      ? ["The failure looks like a provider or quota rejection, not a task defect: pass `model` (provider/model or model id) together with subagent + resume to move the preserved session onto a working model, then retry."]
+      : []),
     "",
   ].join("\n");
 }

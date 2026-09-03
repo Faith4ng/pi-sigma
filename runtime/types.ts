@@ -236,6 +236,17 @@ export interface ReviveRequest {
   taskId: string;
   message: string;
   timeoutSeconds?: number;
+  /**
+   * Optional provider/model or model id override for the revived attempt.
+   *
+   * A task pins its model on the record (`TaskRecord.model`) and every attempt
+   * reads it back, so a session killed by a dead provider/model would stay
+   * unusable forever without this. When a non-empty value differs from
+   * `task.model` the manager replaces and persists it, so **all later attempts,
+   * including further revives, start on the new model**. Omitted or blank keeps
+   * today's behaviour exactly: the attempt inherits `task.model`.
+   */
+  model?: string;
 }
 
 export interface SpawnResult {

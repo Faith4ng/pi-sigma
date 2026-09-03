@@ -1,0 +1,365 @@
+/**
+ * P1 (TODO item 9): `resume` must be able to move a retained session off a dead
+ * provider/model. Every attempt reads its model off the persisted task record,
+ * so a task killed by an exhausted quota would otherwise be revived onto the
+ * same dead model forever.
+ *
+ * `captureProviderBridge` lives in `runtime/main.ts` and the tests do not import
+ * `main.ts`, so only the manager side of the fix is covered here.
+ */
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
+import { TaskManager, looksLikeProviderQuotaError } from "../runtime/task-manager.ts";
+import type {
+  ChildRunOptions,
+  ChildRunResult,
+  PersistedState,
+  TaskRecord,
+} from "../runtime/types.ts";
+
+/**
+ * A store that records the model value of every persist, so "the override was
+ * written to the record" and "an identical override costs no extra write" are
+ * observable instead of inferred.
+ */
+class TrackingStore {
+  readonly dir: string;
+  readonly legacyDir: string;
+  readonly upserts: Array<{ taskId: string; model?: string }> = [];
+  private readonly tasks = new Map<string, TaskRecord>();
+
+  constructor(root: string) {
+    this.dir = join(root, "state");
+    this.legacyDir = join(root, "legacy");
+  }
+
+  load(): PersistedState {
+    return { version: 1, tasks: Object.fromEntries(this.list().map((task) => [task.taskId, task])) };
+  }
+
+  upsert(task: TaskRecord): void {
+    this.upserts.push({ taskId: task.taskId, model: task.model });
+    const copy = structuredClone(task);
+    delete copy.finalReport;
+    delete copy.partialReport;
+    copy.attempts = copy.attempts.map((attempt) => {
+      const attemptCopy = { ...attempt };
+      delete attemptCopy.report;
+      return attemptCopy;
+    });
+    this.tasks.set(task.taskId, copy);
+  }
+
+  remove(taskId: string): void {
+    this.tasks.delete(taskId);
+  }
+
+  list(parentSessionPath?: string): TaskRecord[] {
+    const tasks = [...this.tasks.values()].map((task) => structuredClone(task));
+    return parentSessionPath ? tasks.filter((task) => task.parentSessionPath === parentSessionPath) : tasks;
+  }
+
+  /** What the record on disk would say after a reload. */
+  persisted(taskId: string): TaskRecord | undefined {
+    return this.list().find((task) => task.taskId === taskId);
+  }
+}
+
+interface Harness {
+  root: string;
+  workspace: string;
+  parentSessionPath: string;
+  sessionDir: string;
+  childSessionPath: string;
+  store: TrackingStore;
+  manager: TaskManager;
+  /** The model each attempt's runner was handed, in order. */
+  runnerModels: Array<string | undefined>;
+}
+
+interface HarnessOptions {
+  /** Error text reported by every child attempt. */
+  failureError?: string;
+  /** Failure kind of every child attempt. */
+  failureKind?: ChildRunResult["failureKind"];
+  /** When false (default) every attempt fails, keeping the task revive-able repeatedly. */
+  succeedAfterFirst?: boolean;
+}
+
+function createHarness(options: HarnessOptions = {}): Harness {
+  const root = mkdtempSync(join(tmpdir(), "pi-sigma-revive-model-"));
+  const workspace = join(root, "workspace");
+  const sessionDir = join(root, "sessions");
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(sessionDir, { recursive: true });
+  const parentSessionPath = join(root, "parent.jsonl");
+  writeFileSync(parentSessionPath, "{}\n", "utf8");
+  const childSessionPath = join(sessionDir, "preserved-child.jsonl");
+  writeFileSync(childSessionPath, "{}\n", "utf8");
+  const store = new TrackingStore(root);
+  const runnerModels: Array<string | undefined> = [];
+  let calls = 0;
+  const manager = new TaskManager({
+    parentSessionPath,
+    parentCwd: workspace,
+    sessionDir,
+    store: store as never,
+    runChild: async (runOptions: ChildRunOptions): Promise<ChildRunResult> => {
+      calls += 1;
+      runnerModels.push(runOptions.model);
+      runOptions.onStarted?.(4000 + calls, childSessionPath);
+      const now = new Date().toISOString();
+      const failed = options.succeedAfterFirst === true && calls > 1;
+      return {
+        sessionId: runOptions.sessionId,
+        sessionPath: childSessionPath,
+        report: failed ? "revived complete report" : "",
+        stderr: failed ? "" : options.failureError ?? "child failed",
+        exitCode: failed ? 0 : 1,
+        cancelled: false,
+        infraFailure: !failed,
+        retryable: false,
+        ...(failed ? {} : { failureKind: options.failureKind ?? "process_error" }),
+        promptAccepted: true,
+        ...(failed ? {} : { error: options.failureError ?? "child failed" }),
+        startedAt: now,
+        finishedAt: now,
+      };
+    },
+  });
+  return { root, workspace, parentSessionPath, sessionDir, childSessionPath, store, manager, runnerModels };
+}
+
+function spawnRequest(harness: Harness, task: string, model?: string) {
+  return {
+    role: "explorer" as const,
+    task,
+    workspaceRoot: harness.workspace,
+    authorizedPaths: [],
+    ...(model ? { model } : {}),
+  };
+}
+
+function cleanup(harness: Harness): void {
+  for (const task of harness.manager.list()) {
+    if (!task.scratchRoot) continue;
+    try {
+      removeTaskScratchRoot(task.scratchRoot);
+    } catch {
+      /* best effort */
+    }
+  }
+  rmSync(harness.root, { recursive: true, force: true });
+}
+
+const DEAD_MODEL = "opencode-go/glm-5.3";
+const WORKING_MODEL = "other-provider/other-model";
+
+test("revive with a model override updates the task record, persists it, and the next attempt uses it", async () => {
+  const harness = createHarness({
+    failureError: "429 Monthly usage limit reached for this account",
+    succeedAfterFirst: true,
+  });
+  try {
+    const failed = await harness.manager.submit(
+      spawnRequest(harness, "Revive model override", DEAD_MODEL),
+      new AbortController().signal,
+    );
+    assert.equal(failed.task.status, "failed");
+    assert.equal(failed.task.model, DEAD_MODEL);
+    assert.deepEqual(harness.runnerModels, [DEAD_MODEL]);
+
+    const upsertsBeforeRevive = harness.store.upserts.length;
+    const revived = await harness.manager.revive(
+      {
+        taskId: failed.task.taskId,
+        message: "continue on a working model",
+        model: `  ${WORKING_MODEL}  `,
+      },
+      new AbortController().signal,
+    );
+
+    // Whitespace is trimmed, and the override survives the revive.
+    assert.equal(revived.task.model, WORKING_MODEL);
+    assert.equal(revived.task.status, "completed");
+    // The attempt that actually ran was handed the new model.
+    assert.deepEqual(harness.runnerModels, [DEAD_MODEL, WORKING_MODEL]);
+    // The record itself was rewritten: a reload of this task sees the new model.
+    assert.equal(harness.store.persisted(failed.task.taskId)?.model, WORKING_MODEL);
+    // The override is persisted at override time — the first persist of the
+    // revive already carries it, before the attempt was queued.
+    const firstReviveUpsert = harness.store.upserts.slice(upsertsBeforeRevive);
+    assert.ok(firstReviveUpsert.length > 0, "the revive must persist");
+    assert.equal(firstReviveUpsert[0]?.model, WORKING_MODEL);
+    // An override is not a new task: identity, lineage and objective are intact.
+    assert.equal(revived.task.attemptNumber, 2);
+    assert.equal(revived.task.reviveCount, 1);
+    assert.equal(revived.task.attempts[1].resumed, true);
+  } finally {
+    cleanup(harness);
+  }
+});
+
+test("revive without a model keeps the model recorded on the task (regression guard)", async () => {
+  const harness = createHarness({ failureError: "child exited with code 1", succeedAfterFirst: true });
+  try {
+    const failed = await harness.manager.submit(
+      spawnRequest(harness, "Revive without model", DEAD_MODEL),
+      new AbortController().signal,
+    );
+    const revived = await harness.manager.revive(
+      { taskId: failed.task.taskId, message: "continue" },
+      new AbortController().signal,
+    );
+    assert.equal(revived.task.model, DEAD_MODEL);
+    assert.deepEqual(harness.runnerModels, [DEAD_MODEL, DEAD_MODEL]);
+    assert.equal(harness.store.persisted(failed.task.taskId)?.model, DEAD_MODEL);
+  } finally {
+    cleanup(harness);
+  }
+});
+
+test("revive with a blank model is the same as passing nothing", async () => {
+  const harness = createHarness({ failureError: "child exited with code 1", succeedAfterFirst: true });
+  try {
+    const failed = await harness.manager.submit(
+      spawnRequest(harness, "Blank model override", DEAD_MODEL),
+      new AbortController().signal,
+    );
+    const revived = await harness.manager.revive(
+      { taskId: failed.task.taskId, message: "continue", model: "   " },
+      new AbortController().signal,
+    );
+    assert.equal(revived.task.model, DEAD_MODEL);
+    assert.deepEqual(harness.runnerModels, [DEAD_MODEL, DEAD_MODEL]);
+  } finally {
+    cleanup(harness);
+  }
+});
+
+test("revive with the model it already has changes nothing and costs no extra persist", async () => {
+  const harness = createHarness({ failureError: "child exited with code 1" });
+  try {
+    const first = await harness.manager.submit(
+      spawnRequest(harness, "Idempotent model override", DEAD_MODEL),
+      new AbortController().signal,
+    );
+
+    const beforeSame = harness.store.upserts.length;
+    const same = await harness.manager.revive(
+      { taskId: first.task.taskId, message: "continue with the same model", model: DEAD_MODEL },
+      new AbortController().signal,
+    );
+    const sameUpserts = harness.store.upserts.length - beforeSame;
+
+    const beforeNone = harness.store.upserts.length;
+    const plain = await harness.manager.revive(
+      { taskId: first.task.taskId, message: "continue without a model" },
+      new AbortController().signal,
+    );
+    const plainUpserts = harness.store.upserts.length - beforeNone;
+
+    assert.equal(same.task.model, DEAD_MODEL);
+    assert.equal(plain.task.model, DEAD_MODEL);
+    assert.deepEqual(harness.runnerModels, [DEAD_MODEL, DEAD_MODEL, DEAD_MODEL]);
+    // Identical override === the no-model path, write for write: an extra
+    // persist here would mean a no-op rewrite on every resume.
+    assert.equal(sameUpserts, plainUpserts);
+  } finally {
+    cleanup(harness);
+  }
+});
+
+test("a later revive inherits the overridden model and the duplicate fingerprint ignores model", async () => {
+  const harness = createHarness({ failureError: "429 Monthly usage limit reached for this account", succeedAfterFirst: true });
+  try {
+    const failed = await harness.manager.submit(
+      spawnRequest(harness, "Override sticks", DEAD_MODEL),
+      new AbortController().signal,
+    );
+    const objectiveHash = failed.task.objectiveHash;
+    const duplicateKey = failed.task.duplicateKey;
+    assert.ok(objectiveHash && duplicateKey);
+
+    const first = await harness.manager.revive(
+      { taskId: failed.task.taskId, message: "round two", model: WORKING_MODEL },
+      new AbortController().signal,
+    );
+    assert.equal(first.task.model, WORKING_MODEL);
+    // Model is not part of the permission/objective fingerprint, so swapping it
+    // neither trips the revive-time envelope check nor weakens the duplicate
+    // dispatch guard.
+    assert.equal(first.task.objectiveHash, objectiveHash);
+    assert.equal(first.task.duplicateKey, duplicateKey);
+
+    // Round three passes nothing: the override must still stand.
+    const second = await harness.manager.revive(
+      { taskId: failed.task.taskId, message: "round three" },
+      new AbortController().signal,
+    );
+    assert.equal(second.task.model, WORKING_MODEL);
+    assert.deepEqual(harness.runnerModels, [DEAD_MODEL, WORKING_MODEL, WORKING_MODEL]);
+  } finally {
+    cleanup(harness);
+  }
+});
+
+test("a quota-shaped failure gets the model-override hint in its terminal report", async () => {
+  const quotaHarness = createHarness({
+    failureError: "provider error: 429 Monthly usage limit",
+    failureKind: "process_error",
+  });
+  const plainHarness = createHarness({ failureError: "child exited with code 1: TypeError: x is not a function" });
+  try {
+    const quota = await quotaHarness.manager.submit(
+      spawnRequest(quotaHarness, "Quota report hint", DEAD_MODEL),
+      new AbortController().signal,
+    );
+    assert.equal(quota.task.status, "failed");
+    assert.match(quota.report, /looks like a provider or quota rejection/);
+    assert.match(quota.report, /pass `model` \(provider\/model or model id\) together with subagent \+ resume/);
+
+    const plain = await plainHarness.manager.submit(
+      spawnRequest(plainHarness, "Ordinary report hint", DEAD_MODEL),
+      new AbortController().signal,
+    );
+    assert.equal(plain.task.status, "failed");
+    assert.doesNotMatch(plain.report, /provider or quota rejection/);
+    // The ordinary resume hint is still there; nothing was reclassified.
+    assert.match(plain.report, /use subagent with resume to continue the preserved child session/);
+    assert.equal(plain.task.attempts.at(-1)?.failureKind, "process_error");
+  } finally {
+    cleanup(quotaHarness);
+    cleanup(plainHarness);
+  }
+});
+
+test("looksLikeProviderQuotaError hits provider/quota rejections without swallowing ordinary errors", () => {
+  for (const text of [
+    "429 Monthly usage limit reached",
+    "provider rejected the request: You exceeded your current quota",
+    "Rate limit exceeded, please retry later",
+    "rate-limited by the upstream provider",
+    "Too Many Requests",
+    "insufficient credits for this provider",
+    "HTTP 503: monthly limit on the account",
+  ]) {
+    assert.equal(looksLikeProviderQuotaError(text), true, `expected a provider-shaped error: ${text}`);
+  }
+  for (const text of [
+    "child exited with code 1: TypeError: opts.map is not a function",
+    "child exceeded wall clock",
+    "no preserved child session to revive",
+    "task reached the revive limit (3)",
+    "permission envelope no longer matches its original fingerprint",
+    "ENOENT: no such file or directory, open '/tmp/missing.jsonl'",
+    "",
+    undefined,
+  ]) {
+    assert.equal(looksLikeProviderQuotaError(text), false, `must not be read as a provider failure: ${text ?? "<undefined>"}`);
+  }
+});

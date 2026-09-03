@@ -22,7 +22,7 @@ import { paneChildTabExists, runPaneChild, subagentDispatchBlocker } from "./pan
 import { SuppressedPushNotifier } from "./push-notify.ts";
 import { Herdr, detectContext } from "./herdr.ts";
 import { StateStore } from "./storage.ts";
-import { TaskManager, attemptDurationSeconds, isStalled, stalledForSeconds, stalledPhase } from "./task-manager.ts";
+import { TaskManager, attemptDurationSeconds, isStalled, looksLikeProviderQuotaError, stalledForSeconds, stalledPhase } from "./task-manager.ts";
 import { ROLES, type SigmaRole, type TaskRecord } from "./types.ts";
 import type { ChildProviderBridge } from "./types.ts";
 
@@ -318,6 +318,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       "Use subagent_status to inspect the Job Board, to read one terminal report, or to wait for several children at once (waitFor).",
       "Use subagent_message for corrections to an active child instead of cancelling and redispatching it.",
       "Use subagent with resume only for a failed, cancelled, orphaned, or completed task whose preserved child session should continue; the same role must be passed.",
+      "A resumed task keeps the model it was created with; when the failure was a provider or quota rejection, pass `model` together with resume to move the preserved session onto a working model.",
     ],
     executionMode: "parallel",
     parameters: Type.Object({
@@ -325,7 +326,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       task: Type.String({ description: "The complete task for the child" }),
       title: Type.Optional(Type.String({ description: "Deterministic display title; otherwise derived from task" })),
       timeoutSeconds: Type.Optional(Type.Number({ description: "Child wall-clock timeout, default 1800 seconds — the only timeout backstop" })),
-      model: Type.Optional(Type.String({ description: "Optional provider/model or model id override" })),
+      model: Type.Optional(Type.String({ description: "Optional provider/model or model id override. Applies to a fresh spawn (defaults to the parent session model) and to resume (defaults to the model the task was created with): on resume it replaces the model pinned on the retained task, so a session killed by a dead provider or exhausted quota can be carried on a working model." })),
       workspaceRoot: Type.Optional(Type.String({ description: "Child local-read workspace; required for fixer and otherwise defaults to the parent cwd" })),
       authorizedPaths: Type.Optional(Type.Array(Type.String(), { description: "Additional local read roots, or fixer write roots, requiring visible authorization" })),
       allowDuplicate: Type.Optional(Type.Boolean({ description: "Explicitly bypass duplicate suppression for an intentional clean rerun" })),
@@ -393,15 +394,21 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
           };
         }
         const resumeSignal = signal ?? new AbortController().signal;
+        // The override is applied by `revive` onto the task record; the effective
+        // model is what the next attempt actually runs on, and the provider bridge
+        // must be captured for *that* model, never for the one being replaced.
+        const resumeModel = params.model?.trim() || undefined;
+        const effectiveModel = resumeModel ?? target.model;
         const continuing = runtime.manager.revive(
           {
             taskId: target.taskId,
             message: params.task,
             timeoutSeconds: params.timeoutSeconds,
+            model: resumeModel,
           },
           resumeSignal,
           {
-            providerBridge: captureProviderBridge(ctx, target.model),
+            providerBridge: captureProviderBridge(ctx, effectiveModel),
             onUpdate: (task, update) => {
               ctx.ui.setStatus("pi-sigma", `${task.status} · resumed ${task.role} · ${update.phase} · /live`);
             },
@@ -422,7 +429,10 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         pushTerminalResult(runtime, target.taskId);
         void continuing.catch((error: unknown) => {
           const message = error instanceof Error ? error.message : String(error);
-          ctx.ui.notify(`Pi Sigma resume ${target.taskId} failed: ${message}`, "warning");
+          const quotaHint = looksLikeProviderQuotaError(message)
+            ? " This looks like a provider or quota rejection — pass `model` with the resume to carry the session on a working model."
+            : "";
+          ctx.ui.notify(`Pi Sigma resume ${target.taskId} failed: ${message}${quotaHint}`, "warning");
         });
         return {
           content: [
@@ -431,6 +441,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
               text:
                 `Resuming ${target.role} task ${target.taskId} in its preserved session`
                 + `${target.childSessionPath ? ` (${target.childSessionPath})` : ""}. `
+                + `${resumeModel && resumeModel !== target.model ? `Its model override is applied: ${target.model ?? "<session default>"} -> ${resumeModel}. ` : ""}`
                 + `Its report will be delivered when it settles; do not poll for it.`,
             },
           ],
