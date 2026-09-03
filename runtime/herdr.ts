@@ -49,6 +49,14 @@ export interface AgentInfo {
   /** Monotonic herdr counter; the only trustworthy event ordering key. */
   state_change_seq?: number;
   terminal_title?: string;
+  /**
+   * Display-only per-state text, written by `pane.report_metadata`. H5 reads
+   * `state_labels.blocked` as the waiting reason — measured: it is the ONLY
+   * text a child can put in front of the parent (`report_agent`'s `message`
+   * never arrives), and it is present on `agent get`/`pane get` as well as on
+   * `pane.agent_status_changed`.
+   */
+  state_labels?: Record<string, string>;
 }
 
 export interface PaneInfo {
@@ -58,6 +66,8 @@ export interface PaneInfo {
   agent_status: AgentStatus;
   cwd?: string;
   terminal_title?: string;
+  /** See `AgentInfo.state_labels` — H5's waiting label lives here. */
+  state_labels?: Record<string, string>;
   scroll?: { offset_from_bottom: number; max_offset_from_bottom: number; viewport_rows: number };
 }
 
@@ -861,6 +871,16 @@ export class Herdr {
     }
   }
 
+  /**
+   * H5: publish **display-only** metadata on a pane — the waiting label a child
+   * writes about itself (see `child/blocked-bridge.ts`). Delegates to the
+   * module-level `reportPaneMetadata` so a child process, which has no `Herdr`
+   * instance, can call the same code.
+   */
+  reportPaneMetadata(params: Omit<Parameters<typeof reportPaneMetadata>[0], "socketPath"> & { socketPath?: string }): Promise<boolean> {
+    return reportPaneMetadata({ ...params, socketPath: params.socketPath ?? this.context.socketPath ?? "" });
+  }
+
   notify(title: string, body?: string, sound: "none" | "done" | "request" = "none"): void {
     this.requireAvailable();
     const args = ["notification", "show", title, "--position", "top-right", "--sound", sound];
@@ -870,6 +890,65 @@ export class Herdr {
     } catch {
       // Notifications are best-effort; never fail a task because of one.
     }
+  }
+}
+
+/**
+ * H5: one `pane.report_metadata` request, fire and forget.
+ *
+ * This is the **only** channel that can carry a blocked *reason* to the parent.
+ * Measured against the live server (`scripts/spike-blocked*.ts`, herdr 0.8.2 /
+ * protocol 20):
+ *  - `pane.report_agent`'s `message` never arrives: the delivered
+ *    `pane.agent_status_changed` payload was exactly
+ *    `{agent, agent_status, pane_id, workspace_id}`, and the bundled schema for
+ *    that event has no `message` property at all;
+ *  - `state_labels` written by a *child* process is accepted (`{"type":"ok"}`)
+ *    and then shows up both on the parent's events and in `agent get` /
+ *    `pane get`, which is what `pane-runner.ts` reads.
+ *
+ * Deliberately NOT `pane.report_agent`: a child that flips the herdr lifecycle
+ * state and releases it produced `done` on 3 of 4 measured edges, and `done` is
+ * terminal for the supervisor. Metadata cannot change state, so it cannot kill
+ * anything. `source` mirrors the reporter's own id because that is the shape the
+ * server accepted in the spike.
+ */
+export async function reportPaneMetadata(params: {
+  paneId: string;
+  socketPath?: string;
+  source?: string;
+  stateLabels?: Record<string, string>;
+  clearStateLabels?: boolean;
+  /**
+   * `applies_to_source`: the scope a metadata write applies to. Defaults to the
+   * write's own `source`, because `clear_state_labels` was measured to be a
+   * no-op when unscoped (`npm run probe:blocked`) — a source-scoped removal is
+   * the one semantic the wire schema still allows. Harmless when the server
+   * ignores it; retirement is guaranteed by `ttl_ms` either way.
+   */
+  appliesToSource?: string;
+  ttlMs?: number;
+}): Promise<boolean> {
+  const socketPath = params.socketPath ?? process.env.HERDR_SOCKET_PATH ?? "";
+  if (!params.paneId || !socketPath) return false;
+  const socket = new HerdrSocket(socketPath);
+  try {
+    await socket.connect();
+    await socket.request("pane.report_metadata", {
+      pane_id: params.paneId,
+      source: params.source ?? "herdr:pi",
+      seq: nextReportSeq(),
+      ...(params.stateLabels ? { state_labels: params.stateLabels } : {}),
+      ...(params.clearStateLabels ? { clear_state_labels: true } : {}),
+      applies_to_source: params.appliesToSource ?? params.source ?? "herdr:pi",
+      ...(params.ttlMs ? { ttl_ms: params.ttlMs } : {}),
+    }, 5_000);
+    return true;
+  } catch {
+    // The waiting label is telemetry, never a reason to fail a dialog or a turn.
+    return false;
+  } finally {
+    socket.close();
   }
 }
 

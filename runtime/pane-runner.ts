@@ -12,7 +12,9 @@
  *    event stream is only an accelerator that pokes the poll loop. A child that
  *    finishes before we subscribe must still be recognized.
  *  - **Completion needs two conditions**: a settled status AND a settled
- *    transcript (a released `blocked` also lands on `done`).
+ *    transcript (a released `blocked` also lands on `done` — measured 3 of 4
+ *    times, which is exactly why H5 never drives that state machine; see
+ *    `runtime/blocked-policy.ts`).
  */
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
@@ -33,12 +35,14 @@ import {
   toPaneLabel,
 } from "./herdr.ts";
 import { claimTab, classifyClaim, readTabClaim, releaseTabClaim } from "./tab-claims.ts";
+import { decodeBlockedSignal, withWaitingMark } from "./blocked-policy.ts";
 import {
   ROLE_TOOLS,
   type ChildFollowUpResult,
   type ChildFollowUpSender,
   type ChildRunOptions,
   type ChildRunResult,
+  type ProgressUpdate,
   type TaskRecord,
 } from "./types.ts";
 
@@ -297,6 +301,11 @@ export function childExtensions(role: ChildRunOptions["role"], agentDir: string,
   const list = [
     herdrStateIntegration(agentDir),
     join(sourceDir, "child", "access-guard.ts"),
+    // H5: every role can end up waiting on a human (a dialog, an approval, a
+    // hand-written prompt), so the waiting-label bridge is for every role. It
+    // publishes pane *metadata* only — never an agent state — so it cannot
+    // terminalize or interrupt its own host (see the file's contract).
+    join(sourceDir, "child", "blocked-bridge.ts"),
   ];
   if (role === "fixer") {
     list.push(join(sourceDir, "child", "fixer-guard.ts"));
@@ -902,6 +911,9 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
 
   const teardown = (mark: string, releaseNow = false) => {
     if (!paneId || !tabId) return;
+    // A wait must not outlive the run that reported it, and the final mark wins
+    // over the `⏸` (which is why this comes first, not last).
+    markedWaiting = false;
     try {
       herdr.renamePane(paneId, toPaneLabel(options.role, taskId.slice(0, 4), mark));
     } catch (error: any) {
@@ -1042,8 +1054,8 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   }
   options.onStarted?.(pid, sessionPath);
 
-  const progress = (phase: string, detail?: string, transient = false) => {
-    options.onProgress?.({ phase, detail, activityAt: new Date().toISOString(), transient });
+  const progress = (phase: string, detail?: string, transient = false, extra?: Partial<ProgressUpdate>) => {
+    options.onProgress?.({ phase, detail, activityAt: new Date().toISOString(), transient, ...extra });
   };
   progress("child ready in pane", `${paneLaunchMode() === "run" ? `pane ${paneId}` : agentName} · ${tabId}`, true);
   // Not transient: this is the line that says whether herdr's inferred `idle`
@@ -1069,6 +1081,61 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   let lastSeenStatus = agent.agent_status;
   let blockedDetail: string | null = null;
 
+  // ── H5: the waiting label, read independently of herdr's lifecycle state ──
+  //
+  // Deliberately *not* keyed on `agent_status === "blocked"`. Measured
+  // (`scripts/spike-blocked*.ts`): the reporter's `message` never reaches this
+  // process (the delivered event is `{agent, agent_status, pane_id,
+  // workspace_id}` and the event schema has no `message`), while
+  // `state_labels.blocked` — written by the child through
+  // `pane.report_metadata` — arrives on the event *and* in `pane get`. The
+  // label is therefore the only truthful source for "a human is being waited
+  // on", and the state machine stays untouched (see `blocked-policy.ts` for the
+  // `done` measurement that rules out driving it).
+  let waitingSince: number | null = null;
+
+  /**
+   * Compensate for the lamp we chose not to drive: `⏸` on the child's own tab
+   * while it waits, restored afterwards. Display only, best effort, and only
+   * ever on a pane this run created (`owned.assertPane` inside).
+   *
+   * Declared *before* `waitingProgress`: `note`/`stderrParts` once sat in TDZ
+   * behind a caller and killed a run before the tab even existed (D21 footnote
+   * on the pre-flight notes), so nothing here reaches backwards.
+   */
+  let markedWaiting = false;
+  const setWaitingMark = (on: boolean): void => {
+    if (!paneId || markedWaiting === on) return;
+    markedWaiting = on;
+    try {
+      herdr.renamePane(paneId, on ? withWaitingMark(label) : label);
+    } catch (error: any) {
+      note(`waiting mark failed: ${error?.message ?? error}`);
+    }
+  };
+
+  const waitingProgress = (label: unknown): void => {
+    const signal = decodeBlockedSignal(label);
+    if (signal.kind) {
+      if (waitingSince !== null && signal.detail === blockedDetail) return;
+      if (waitingSince === null) waitingSince = Date.now();
+      blockedDetail = signal.detail;
+      progress("awaiting input", blockedDetail || undefined, false, {
+        blocked: { kind: signal.kind, detail: blockedDetail, since: waitingSince },
+      });
+      setWaitingMark(true);
+      return;
+    }
+    if (waitingSince === null) return;
+    // The label is gone: answered, expired with its TTL, or the child died.
+    // Nothing here decides what that means for the run — the supervisor loop
+    // below is unchanged and still owns every terminal judgement.
+    waitingSince = null;
+    blockedDetail = null;
+    progress("waiting cleared", undefined, true, { blockedCleared: true });
+    setWaitingMark(false);
+  };
+
   await socket.connect().catch((error: any) => note(`socket connect failed: ${error?.message ?? error}`));
   socket.watch(paneId!, tabId!);
   socket.prime(paneId!, agent.state_change_seq);
@@ -1080,11 +1147,17 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
     .catch((error: any) => note(`subscribe failed: ${error?.message ?? error}`));
 
   socket.on(HERDR_EVENT.agentStatusChanged, (data: any) => {
+    // H5: read the label on *every* event — it can appear or disappear without
+    // a lifecycle transition, and a lifecycle transition can carry it.
+    waitingProgress(data?.state_labels?.blocked);
     const next = String(data?.agent_status ?? "unknown");
     if (next === lastSeenStatus) return;
     lastSeenStatus = next;
     if (next === "blocked") {
-      blockedDetail = decodeBlockedLabel(data?.state_labels?.blocked ?? data?.title).text || null;
+      // Kept for a herdr that *does* put a reason on the state itself; the
+      // label read above wins when it is present. Terminal judgement is
+      // untouched either way (regression pin: test/pane-runner.test.ts).
+      if (!blockedDetail) blockedDetail = decodeBlockedLabel(data?.state_labels?.blocked ?? data?.title).text || null;
       progress("awaiting input", blockedDetail ?? undefined);
     } else {
       progress(`child ${next}`, undefined, next === "working");
@@ -1237,12 +1310,27 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
     const current = await herdr.getAsync(agentTarget);
     const statusName = current?.agent_status ?? "unknown";
     sessionPath = current?.agent_session?.value ?? currentTranscript();
+    // H5: the event stream is an accelerator, never the sole source of truth —
+    // so the label is re-read from the authoritative record on every poll too.
+    // A missed `pane.report_metadata` (or a child killed mid-dialog, whose label
+    // then expires) self-heals within one `POLL_MS`.
+    waitingProgress(current?.state_labels?.blocked);
     if (statusName !== lastSeenStatus) {
       lastSeenStatus = statusName;
       progress(`child ${statusName}`, statusName === "blocked" ? blockedDetail ?? undefined : undefined);
     }
 
     if (statusName === "idle" || statusName === "done") {
+      // ⚠ UNCHANGED ON PURPOSE (H5). This is the only terminal judgement in the
+      // supervisor and it deliberately knows nothing about waiting: a label on
+      // the pane must never make a child settle, and it must never stop one
+      // from settling. The reason is measured, not theoretical — driving
+      // herdr's own `blocked` state produced `done` on 3 of 4 release edges
+      // (`scripts/spike-blocked*.ts`; `done` is a herdr-derived state, not
+      // something pi's reporter sends), which would have read as
+      // `missing_report` on a child that was alive and about to answer. The
+      // waiting state is therefore metadata all the way, and a human stays the
+      // only way out of it (`/live` -> x cancels; nothing approves).
       report = settledTranscript();
       if (report !== null) {
         exitCode = 0;

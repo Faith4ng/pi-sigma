@@ -8,6 +8,7 @@
     "probe:pane": "node scripts/probe-pane-runner.ts",
     "probe:stalled": "node scripts/probe-stalled.ts",
     "probe:agent-state": "node scripts/probe-agent-state.ts",
+    "probe:blocked": "node scripts/probe-blocked.ts",
     "probe:herdr:plumb": "node scripts/probe-herdr.ts --no-prompt",
     "install:runtime": "bash scripts/link-runtime.sh",
     "verify:runtime": "bash scripts/verify-runtime-link.sh",

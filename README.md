@@ -79,3 +79,20 @@ npm run probe:agent-state  # child 状态上报（herdr lamp）探针
 
 **折叠卡行数可调**：`PI_SIGMA_CARD_LINES`（默认 5，限定 1-20）控制折叠态卡片显示多少行报告；
 展开态（ctrl+o）始终给完整报告，所以这个参数只调节“免按 ctrl+o 能看多远”。
+
+**H5：孩子等真人时会告谉你**。孩子扩展 `runtime/child/blocked-bridge.ts` 监听 pi 的
+`ui_prompt_start` / `ui_prompt_end`（对话框真的挂着才会触发），由**孩子自己**往 herdr 写
+`state_labels.blocked`（格式 `sigma:permission …` / `sigma:prompt …`）；父侧与 agent 状态机
+**正交**地读标签（不依赖 `agent_status=blocked`，原因见 `TODO.md` 的“herdr 线上事实”），效果是：
+Job Board 显示 `awaiting input`、tab 标题加 `⏸`、桌面通知**首次立即 + 每 5 分钟重复、上限 6 次**后静默。
+父侧**只有取消权**：批准必须真人进 tab（`/live`），回答只能靠
+`herdr agent send-keys <pane> enter`（`agent prompt` 在 blocked 时会被 herdr 拒）。
+
+| 环境变量 | 默认 | 作用 |
+|---|---|---|
+| `PI_SIGMA_BLOCKED_LABEL_TTL_MS` | 120000 | 等待标签存活时长；**也是退休机制**（herdr 不吃显式清除）与陈旧 `⏸` 的上界 |
+| `PI_SIGMA_BLOCKED_LABEL_REFRESH_MS` | 30000 | 对话框挂着时的续期间隔，必远小于 TTL |
+| `PI_SIGMA_BLOCKED_REPEAT_MS` | 300000 | 重复通知间隔 |
+| `PI_SIGMA_BLOCKED_NOTIFY_LIMIT` | 6 | 单次等待的通知上限，过后只留在板上不再告谉 |
+
+子侧可用 `PI_SIGMA_BLOCKED_BRIDGE=0` 关掉整个上报（仅影响标签与通知，不影响对话框本身）。

@@ -115,6 +115,13 @@ interface TaskManagerOptions {
    */
   onActivityStalled?: (task: TaskRecord, info: { idleSeconds: number; thresholdSeconds: number }) => void;
   /**
+   * H5: fired once per **waiting episode**, after the marker is persisted, and
+   * again from the supervision tick while the wait is still up (report-only by
+   * contract — it must not cancel, interrupt or close anything). The repeat
+   * budget lives in the notifier, not here.
+   */
+  onBlockedWaiting?: (task: TaskRecord, info: { waitingSeconds: number }) => void;
+  /**
    * P1 (stalled liveness gate): best-effort verdict on whether `task`'s child
    * still exists outside this process's bookkeeping — a live pane/tab for the
    * (only) pane backend. `undefined` means "cannot
@@ -248,6 +255,16 @@ export class TaskManager {
           stalled: isStalled(task),
           stalledForSeconds: stalledForSeconds(task, now),
           stalledAfterSeconds: task.stalledThresholdSeconds,
+          // H5: same treatment as the stalled pair above — a marker on the
+          // record, projected (not inferred) onto the board, with the duration
+          // recomputed from `blockedSince` at read time so the wait keeps
+          // counting. `types.ts` keeps `blocked` required and the three detail
+          // fields optional exactly the way `stalled`/`stalledForSeconds`/
+          // `stalledAfterSeconds` are, so the board never grows a state.
+          blocked: isBlocked(task),
+          blockedForSeconds: blockedForSeconds(task, now),
+          blockedKind: task.blockedKind,
+          blockedDetail: task.blockedDetail,
           followUps: task.followUps?.length ?? 0,
           unackedFollowUps: task.followUps?.filter((followUp) => !followUp.ackedAt).length ?? 0,
           reviveCount: task.reviveCount ?? 0,
@@ -295,6 +312,83 @@ export class TaskManager {
       if (this.observeActivity(task, now)) changed.push(task);
     }
     return changed;
+  }
+
+  /**
+   * H5: hand the runner's waiting observation to the record. Same shape as
+   * `refreshStalled`, one difference that matters: a stall is *inferred* from
+   * silence, a wait is *reported* by the child, so there is no threshold to
+   * evaluate and the only trigger is the update that carried it.
+   *
+   * Returns true when the episode changed (raised or cleared), which is what
+   * makes "notify once per episode" fall out of the data structure instead of a
+   * counter. Nothing here cancels, interrupts, closes or shortens a child — the
+   * parent's only exit stays `/live` -> `x`, and no code path in sigma answers a
+   * child's dialog.
+   */
+  private observeBlocked(task: TaskRecord, update: ProgressUpdate, now: number): boolean {
+    if (update.blocked) {
+      const signal = update.blocked;
+      if (task.blockedSince !== undefined && task.blockedSince === signal.since && task.blockedDetail === (signal.detail ?? "")) {
+        return false;
+      }
+      task.blockedSince = signal.since;
+      task.blockedKind = signal.kind;
+      task.blockedDetail = signal.detail;
+      task.updatedAt = new Date(now).toISOString();
+      this.persist(task);
+      this.emitProgress(task, { phase: task.currentPhase ?? "awaiting input" }, this.taskOptions.get(task.taskId) ?? {});
+      // The raise itself is the "immediately once" of the notification rhythm —
+      // budgeted inside the notifier, so this costs nothing when it is not due.
+      this.reportBlocked(task, now);
+      return true;
+    }
+    if (!update.blockedCleared || task.blockedSince === undefined) return false;
+    this.clearBlocked(task, now);
+    return true;
+  }
+
+  /**
+   * Re-report every live wait, so a parent that subscribed after the label
+   * appeared — or a widget that only ever reads the board — still sees it.
+   * Report-only, exactly like `refreshStalled`.
+   */
+  refreshBlocked(now = Date.now()): TaskRecord[] {
+    const waiting: TaskRecord[] = [];
+    for (const task of this.list()) {
+      if (!isChildActive(task.status)) continue;
+      if (task.blockedSince === undefined) continue;
+      waiting.push(task);
+      this.reportBlocked(task, now);
+    }
+    return waiting;
+  }
+
+  /**
+   * One call to the waiting callback, with the one guard the callback contract
+   * requires (`timer-guard.ts`): a notice that throws must not travel back into
+   * the update path that only meant to record a wait, and must not kill the
+   * supervision tick (P0 lesson) or the run.
+   */
+  private reportBlocked(task: TaskRecord, now: number): void {
+    if (task.blockedSince === undefined) return;
+    const waitingSeconds = Math.max(0, Math.round((now - task.blockedSince) / 1_000));
+    runGuarded("TaskManager blocked waiting notice", () => this.options.onBlockedWaiting?.(task, { waitingSeconds }));
+  }
+
+  /** Drop the waiting marker (label retired, attempt over). Persists if it was set. */
+  private clearBlocked(task: TaskRecord, now: number): void {
+    const wasWaiting = task.blockedSince !== undefined;
+    this.clearBlockedMarker(task);
+    if (!wasWaiting) return;
+    task.updatedAt = new Date(now).toISOString();
+    this.persist(task);
+  }
+
+  private clearBlockedMarker(task: TaskRecord): void {
+    task.blockedSince = undefined;
+    task.blockedKind = undefined;
+    task.blockedDetail = undefined;
   }
 
   /**
@@ -410,6 +504,11 @@ export class TaskManager {
       // escaped a callback) used to surface as uncaughtException and kill the
       // whole pi process. Isolate it; the tick's bookkeeping below still runs.
       runGuarded("TaskManager stalled supervision tick", () => this.refreshStalled());
+      // H5: the repeat beat of a wait runs off the same tick. `refreshBlocked`
+      // changes no record and fires no judgement — it re-reports live waits so
+      // the notification budget gets its rhythm and a late subscriber (or a
+      // board-only reader) still sees the one the runner reported.
+      runGuarded("TaskManager blocked waiting re-report", () => this.refreshBlocked());
       this.stopActivityWatch();
     }, this.options.stalledTickMs ?? STALLED_TICK_MS);
     timer.unref?.();
@@ -1170,6 +1269,14 @@ export class TaskManager {
           this.persist(task);
         },
         onProgress: (update) => {
+          // H5: the waiting marker is *not* activity. A child that has been
+          // staring at a dialog for ten minutes must not have its stall clock
+          // reset by the very signal that says it is stuck — but the marker
+          // itself still has to reach the record, which is what `observeBlocked`
+          // does before anything else touches the task.
+          if (update.blocked || update.blockedCleared) {
+            this.observeBlocked(task, update, Date.now());
+          }
           if (update.activityAt) {
             const observed = Date.parse(update.activityAt);
             const previous = parseTime(task.lastActivityAt);
@@ -1591,6 +1698,24 @@ export function stalledForSeconds(task: StalledView, now = Date.now()): number |
   const anchor = parseTime(task.stalledSinceAt);
   if (anchor === undefined) return undefined;
   return Math.max(0, Math.round((now - anchor) / 1_000));
+}
+
+/** H5 view of the waiting marker — see `isStalled` for the same per-attempt rule. */
+type BlockedView = Pick<TaskRecord, "status" | "blockedSince">;
+
+/**
+ * F1's sibling: is a *live* child currently waiting for a human? Like a stall
+ * this is an observation, not a status — a settled task can never read as
+ * blocked, because the wait it reported died with it.
+ */
+export function isBlocked(task: BlockedView): boolean {
+  return task.blockedSince !== undefined && isChildActive(task.status);
+}
+
+/** How long the current wait has been up, computed at read time. */
+export function blockedForSeconds(task: BlockedView, now = Date.now()): number | undefined {
+  if (!isBlocked(task) || task.blockedSince === undefined) return undefined;
+  return Math.max(0, Math.round((now - task.blockedSince) / 1_000));
 }
 
 /** `stalled: no activity for Ns`, recomputed at read time so the number keeps growing. */

@@ -29,7 +29,7 @@ import {
 import { openSessionPicker } from "./picker.ts";
 import { openLiveViewer } from "./live-viewer.ts";
 import { paneChildTabExists, runPaneChild, subagentDispatchBlocker } from "./pane-runner.ts";
-import { SuppressedPushNotifier } from "./push-notify.ts";
+import { BlockedWaitNotifier, SuppressedPushNotifier } from "./push-notify.ts";
 import { Herdr, detectContext } from "./herdr.ts";
 import { StateStore } from "./storage.ts";
 import { TaskManager, attemptDurationSeconds, isStalled, looksLikeProviderQuotaError, stalledForSeconds, stalledPhase } from "./task-manager.ts";
@@ -212,6 +212,18 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
     new Herdr(detectContext()).notify(title, body, sound);
   });
 
+  /**
+   * H5 (DESIGN-v2 §9): the same bystander shape for the *waiting* channel — one
+   * desktop notice per due beat, budgeted per episode (immediate, then every
+   * `PI_SIGMA_BLOCKED_REPEAT_MS`, silent after `PI_SIGMA_BLOCKED_NOTIFY_LIMIT`).
+   * The rhythm lives in `BlockedWaitNotifier`, so this call site only has to
+   * hand it the fact; `Herdr` stays a per-attempt stateless facade and every
+   * failure is contained inside the notifier, never in the supervision tick.
+   */
+  const blockedNotifier = new BlockedWaitNotifier((title, body, sound) => {
+    new Herdr(detectContext()).notify(title, body, sound);
+  });
+
   const getRuntime = (ctx: ExtensionContext | ExtensionCommandContext): RuntimeEntry | undefined => {
     const parent = ctx.sessionManager.getSessionFile();
     if (!parent) return undefined;
@@ -267,6 +279,24 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
           },
           { triggerTurn: true, deliverAs: "steer" },
         );
+      },
+      // H5: a child published a "waiting for a human" label. Report it, and only
+      // it: no cancel, no interrupt, no answering, no tab close, no status
+      // change — `blocked` is a marker on the record exactly like `stalled`, and
+      // the human in the child's tab is the only thing that can end the wait.
+      // Called both when the wait is raised (immediate first notice) and on the
+      // supervision tick (the repeats); the notifier's budget decides which of
+      // those calls actually reaches the desktop.
+      onBlockedWaiting: (task, info) => {
+        if (task.blockedSince === undefined) return;
+        blockedNotifier.notifyWaiting({
+          role: task.role,
+          taskId: task.taskId,
+          kind: task.blockedKind,
+          detail: task.blockedDetail,
+          blockedSince: task.blockedSince,
+          waitingSeconds: info.waitingSeconds,
+        });
       },
     });
     const entry = { key, manager } satisfies RuntimeEntry;

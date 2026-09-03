@@ -4,10 +4,12 @@
  */
 import type { TaskRecord, TaskStatus } from "./types.ts";
 
-// `blocked` is deliberately absent: it is a herdr *agent* state, not a
-// TaskStatus (the blocked-routing work in §9/H5 is still undone). Listing it
-// here only made the reader believe blocked children were treated as live —
-// tsc caught it as a literal outside the union.
+// `blocked` stays deliberately absent: it is a herdr *agent* state, and H5's
+// waiting signal is intentionally NOT an agent state either — the bridge writes
+// a `state_labels` entry orthogonal to the state machine (measured: releasing a
+// herdr `blocked` state lands on `done` 3 times out of 4, and `pane-runner.ts`
+// treats `idle|done` as terminal). A child waiting on a human is still running;
+// `task.blockedSince` is the marker, `LIVE_STATUSES` already covers it.
 const LIVE_STATUSES: readonly TaskStatus[] = ["queued", "starting", "running", "retrying"];
 const TERMINAL_STATUSES: readonly TaskStatus[] = ["completed", "failed", "cancelled", "orphaned"];
 

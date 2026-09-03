@@ -60,18 +60,42 @@ role + 客观文本 + 权限根，model 不参与指纹，所以覆盖既不扰�
 旧值恰好与墙钟上限（24h）齐平，使得满额长跑任务在后半段失去保护。单测钉住“TTL 必大于墙钟+保留期”
 且对 0/负/NaN 仍有正数兼底。
 
+## herdr 线上事实（H5 实测，别再试探）
+
+四条均由 `npm run probe:blocked`（23/23）与 `scripts/spike-blocked*.ts` 实测得到。每一条都推翻过
+一个看似合理的设计，记住比重新验证便宜：
+
+1. **`pane.report_agent` 的 `message` 不在线上**：事件 schema 没有 `message` 属性
+   （`herdr api schema --json`：`PaneReportAgentParams` 有、`PaneAgentStatusChangedEvent` 无），
+   父侧永远读不到。任何“靠状态上报带文本”的方案直接作废。
+2. **`state_labels` 是唯一可读文本通道**，且只认属主：孩子自己（pane 内进程）发
+   `pane.report_metadata{state_labels, ttl_ms}` 可读写入；父进程代写被接受（`{"type":"ok"}`）
+   但**不生效**（probe `c1`）—— 与 D21 钉子“父侧不得替 pane 报状态”同构。
+3. **退休靠 TTL，不靠 clear**：属主的 retire 写（空值 + `clear_state_labels:true` +
+   `applies_to_source`）被接受但标签不消，直到 TTL 到期才变成 `{"blocked":""}`（= 无等待）。
+   所以 `DEFAULT_BLOCKED_LABEL_TTL_MS` 同时是“陈旧 `⏸` 最长存活时间”，刷新间隔必须远小于它
+   （现 30s / 120s）。见 `runtime/blocked-policy.ts:118-140`。
+4. **刻意不驱动 herdr 的 `blocked` 状态机**：`pi.events.emit("herdr:blocked")` 确实能让
+   `herdr-agent-state.ts:187-195` 报出 blocked（灯会亮），但释放边 4 次里 3 次插入 `done`，
+   而 `runtime/pane-runner.ts:1245` 把 `idle|done` 当终止 → 会把“真人刚答完话”的孩子误判成
+   `missing_report` 并永久丢报告。H5 改成标签与状态正交，灯用 tab 的 `⏸` 补
+   （`rename` 不是状态上报，不碰 `runtime/pane-runner.ts:1157-1163` 的 D21 钉子）。
+
 ## P3 — 功能增量（按需，非欠债）
 
-5. **H5 blocked 路由**：权限类 blocked 挂起等真人 + 桌面通知重复提醒，父侧只有取消权、无批准权
-   （地基 D18 已通：`herdr-agent-state` 的 blocked 上报；`CHILD_FAILURE_KINDS` 尚无 `permission_blocked`，`runtime/types.ts:35-45`）。
+5. **H4 `/live` 跳转体验**：`runtime/live-policy.ts` 目前只管“选哪个 tab”；等真人的孩子除了
+   `⏸` tab 标记与 Job Board 的 `awaiting input` phase 外无入口区分，待定是否给 `⏸` 优先跳转权。
 
 ## 未验证（环境依赖，遇到再验，不主动排期）
 
-- H2-V：卡片在真人 TUI 的**折叠/展开两态观感**（缩进、背景、是否仍淹没屏幕）无法在测试中验证
-  （测试不导入 pi-tui），需主会话 `/reload` 后实收一条推送并按 ctrl+o 看。
-- V6b：第三方扩展自弹 dialog 如何归类为 `sigma:permission`（需 sigma-child 包 `ctx.ui`）
 - V4b：herdr socket 断线重连与事件丢失窗口（只测过 150s 健康窗口）
 - V11：报告长度逼近 TUI 极限时 jsonl 是否仍完整
+- V12：子侧 `blocked-bridge` 只测过 `confirm`；`select/input/editor/custom` 同源，但 `custom()`
+  固定不带 title（`dist/core/extensions/runner.js:279-280`）→ 永远只能归 `sigma:prompt`
+- V13：**mid-run `done` 既有风险**——完全不碰状态机时 herdr 也会在孩子运行中插 `done`
+  （probe 实录 `3s:idle -> 24s:working -> 25s:done -> 131s:done`，25s 那次转写里没有最终报告）。
+  probe 的轮询是模拟的，所以未证实生产会触发 `pane-runner.ts:1245→:1251→missing_report`；
+  要证实需一个带真对话框的长跑任务
 
 ## 部署
 

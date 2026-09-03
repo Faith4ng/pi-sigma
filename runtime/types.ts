@@ -168,6 +168,27 @@ export interface TaskRecord {
   stalledThresholdSeconds?: number;
   /** Phase text the stall interrupted; restored when the child comes back. */
   phaseBeforeStall?: string;
+  /**
+   * H5 (DESIGN-v2 §9) — 「blocked 等待真人」: the child opened a blocking dialog
+   * and is waiting for a human. **Reported, never acted on.**
+   *
+   * Same posture as F1's `stalled`: a marker, not a `TaskStatus`, so nothing
+   * here widens the state machine, the failure taxonomy or every switch on
+   * status. It is raised from the label the *child* published into herdr's pane
+   * metadata (`runtime/child/blocked-bridge.ts`) and cleared when that label
+   * disappears. The parent has cancel rights only — no code path here can
+   * answer a child's dialog.
+   *
+   * `blockedSince` is a **number (ms)**, not an ISO string, because it is the
+   * identity of one waiting episode for the notification budget
+   * (`push-notify.ts`): a second wait must produce a second value or it would
+   * be silenced by the first episode's spent budget.
+   */
+  blockedSince?: number;
+  /** `sigma:permission` / `sigma:prompt` — how to route the wait. */
+  blockedKind?: string;
+  /** The label body: which dialog, and what it is asking for. */
+  blockedDetail?: string;
   childSessionId?: string;
   childSessionPath?: string;
   reportPath?: string;
@@ -295,6 +316,14 @@ export interface TaskStatusView {
   stalledForSeconds?: number;
   /** The budget (seconds) that was exceeded — present only once stalled. */
   stalledAfterSeconds?: number;
+  /** H5: the live child is waiting for a human (reported, never acted on). */
+  blocked?: boolean;
+  /** H5: the routing kind of the wait (`sigma:permission` / `sigma:prompt`). */
+  blockedKind?: string;
+  /** H5: the label body — what the child is asking the human for. */
+  blockedDetail?: string;
+  /** Seconds the current wait has been up; present only while `blocked`. */
+  blockedForSeconds?: number;
   attemptNumber: number;
   lastFailureKind?: ChildFailureKind;
   securityWarnings: string[];
@@ -326,6 +355,14 @@ export interface TaskBoard {
     stalledForSeconds?: number;
     /** The budget (seconds) that was exceeded; present only while stalled. */
     stalledAfterSeconds?: number;
+    /** H5: an observation about a live child, never a status, never an action. */
+    blocked: boolean;
+    /** Seconds the wait has been up; present only while `blocked`. */
+    blockedForSeconds?: number;
+    /** H5: `sigma:permission` / `sigma:prompt`, while `blocked`. */
+    blockedKind?: string;
+    /** H5: what the child is asking the human for, while `blocked`. */
+    blockedDetail?: string;
     followUps: number;
     unackedFollowUps: number;
     reviveCount: number;
@@ -356,6 +393,27 @@ export interface ProgressUpdate {
   activityAt?: string;
   /** High-frequency update; persistence may be throttled. */
   transient?: boolean;
+  /**
+   * H5: the runner observed a waiting label on this pane. `since` is the first
+   * observation of *this* episode, which is what the notification budget counts.
+   */
+  blocked?: BlockedSignal;
+  /**
+   * H5: the label the runner had been reporting is gone — the human answered,
+   * or the child died and the label's TTL expired. Mutually exclusive with
+   * `blocked`; either way the waiting marker on the record must not survive it.
+   */
+  blockedCleared?: boolean;
+}
+
+/** One waiting label, decoded, as it travels to the manager. */
+export interface BlockedSignal {
+  /** `sigma:permission` / `sigma:prompt`, from the label prefix. */
+  kind?: string;
+  /** Label body: already single-line and length-capped by the encoder. */
+  detail?: string;
+  /** Wall clock (ms) of the first observation of *this* episode. */
+  since: number;
 }
 
 export interface ChildRunOptions {

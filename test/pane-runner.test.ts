@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import type { ChildRunOptions } from "../runtime/types.ts";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { buildBlockedLabel, decodeBlockedSignal } from "../runtime/blocked-policy.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -370,6 +371,86 @@ test("children still load herdr's state reporter, which is what lights the lamp"
   const agentDir = join(process.env.HOME ?? "/tmp", ".pi", "agent");
   const loaded = childExtensions("explorer", agentDir, src);
   assert.equal(loaded.some((path) => path.endsWith("herdr-agent-state.ts")), true);
+});
+
+// ────────────────────────────────────────────────────────────── H5 pins ──────
+//
+// 「blocked 等真人」 must be a *report*, and the supervisor's terminal judgement
+// must not learn anything about it. The judgement lives inline in `runPaneChild`
+// (no seam to drive it from a unit test), so these pins read the source of the
+// one block that may never change — which is exactly what they are for: a future
+// edit that lets a label settle a child, or that lets a release reach herdr's
+// state machine, fails here before it fails a live run.
+const RUNNER_SRC = readFileSync(join(import.meta.dirname, "..", "runtime", "pane-runner.ts"), "utf8");
+
+/** The source between two anchors, with the anchors themselves checked first. */
+function runnerSlice(from: string, to: string): string {
+  const start = RUNNER_SRC.indexOf(from);
+  assert.notEqual(start, -1, `anchor gone from pane-runner.ts: ${JSON.stringify(from)}`);
+  const end = RUNNER_SRC.indexOf(to, start);
+  assert.notEqual(end, -1, `anchor gone from pane-runner.ts: ${JSON.stringify(to)}`);
+  return RUNNER_SRC.slice(start, end);
+}
+
+test("H5: a waiting label cannot settle a child that is still mid-work", () => {
+  const label = buildBlockedLabel("confirm", "Authorize a path outside the authorized roots?");
+  // Both facts hold at the same time: the label is a real wait, and the
+  // transcript the settle reader looks at is unchanged by it.
+  assert.equal(decodeBlockedSignal(label).kind, "sigma:permission");
+  const midWork = [user("go"), assistant(text("looking now"), toolCall())];
+  assert.equal(lastSettledReport(midWork), null, "a label must not manufacture a report");
+  assert.equal(lastSettledReport([...midWork, user("answer"), assistant(text("done"))]), "done");
+
+  // The reader itself never looks at the label: its only inputs are the
+  // transcript and the delivered-user-message count.
+  const reader = runnerSlice("const settledTranscript = ", "while (report === null && !cancelled)");
+  assert.doesNotMatch(reader, /blocked|waiting/i, "settledTranscript() gained a waiting input");
+});
+
+test("H5: the terminal judgement is `idle || done` plus a report, and nothing else", () => {
+  const settle = runnerSlice('if (statusName === "idle" || statusName === "done") {', "await Promise.race([");
+  // The one-line condition, verbatim: this is the block `pane-runner.ts:1245` is
+  // forbidden to touch, so the pin asserts the text as well as the isolation.
+  assert.match(settle, /^if \(statusName === "idle" \|\| statusName === "done"\) \{/);
+  assert.match(settle, /report = settledTranscript\(\);/);
+  assert.match(settle, /failureKind = "missing_report"/);
+  for (const waitingOf of [/waitingSince/, /blockedDetail/, /blockedCleared/, /setWaitingMark/, /state_labels/, /decodeBlockedSignal/]) {
+    assert.doesNotMatch(settle, waitingOf, "the settle block reads the waiting state");
+  }
+});
+
+test("H5: clearing the label takes the waiting state and the tab mark down together", () => {
+  // The clear branch is driven by "no label", so an empty value is the trigger…
+  for (const gone of [undefined, null, "", "   "]) {
+    assert.equal(decodeBlockedSignal(gone).kind, null, String(gone));
+  }
+  // …and that one branch is what drops the marker, the phase detail and the ⏸.
+  const clear = runnerSlice("if (waitingSince === null) return;", "await socket.connect()");
+  assert.match(clear, /waitingSince = null;/);
+  assert.match(clear, /blockedDetail = null;/);
+  assert.match(clear, /blockedCleared: true/);
+  assert.match(clear, /setWaitingMark\(false\)/);
+  assert.ok(
+    clear.indexOf("waitingSince = null") < clear.indexOf("setWaitingMark(false)"),
+    "the mark must come down after the state is retired, or a failed rename leaves a stale ⏸",
+  );
+  // The ⏸ may never outlive the run either: teardown drops it before it renames.
+  const teardown = runnerSlice("const teardown = ", "const timer = setTimeout(");
+  assert.match(teardown, /markedWaiting = false;/);
+  assert.match(teardown, /renamePane\(paneId, toPaneLabel\(options\.role, taskId\.slice\(0, 4\), mark\)\)/);
+});
+
+test("H5: sigma never drives herdr's blocked state machine", () => {
+  // No `herdr:blocked` event, and no `report_agent` with a synthetic state —
+  // releasing one measured `done` on 3 of 4 edges (`scripts/spike-blocked*.ts`).
+  assert.doesNotMatch(RUNNER_SRC, /emit\(\s*["']herdr:blocked/);
+  // Asserted as a *call* (`x.reportAgentState(`): the file's own D21 comment
+  // mentions the method by name and must not be mistaken for using it.
+  assert.doesNotMatch(RUNNER_SRC, /\.reportAgentState\(/);
+  assert.doesNotMatch(RUNNER_SRC, /state:\s*["']blocked/);
+  // The waiting fact is read, never written, on the parent side; the only write
+  // is the display-only tab mark.
+  assert.equal(RUNNER_SRC.includes("reportPaneMetadata"), false, "the parent must not publish a child's label");
 });
 
 // The close fence is only as strong as the claim behind it: a claim that lapses
