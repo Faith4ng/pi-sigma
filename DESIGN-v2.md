@@ -901,3 +901,27 @@ completed (31s)
 - 当前 pi 的 herdr 上下文：`HERDR_ENV=1`、`HERDR_PANE_ID=wA:p1`、`HERDR_WORKSPACE_ID=wA`、protocol 20
 - reference：`/tmp/refs/hazat/pi-extension/subagents/{index,cmux,activity,status,session,subagent-done}.ts`；`/tmp/refs/amos-sub/pi-extension/subagents/{index,tmux,activity,status,session,subagent-done}.ts`、`tools/safe-bash.ts`、`agents/*.md`、`test/integration/harness.ts`
 - v1 证据：`runtime/runner.ts:189-206,664-666,705-725`、`runtime/live-viewer.ts:16-19,134,281`、`runtime/types.ts:14-22`
+
+---
+
+## 16. 假通过：本仓库踩过的三类（每次改动的门都从这里出发）
+
+### 16.1 计数脚本自己造 0
+
+`scripts/count-tests.ts` 在 suite 模式给 `ℹ tests 0` 补 `+1`，而 node 的 TAP 输出里根本没有那行 →
+"pass 0 / fail 0 / exit 0" 一路绿灯。判据：**门禁的数值必须能在原始输出里逐字找到**（`node --test test/x.test.ts | grep '^ℹ tests'`）。
+
+### 16.2 用脚本改文件之后，唯一有效的门是 `git diff`
+
+`typecheck` / `npm test` 全绿只证明"没有语法错、既有断言未坏"，**不证明你的改动存在**。
+
+实例：给 `transcriptActivityMs` 加"按 uuid 找回被 pi 改名的转录"。脚本先把新函数算进 `s`，随后又重新 `open(p).read()` 得到 `h`、在 `h` 上改 import 并写回——**函数体整段被丢弃，只有 import 留下**。于是 typecheck 0 error、测试全绿、`2f7e1fb` 的 message 描述了一段不存在的代码，之后六轮都在调一个不存在的实现。
+
+规则：
+- 写文件优先用 `edit`/`write` 工具，不要内联 python 打补丁
+- 脚本化编辑后**立刻** `git diff --stat` 并看关键 hunk，再谈编译与测试
+- 提交 message 声称"实现了 X"之前，`grep -c X` 一次
+
+### 16.3 "没有失败证据"不等于"没有风险"，反之亦然
+
+`stalled` 的转录 mtime 救援是否因 pi 改名而失效，是一个**未证**假设（见 §15 的 3i）：撤回改动不等于证明它错，测试失败也不等于实现对——那次失败纯粹因为实现不在树上。取证在先：先 dump 真实 running 孩子的 `attempts.at(-1)` / `childSessionPath` 与磁盘上同 uuid 的文件集合，再决定怎么写。
