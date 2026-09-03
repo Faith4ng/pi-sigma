@@ -1,18 +1,36 @@
 # pi-sigma-enhancements
 
-借鉴 oh-my-opencode-slim（omo-slim）编排机制，升级 pi-sigma extension 的 subagent 派发与交互能力。
+升级 pi-sigma extension 的 subagent 派发与交互能力：去百家之长，按自身架构消化重组，不绑定任何单一参考实现。
 
-- 设计文档：[DESIGN.md](./DESIGN.md)
+- 待办清单：[TODO.md](./TODO.md)（设计文档已删，考古见文末说明）
 - Runtime source：[`runtime/`](./runtime/)
 - Pi bootstrap source：[`bootstrap/pi-sigma.ts`](./bootstrap/pi-sigma.ts)
 - Live runtime：`~/.pi/agent/extensions/pi-sigma-runtime`（指向本仓库 `runtime/` 的 symlink）
 - 参考实现：[alvinunreal/oh-my-opencode-slim](https://github.com/alvinunreal/oh-my-opencode-slim)（`src/agents/orchestrator.ts`、`src/hooks/task-session-manager/`、`docs/background-orchestration.md`）
 
+## 借鉴来源
+
+各取所长，均已在实现中落地或留有代码注释引用：
+
+- [alvinunreal/oh-my-opencode-slim](https://github.com/alvinunreal/oh-my-opencode-slim)（omo-slim）
+  — 编排骨架的最初蓝本：orchestrator 与 task-session-manager 的派发/会话管理思路，
+  以及背景编排的交互模型（`docs/background-orchestration.md`）
+- hazat/pi-extension、amosblomqvist 的 pi-extension subagents
+  — 子代理生命周期的对照实现（activity/status/session/subagent-done 分层、
+  `agents/*.md` 角色档案的形态，后者是 TODO 中 H3 的参照）
+- tmux-pilot 与 libtmux 的自动化惯例
+  — pane 就绪判定：生命周期状态 + "回到可接受输入的 prompt"双条件、永远带硬超时
+  —— "Timing is a guess; a marker is a fact"（见 `runtime/pane-runner.ts` 注释）
+- herdr（本地 CLI）— pane/tab 基础设施本身：真实 TUI tab、
+  agent 状态上报、notify 与事件订阅（`runtime/herdr.ts`）
+- pi 官方 extension API 的边界即约束：session 生命周期、stale-ctx 语义、无内置 subagent ——
+  见各 timer/push 处注释（P0 修复 `8787834` 即源于此）
+
 ## 状态
 
 Phase 1、Phase 2、Phase 3 已实现：
 
-工具面为 **3 个**（v2 §7）：
+工具面为 **3 个**：
 
 - **`subagent`** — 派发（默认 fire-and-forget，报告自动以 steer 唤醒父回合）；`wait: true` 保留同步语义；
   `resume: <taskId>` 续跑 preserved child session（E6 / failed / cancelled / orphaned，权限不变，上限 3 次）
