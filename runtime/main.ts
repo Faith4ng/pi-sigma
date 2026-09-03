@@ -86,6 +86,42 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
   let activeSessionFile: string | undefined;
   let activePi: ExtensionAPI | undefined = pi;
 
+  type PiMessagePayload = Parameters<ExtensionAPI["sendMessage"]>;
+
+  /**
+   * P0 (Plan B): the API captured at registration goes stale after a session
+   * replacement or reload; calling `sendMessage` on it then throws — and from
+   * a timer callback that used to take the whole pi process down via
+   * uncaughtException. Every parent push goes through here: skip while
+   * retired, retire on the first stale failure, and never let a delivery
+   * failure (sync throw or rejected promise) escape. Same contract as the
+   * comment at `pushTerminalResult`: the Job Board still holds the report.
+   */
+  const markPushDeliveryDead = (error: unknown): void => {
+    const message = error instanceof Error ? error.message : String(error);
+    if (/stale/i.test(message)) {
+      activePi = undefined;
+      try {
+        console.error(`[pi-sigma] parent push disabled until the next session starts: ${message}`);
+      } catch {
+        // Reporting must never become the crash itself.
+      }
+    }
+  };
+
+  const deliverPiMessage = (...args: PiMessagePayload): void => {
+    const api = activePi;
+    if (!api) return;
+    try {
+      const result = api.sendMessage(...args) as unknown;
+      if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+        void Promise.resolve(result).catch(markPushDeliveryDead);
+      }
+    } catch (error) {
+      markPushDeliveryDead(error);
+    }
+  };
+
   const getRuntime = (ctx: ExtensionContext | ExtensionCommandContext): RuntimeEntry | undefined => {
     const parent = ctx.sessionManager.getSessionFile();
     if (!parent) return undefined;
@@ -108,7 +144,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         // Same session guard as the terminal push: never wake a conversation
         // the child was not dispatched from.
         if (activeSessionFile && resolve(activeSessionFile) !== key) return;
-        activePi?.sendMessage(
+        deliverPiMessage(
           {
             customType: "sigma_stalled",
             content:
@@ -198,7 +234,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         const followUp = task.childSessionPath
           ? `\n\nTranscript: ${task.childSessionPath}`
           : "";
-        activePi?.sendMessage(
+        deliverPiMessage(
           {
             customType: "sigma_result",
             content: `${head}\n\n${result.report || task.error || "(no report)"}${followUp}`,
@@ -658,6 +694,12 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
 
   pi.on("session_start", (_event, ctx) => {
     activeSessionFile = ctx.sessionManager.getSessionFile() ?? undefined;
+    // P0 (Plan B): re-arm the registration-time API for the new session. This
+    // extension's handlers keep firing across session boundaries on the same
+    // object, so an API retired at session_shutdown is restored here; if pi
+    // still considers it stale, the first failing push retires it again
+    // without crashing (see deliverPiMessage).
+    activePi = pi;
     getRuntime(ctx);
   });
 
@@ -666,7 +708,19 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
     // starts. Keep the process-wide private hook installed across that
     // boundary; otherwise /resume silently falls back to native behavior
     // after the first switch. The host process will discard the hook on quit.
+    //
+    // P0 (Plan B): the registration-time API must not be used across a session
+    // boundary — pi invalidates it ("This extension ctx is stale after session
+    // replacement or reload"). Retire it so every timer-side push degrades
+    // silently to the Job Board instead of crashing; session_start re-arms it.
+    activePi = undefined;
     if (event.reason === "quit" || event.reason === "reload") {
+      // These ends have no following session_start in this process. Stop every
+      // runtime's stalled-supervision tick so a timer left behind cannot keep
+      // firing against a dead session. Running children are NOT touched; a
+      // reload's fresh extension instance re-arms supervision from the
+      // persisted records on its own.
+      for (const entry of runtimes.values()) entry.manager.disposeWatch();
       uninstallSessionCompatibility();
     }
   });

@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { StringDecoder } from "node:string_decoder";
 import { appendLiveOutputDelta } from "./live-output.ts";
+import { runGuarded } from "./timer-guard.ts";
 import {
   ROLE_TOOLS,
   type ChildFailureKind,
@@ -366,13 +367,15 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
       }
       if (!killEscalationHandle) {
         killEscalationHandle = setTimeout(() => {
-          if (finished || !child.pid) return;
-          try {
-            if (platform() !== "win32") process.kill(-child.pid, "SIGKILL");
-            else child.kill("SIGKILL");
-          } catch {
-            // The process may already be gone.
-          }
+          runGuarded("runner kill escalation", () => {
+            if (finished || !child.pid) return;
+            try {
+              if (platform() !== "win32") process.kill(-child.pid, "SIGKILL");
+              else child.kill("SIGKILL");
+            } catch {
+              // The process may already be gone.
+            }
+          });
         }, 700);
         killEscalationHandle.unref();
       }
@@ -462,7 +465,7 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
       settleExitHandle = undefined;
       killProcessTree();
       if (!forceFinishHandle) {
-        forceFinishHandle = setTimeout(() => finish(code), CHILD_EXIT_GRACE_MS);
+        forceFinishHandle = setTimeout(() => runGuarded("runner force-finish after terminate", () => finish(code)), CHILD_EXIT_GRACE_MS);
         forceFinishHandle.unref();
       }
     };
@@ -491,13 +494,15 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
 
       return new Promise<ChildFollowUpResult>((resolveFollowUp) => {
         const timer = setTimeout(() => {
-          const pending = pendingFollowUps.get(requestId);
-          if (!pending) return;
-          pending.reported = true;
-          resolveFollowUp({
-            requestId,
-            queued: true,
-            warning: `child did not acknowledge the queued follow-up within ${FOLLOW_UP_ACK_TIMEOUT_MS / 1_000}s`,
+          runGuarded("runner follow-up acknowledgement timeout", () => {
+            const pending = pendingFollowUps.get(requestId);
+            if (!pending) return;
+            pending.reported = true;
+            resolveFollowUp({
+              requestId,
+              queued: true,
+              warning: `child did not acknowledge the queued follow-up within ${FOLLOW_UP_ACK_TIMEOUT_MS / 1_000}s`,
+            });
           });
         }, FOLLOW_UP_ACK_TIMEOUT_MS);
         timer.unref();
@@ -529,7 +534,9 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
       if (!child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.end();
       if (!settleExitHandle) {
         settleExitHandle = setTimeout(() => {
-          terminate("child did not exit after settling", 1, "settle_timeout", false);
+          runGuarded("runner settle-exit deadline", () => {
+            terminate("child did not exit after settling", 1, "settle_timeout", false);
+          });
         }, CHILD_EXIT_GRACE_MS);
         settleExitHandle.unref();
       }
@@ -708,29 +715,37 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
       Math.min(RPC_STARTUP_TIMEOUT_MS, options.timeoutSeconds * 1_000, options.idleTimeoutSeconds * 1_000),
     );
     startupTimeoutHandle = setTimeout(() => {
-      if (!rpcReady) terminate(`child RPC did not become ready within ${Math.ceil(startupTimeoutMs / 1_000)}s`, 1, "startup_timeout", true);
+      runGuarded("runner startup timeout", () => {
+        if (!rpcReady) terminate(`child RPC did not become ready within ${Math.ceil(startupTimeoutMs / 1_000)}s`, 1, "startup_timeout", true);
+      });
     }, startupTimeoutMs);
     startupTimeoutHandle.unref();
 
     wallTimeoutHandle = setTimeout(() => {
-      terminate(`child exceeded ${options.timeoutSeconds}s wall-clock timeout`, 124, "wall_timeout", false);
+      runGuarded("runner wall-clock timeout", () => {
+        terminate(`child exceeded ${options.timeoutSeconds}s wall-clock timeout`, 124, "wall_timeout", false);
+      });
     }, Math.max(1, options.timeoutSeconds) * 1_000);
     wallTimeoutHandle.unref();
 
     const idleTimeoutMs = Math.max(1, options.idleTimeoutSeconds) * 1_000;
     idleCheckHandle = setInterval(() => {
-      if (finished) return;
-      const idleMs = Date.now() - lastActivityAt;
-      if (idleMs >= idleTimeoutMs) {
-        terminate(`child produced no valid RPC activity for ${options.idleTimeoutSeconds}s`, 124, "idle_timeout", false);
-      }
+      runGuarded("runner idle check", () => {
+        if (finished) return;
+        const idleMs = Date.now() - lastActivityAt;
+        if (idleMs >= idleTimeoutMs) {
+          terminate(`child produced no valid RPC activity for ${options.idleTimeoutSeconds}s`, 124, "idle_timeout", false);
+        }
+      });
     }, Math.max(250, Math.min(1_000, Math.floor(idleTimeoutMs / 4))));
     idleCheckHandle.unref();
 
     heartbeatHandle = setInterval(() => {
-      if (finished) return;
-      const idleSeconds = Math.max(0, Math.floor((Date.now() - lastActivityAt) / 1_000));
-      progress(currentPhase, `last RPC activity ${idleSeconds}s ago`, { force: true, transient: true });
+      runGuarded("runner heartbeat", () => {
+        if (finished) return;
+        const idleSeconds = Math.max(0, Math.floor((Date.now() - lastActivityAt) / 1_000));
+        progress(currentPhase, `last RPC activity ${idleSeconds}s ago`, { force: true, transient: true });
+      });
     }, RPC_HEARTBEAT_MS);
     heartbeatHandle.unref();
 
@@ -745,7 +760,7 @@ export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResu
       settleExitHandle = undefined;
       killProcessTree();
       if (!forceFinishHandle) {
-        forceFinishHandle = setTimeout(() => finish(130), CHILD_EXIT_GRACE_MS);
+        forceFinishHandle = setTimeout(() => runGuarded("runner force-finish after abort", () => finish(130)), CHILD_EXIT_GRACE_MS);
         forceFinishHandle.unref();
       }
     };

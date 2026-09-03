@@ -14,6 +14,7 @@ import {
   resolveAuthorizedRoots,
 } from "./path-policy.ts";
 import { CHILD_CONTEXT_SOURCES, createAttemptId, findSessionFile, makeChildPrompt, makeChildSessionName, makeContinuationPrompt, makeRevivePrompt, makeSystemSnapshot, runPiChild } from "./runner.ts";
+import { runGuarded } from "./timer-guard.ts";
 import type {
   AttemptRecord,
   ChildFollowUpResult,
@@ -371,7 +372,10 @@ export class TaskManager {
   private watchActivity(): void {
     if (this.stalledTimer) return;
     const timer = setInterval(() => {
-      this.refreshStalled();
+      // Best-effort bystander: a throw here (e.g. a stale-push failure that
+      // escaped a callback) used to surface as uncaughtException and kill the
+      // whole pi process. Isolate it; the tick's bookkeeping below still runs.
+      runGuarded("TaskManager stalled supervision tick", () => this.refreshStalled());
       this.stopActivityWatch();
     }, this.options.stalledTickMs ?? STALLED_TICK_MS);
     timer.unref?.();
@@ -383,6 +387,19 @@ export class TaskManager {
     for (const task of this.records.values()) {
       if (isChildActive(task.status)) return;
     }
+    clearInterval(this.stalledTimer);
+    this.stalledTimer = undefined;
+  }
+
+  /**
+   * Stop the stalled-supervision tick unconditionally, without touching any
+   * child task, queue or waiter. This is the lifecycle half of the P0 fix:
+   * when the host session shuts down (quit/reload), the callbacks of a timer
+   * left behind would keep firing against a stale parent context for as long
+   * as this manager object is kept alive by its own interval.
+   */
+  disposeWatch(): void {
+    if (!this.stalledTimer) return;
     clearInterval(this.stalledTimer);
     this.stalledTimer = undefined;
   }
