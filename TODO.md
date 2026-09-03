@@ -2,17 +2,8 @@
 
 以代码现实为唯一事实来源。每条必须带证据（文件:行）；完成即删除该条，不留划线尸体。
 审计基线：V2 主干（pane 后端、3 工具面、push 交付、stalled 只报不杀、pane resume）与 E1-E8 全部已实现；
-P0 stale-ctx 崩溃已修（`8787834`）；tab 身份已统一到 taskId（`c39669e`）。
-
-## P1 — 行为与描述不一致
-
-1. **`idleTimeoutSeconds` 在 pane 后端是静默 no-op**。
-   工具描述向模型承诺 "No-valid-RPC-activity timeout, default 120 seconds"（`runtime/main.ts:267`），
-   但 `runtime/pane-runner.ts` 全文不实现 idle-kill，仅 rpc 后端有效（`runtime/runner.ts:725-735` 一带）。
-   决策二选一：pane 实现 idle 判定（用已有的 stable-idle 采样），或改描述并标注仅 rpc 后端生效。
-2. **stalled 判定无活体门（幽灵告警风险）**。
-   `observeActivity`（`runtime/task-manager.ts:291-340`）只按时间 + transcript mtime 判定，
-   不检查 pane/pid 存活。补：pane 在但记录未终态化才允许 raise；pane 已消失则直接终态化。
+P0 stale-ctx 崩溃已修（`8787834`）；tab 身份已统一到 taskId（`c39669e`）；P1 两条已收口
+（idleTimeoutSeconds 描述改明仅 rpc 后端生效；stalled 判定加活体门 isChildAlive，pane 查 pane、rpc 查 pid）。
 
 ## P2 — 体验收口
 

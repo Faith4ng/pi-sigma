@@ -18,6 +18,7 @@ import {
 } from "./path-policy.ts";
 import { openSessionPicker } from "./picker.ts";
 import { openLiveViewer } from "./live-viewer.ts";
+import { paneChildTabExists } from "./pane-runner.ts";
 import { runnerFor, selectBackend, type SigmaBackend } from "./backend.ts";
 import { Herdr, detectContext } from "./herdr.ts";
 import { StateStore } from "./storage.ts";
@@ -135,6 +136,24 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       sessionDir: ctx.sessionManager.getSessionDir(),
       store: new StateStore(ctx.cwd),
       runChild: runnerFor(choice.backend),
+      // P1 (stalled liveness gate): a stall is a report about a *live* child.
+      // A child we can prove is already gone must not raise a ghost marker —
+      // the runner's own exit detection / wall-clock path terminalizes it.
+      // "Cannot tell" (herdr unavailable, socket error, unknown pid) is
+      // `undefined` and keeps the pure time+transcript judgment.
+      isChildAlive: (task) => {
+        if (choice.backend === "pane") return paneChildTabExists(task.role, task.taskId);
+        // rpc backend: the child is the process we launched; pid 0 signal only
+        // checks existence. EPERM means the process exists without permission
+        // to signal it — that is still alive. Unknown pid: cannot tell.
+        if (!task.pid) return undefined;
+        try {
+          process.kill(task.pid, 0);
+          return true;
+        } catch (error) {
+          return (error as NodeJS.ErrnoException).code === "EPERM";
+        }
+      },
       // F1: report a degrading child once per episode and change nothing else.
       // No cancel, no interrupt, no tab close — the user's exit stays /live -> x.
       onActivityStalled: (task, info) => {
@@ -301,7 +320,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       task: Type.String({ description: "The complete task for the child" }),
       title: Type.Optional(Type.String({ description: "Deterministic display title; otherwise derived from task" })),
       timeoutSeconds: Type.Optional(Type.Number({ description: "Child wall-clock timeout, default 1800 seconds" })),
-      idleTimeoutSeconds: Type.Optional(Type.Number({ description: "No-valid-RPC-activity timeout, default 120 seconds and capped by timeoutSeconds" })),
+      idleTimeoutSeconds: Type.Optional(Type.Number({ description: "No-valid-RPC-activity timeout, default 120 seconds and capped by timeoutSeconds. Only used by the rpc backend; the pane backend never idle-kills its child (stalled is report-only; the only exits are /live -> x or the wall timeout)." })),
       model: Type.Optional(Type.String({ description: "Optional provider/model or model id override" })),
       workspaceRoot: Type.Optional(Type.String({ description: "Child local-read workspace; required for fixer and otherwise defaults to the parent cwd" })),
       authorizedPaths: Type.Optional(Type.Array(Type.String(), { description: "Additional local read roots, or fixer write roots, requiring visible authorization" })),

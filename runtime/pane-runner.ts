@@ -512,6 +512,24 @@ export function paneRunTarget(role: ChildRunOptions["role"], taskId: string): { 
 }
 
 /**
+ * Does a live pane/tab still exist for this (role, taskId) tab identity right
+ * now? The stalled liveness gate's pane half: a vanished tab means the child
+ * process is gone, and a stall report about it would be a ghost alarm.
+ * "Cannot tell" (herdr unavailable, socket error) is `undefined`, never
+ * `false` — an infrastructure failure must not read as evidence of death.
+ */
+export function paneChildTabExists(role: ChildRunOptions["role"], taskId: string): boolean | undefined {
+  if (!taskId) return undefined;
+  const herdr = new Herdr(detectContext());
+  if (!herdr.available) return undefined;
+  try {
+    return herdr.findTabByLabel(paneRunTarget(role, taskId).label) !== undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Focus the child's real herdr tab (pane backend). The tab is fully
  * reconstructable from (role, taskId) — no stored handle is needed, so this
  * also works after a `/reload` wiped the in-process ownership registry.
@@ -730,6 +748,11 @@ export function releaseTranscriptOwner(
 }
 
 export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunResult> {
+  // P1: `options.idleTimeoutSeconds` is deliberately a no-op here. The pane
+  // backend never idle-kills its child — a silent stretch is reported through
+  // the stalled channel (report-only) and the only exits are /live -> x or the
+  // wall timeout below. Only the rpc backend (`runPiChild`) implements an
+  // idle timeout; the field is rpc semantics carried by the shared contract.
   const startedAt = new Date().toISOString();
   const herdr = new Herdr();
   if (!childTabsSwept) {

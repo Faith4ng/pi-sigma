@@ -14,7 +14,7 @@ import {
   resolveAuthorizedRoots,
 } from "./path-policy.ts";
 import { CHILD_CONTEXT_SOURCES, createAttemptId, findSessionFile, makeChildPrompt, makeChildSessionName, makeContinuationPrompt, makeRevivePrompt, makeSystemSnapshot, runPiChild } from "./runner.ts";
-import { runGuarded } from "./timer-guard.ts";
+import { reportSuppressed, runGuarded } from "./timer-guard.ts";
 import type {
   AttemptRecord,
   ChildFollowUpResult,
@@ -111,6 +111,16 @@ interface TaskManagerOptions {
    * Report-only by contract — it must not cancel, interrupt or close anything.
    */
   onActivityStalled?: (task: TaskRecord, info: { idleSeconds: number; thresholdSeconds: number }) => void;
+  /**
+   * P1 (stalled liveness gate): best-effort verdict on whether `task`'s child
+   * still exists outside this process's bookkeeping — a live pane/tab for the
+   * pane backend, a live pid for the rpc backend. `undefined` means "cannot
+   * tell" and keeps the pure time+transcript judgment; `false` vetoes the
+   * raise, because a confirmed-dead child is terminalized by the runner's own
+   * exit detection / wall-clock path and the stalled channel must never
+   * report a ghost. The manager stays unaware of herdr/process details.
+   */
+  isChildAlive?: (task: TaskRecord) => boolean | undefined;
 }
 
 type ChildRunner = (options: ChildRunOptions) => Promise<ChildRunResult>;
@@ -302,6 +312,11 @@ export class TaskManager {
     }
 
     if (task.stalled) return false;
+    // P1 liveness gate: only raise the marker for a child we cannot prove dead.
+    // A child we CAN prove is gone is a ghost in waiting — the runner's own
+    // exit detection / wall-clock path terminalizes it, and this channel never
+    // reports a stall for something that no longer exists.
+    if (this.childProvenDead(task)) return false;
     const idleSeconds = Math.max(0, Math.round(idleMs / 1_000));
     const thresholdSeconds = Math.max(1, Math.round(thresholdMs / 1_000));
     task.stalled = true;
@@ -366,6 +381,22 @@ export class TaskManager {
   /** The budget in force for this manager (injected in tests, env otherwise). */
   private stalledBudgetMs(): number {
     return this.options.stalledThresholdMs ?? STALLED_THRESHOLD_MS;
+  }
+
+  /**
+   * `true` only when the injected liveness check positively says the child is
+   * gone. No callback, `undefined`, or a throwing callback all read as
+   * "cannot tell" and keep the time+transcript judgment; the gate's own
+   * failure must never escape into the supervision tick.
+   */
+  private childProvenDead(task: TaskRecord): boolean {
+    if (!this.options.isChildAlive) return false;
+    try {
+      return this.options.isChildAlive(task) === false;
+    } catch (error) {
+      reportSuppressed("TaskManager child liveness gate", error);
+      return false;
+    }
   }
 
   /** Arm the supervision tick while children are live; unref'd, so it never holds the process. */
@@ -1589,6 +1620,11 @@ function clampTimeout(value: number | undefined): number {
   return Math.max(1, Math.min(24 * 60 * 60, Math.floor(value as number)));
 }
 
+/**
+ * rpc-backend semantics: only `runPiChild` enforces this budget (its idle
+ * check interval). The pane runner deliberately ignores the field — a pane
+ * child is never idle-killed; see the note in `runPaneChild`.
+ */
 function clampIdleTimeout(value: number | undefined, wallTimeoutSeconds: number): number {
   const fallback = Math.min(120, wallTimeoutSeconds);
   if (!Number.isFinite(value)) return fallback;

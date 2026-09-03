@@ -97,6 +97,7 @@ function createHarness(
   options: {
     stalledThresholdMs?: number;
     stalledTickMs?: number;
+    isChildAlive?: (task: TaskRecord) => boolean | undefined;
     runChild?: (options: ChildRunOptions, control: ChildControl) => Promise<ChildRunResult>;
   } = {},
 ): Harness {
@@ -161,6 +162,7 @@ function createHarness(
       // itself and its env override are pinned in their own test below.
       stalledThresholdMs: options.stalledThresholdMs ?? DEFAULT_STALLED_THRESHOLD_MS,
       stalledTickMs: options.stalledTickMs,
+      isChildAlive: options.isChildAlive,
       runChild: (childOptions) => runChild(childOptions, control),
       onActivityStalled: (task, info) => {
         reports.push({ taskId: task.taskId, idleSeconds: info.idleSeconds, thresholdSeconds: info.thresholdSeconds });
@@ -355,6 +357,85 @@ test("a heartbeat that repeats the previous activity timestamp does not un-stall
     harness.progress(child, "assistant response complete", activityAt + 300_000);
     assert.equal(task.stalled, false);
     assert.equal(task.lastActivityAt, new Date(activityAt + 300_000).toISOString());
+  } finally {
+    harness.finishChild();
+    cleanup(harness);
+  }
+});
+
+test("a proven-dead child never raises the stalled marker (liveness gate)", async () => {
+  const verdicts: string[] = [];
+  const harness = createHarness({
+    isChildAlive: (task) => {
+      verdicts.push(task.taskId);
+      return false;
+    },
+  });
+  try {
+    const spawned = harness.manager.spawn(request(harness, "the gate must veto ghosts"), {});
+    const child = await harness.entered();
+    child.onStarted?.(process.pid, undefined);
+    const task = harness.manager.get(spawned.task.taskId)!;
+    const activityAt = Date.now();
+    harness.progress(child, "child working", activityAt);
+
+    const late = activityAt + DEFAULT_STALLED_THRESHOLD_MS + 5_000;
+    harness.manager.refreshStalled(late);
+    assert.ok(verdicts.includes(task.taskId), "the liveness gate was consulted before raising");
+    assert.equal(task.stalled, false, "a confirmed-dead child is not reported stalled");
+    assert.equal(isStalled(task), false);
+    assert.doesNotMatch(task.currentPhase ?? "", /stalled/);
+    assert.deepEqual(harness.reports, [], "no onActivityStalled callback for a dead child");
+    // The gate is a veto, not an action: the record itself is untouched.
+    assert.equal(task.status, "running");
+    assert.equal(task.pid, process.pid);
+    assert.equal(child.signal.aborted, false);
+  } finally {
+    harness.finishChild();
+    cleanup(harness);
+  }
+});
+
+test("a provably-alive child raises the stalled marker exactly as before (liveness gate)", async () => {
+  const harness = createHarness({ isChildAlive: () => true });
+  try {
+    const spawned = harness.manager.spawn(request(harness, "an alive child still stalls"), {});
+    const child = await harness.entered();
+    child.onStarted?.(process.pid, undefined);
+    const task = harness.manager.get(spawned.task.taskId)!;
+    const activityAt = Date.now();
+    harness.progress(child, "child working", activityAt);
+
+    const stalledAt = activityAt + DEFAULT_STALLED_THRESHOLD_MS + 1_000;
+    harness.manager.refreshStalled(stalledAt);
+    assert.equal(task.stalled, true);
+    assert.match(task.currentPhase ?? "", /stalled: no activity for 181s/);
+    assert.deepEqual(harness.reports, [{ taskId: task.taskId, idleSeconds: 181, thresholdSeconds: 180 }]);
+    assert.equal(child.signal.aborted, false);
+  } finally {
+    harness.finishChild();
+    cleanup(harness);
+  }
+});
+
+test("a throwing liveness callback reads as \"cannot tell\" and does not suppress the raise", async () => {
+  const harness = createHarness({
+    isChildAlive: () => {
+      throw new Error("herdr socket exploded");
+    },
+  });
+  try {
+    const spawned = harness.manager.spawn(request(harness, "a broken gate degrades to detection"), {});
+    const child = await harness.entered();
+    child.onStarted?.(process.pid, undefined);
+    const task = harness.manager.get(spawned.task.taskId)!;
+    const activityAt = Date.now();
+    harness.progress(child, "child working", activityAt);
+
+    const stalledAt = activityAt + DEFAULT_STALLED_THRESHOLD_MS + 1_000;
+    harness.manager.refreshStalled(stalledAt);
+    assert.equal(task.stalled, true, "a gate failure must not silence the channel");
+    assert.deepEqual(harness.reports, [{ taskId: task.taskId, idleSeconds: 181, thresholdSeconds: 180 }]);
   } finally {
     harness.finishChild();
     cleanup(harness);
