@@ -418,7 +418,7 @@ v1 行为 = 全部 dialog 静默 `cancelled`（`runner.ts:664-666`），父不�
 > 本轮就出现过：`待做` 里还挂着早已完成的 H1-b/H1-c，以及一句已被实测推翻的
 > "D17 blocked-on-herdr"。
 
-### 当前状态（基线 commit `1c9fdb9`，2 个提交：`d4b1ebf` fixer run 策略 → `1c9fdb9` pane 后端）
+### 当前状态（交接链路 `5dd9082 → a94f2c0 → 703776f → 2f7e1fb → dc06624 → 8a00703 → probe-stalled → 本文档更正`，工作树干净）
 
 | 里程碑 | 状态 | 证据 / 缺口 |
 |---|---|---|
@@ -431,12 +431,48 @@ v1 行为 = 全部 dialog 静默 `cancelled`（`runner.ts:664-666`），父不�
 | 就绪门（加强版：稳定 idle + 超时快照 + 可见判决） | ✅ | `probe:pane` **20/20**；`phases: child ready in pane \| child at a stable prompt \| child working \| task delivered` |
 | D22 kill-switch 未知取值 | ✅ | 4 类取值钉死，含"强制 rpc 时不得探测" |
 | **D17 pane resume** | ✅ **已闭合并放开** | `verify-pane-resume` **PASS**：同文件原地续写、session id 保留、两轮恰好 2 条 user 消息；`main.ts` 的拒绝分支已删除。回归尺子：`npm run verify:pane:resume` |
-| **H2 剩余三项** | ❌ | 父侧 cancel 出口（今天只能去 tab 里手工打断）、`stalled` 只报不杀的收口、结果卡渲染 |
+| **H2 剩余三项** | ❌ | 父侧 cancel 出口（今天只能去 tab 里手工打断）、**结果卡渲染**；第三项 stalled 已落 `703776f`，**3f 已闭**（`probe:stalled` 7/7 ×3 真跑），收口只剩 3e 与 3g |
 | **H3 角色档案** | ❌ | 工具面目前只有 `ROLE_TOOLS`，explorer 仍拿得到 bash |
 | **H5-blocked 路由** | ❌ 未做 | 地基已在 D18 打通 |
 | **rpc fallback 是否会退化** | ❓ 未验 | 本轮所有验收只覆盖 pane 路径；rpc 侧无预写 header、无父链接 |
-| 单元层 | ✅ | `npm test` **90/90** |
+| 单元层 | ✅ | `npm test` **112/112**、typecheck 0 real / 0 noise；`probe:pane` **20/20**；`probe:stalled` **7/7 ×3** |
 | 安装链路 | ✅ | `verify-runtime-link.sh` → in sync |
+
+### 交接（本会话暂停；下一会话从这里接手）
+
+**接手前先确认环境一致**（30 秒，别用叙述代替）：
+
+```bash
+cd /home/oyxl/Projects/pi-sigma-enhancements && git log --oneline -3 && git status --short
+npm test                                   # 期望 107/107 + typecheck 0/0
+~/Tools/scripts/idle-run 75 780 -- npm run probe:pane   # 期望 20/20，无残留 tab
+```
+
+**HEAD 里确实有的**（逐条可回查）：
+
+| 提交 | 内容 | 证据状态 |
+|---|---|---|
+| `5dd9082` | `attemptDurationSeconds` 只计本轮 | 单测钉住 |
+| `a94f2c0` | `/live` 认 tab 上那串 session 前缀（别名解析，歧义时拒猜） | 单测 + 真人待验 |
+| `703776f` | **F1 `stalled` 判定，只报不杀**（阈值 180s、三来源活动信号、5 个清标点、Job Board/`/tasks`/详情四处呈现、steer 推送上限 2） | 单测 8 条厚覆盖 **+ 真实孩子上 3/3 次观察到标记升起与清除**（`probe:stalled` 7/7，注入 20s 预算，监督 tick 独自判定） |
+| `2f7e1fb` | `idle-run` 对策略**透明**（递归校验 `--` 后的命令、resolved 绝对路径匹配、禁嵌套） | 单测钉住 `-- rm -rf` / `-- bash -c` / `-- node -e` 仍被拒 |
+| `dc06624` + `8a00703` | 撤回**从未存在**的转录 heal 的悬空 import；§16 假通过清单 | 见 §16.2，本会话最重要的教训 |
+
+**HEAD 里没有的（别以为有）**：
+
+- 转录改名 heal（`newestTranscriptFor` / `noteTranscriptMoved`）**从未进树**。`2f7e1fb` 的 message 描述了它，`dc06624` 已纠正。→ **3i 已被反例否证**（`probe:stalled` 3/3：记录路径全程存在且持续增长、目录里带该 uuid 的文件只有 1 个），**不要再按“pi 改名”假设重写**。同时留下更硬的一条：3 次运行清除 stalled **全部**靠转录 mtime 救援，没有一次来自 progress——真实 pane 孩子单回合内根本不发 progress，所以 `transcriptActivityMs` 是这条路径上**唯一**的救命信号，它一坏 180s 阈值就会常态化误报（→ 提高 3g 的优先级）。
+- **3e**（`stalled` 会给已消失的记录 nag 一次）**未修**。它与 3i 极可能同根因，但**没有任何证据支持这个因果**——今晚那次 `stalled` 通知对应的孩子没有活体对应（`active: []`、0 个 running 记录、全库按 uuid 搜不到转录、无 tab），这既是事实也是谜。**3f 给了它一条约束**：真孩子的 mtime 与 progress 信号都被证明是好的，所以幽灵不可能来自“读不到活动”，只能来自“记录还活着而孩子早死了”——修法因此是**活体门**（pane 存活 + 记录未被终态化才允许标 stalled），不是活动信号加固。
+
+**派发的真实结局（我差点把交接写反）**：两次 `subagent` 都回 `No result provided`，我便写下“两次都被拒”——**错**。Job Board 里 `775c9629 “3f 端到端” status=completed`，磁盘上有 `scripts/probe-stalled.ts`（30KB）+ `package.json` 新 script + 5 条离线测试，`npm test` 112/112 我亲自验过。⇒ **该返回值只说明“结果没交到我手上”，不说明孩子没跑**；判据只能是 `subagent_status` + 磁盘现场。教训并入 §16.4。只有“3i 取证”确实没有对应记录（探针运行中反倒看到一个来源未查的 `σ fixer·26a8` tab）。
+
+1. **3i 不必按原样重做**（假设已被 3f 否证）。要闭合它请改做：**复现今晚那次幽灵告警**（记录在、`active: []`、无转录、无 tab），并顺带覆盖 `pane disappeared` 与 workspace 换代（`wA→wD`）两条路径。
+1x. **（原文，供对照）3i（取证，应拆成只读一步）**——把自己当样本：读自己那条 `tasks/*.json` 的 `childSessionPath` / `attempts[].sessionPath`，`test -e` 那个路径，再 `ls | grep <uuid>` 看同 uuid 文件名集合与 mtime（间隔 20s 采两次）。三选一结论：(A) 改名成立→才允许动 `runtime/task-manager.ts` + 新 `test/transcript-heal.test.ts`；(B) 不成立→F1 信号是好的，误报另有原因；(C) 样本不足。**建议改用 explorer 做第 1 步**（只读、无写权限诉求），把"若 (A) 才实现"作为第二跳——被拒原因未知，但把取证与实现塞进同一个 fixer 任务、且授权 `/home/oyxl/.pi/agent/sessions`（家目录子树），是嫌疑最大的两处。
+2. **3e（下一个最该做）**——给 `stalled` 加**活体门**：只有该任务仍有可指认的活 attempt（pane 存活 + 记录未被终态化）时才允许标 stalled，否则宁可什么都不报。3f 提供了约束性反例：真孩子的 mtime 信号完好，所以幽灵不可能来自“读不到活动”，只能来自“记录还活着而孩子早死了”。
+2x. **（已完成，任务书留档）3f（端到端观察 stalled）**——写 `scripts/probe-stalled.ts` + `package.json` 一条 `probe:stalled`：阈值用 **构造选项注入**（`TaskManager` 支持，见 `test/stalled.test.ts`；注意 `STALLED_THRESHOLD_MS` 是模块加载时从 env 算的，改 env 需重启父进程，别走这条路），跑 4 项断言：标起来 / 落下去（phase 恢复真实文本）/ 全程 `status===running` 且 `pid` 不变且 abort 未触发 / 顺带观测 `childSessionPath` 是否存在（**只观测不断言**，3i 在独立取证）。禁止改 `runtime/*`。
+3. **3g（真正的分辨率修复，落在 `pane-runner.ts`）**——`activityAt` 只在 herdr 状态**跃变**时发，所以阈值只能取 180s 兜；要降到 30-60s，需把 tool 级事件（`report_metadata --token sigma.tool=<name>`）或 `pane read` 尾部哈希变化接到同一个 `progress()`。这是 F1 的上限，不是它的补丁。
+
+**纪律（本会话实证过的四条）**：脚本化编辑后立刻 `git diff --stat`，只有 import 变化就是没落地（§16.2）；绿灯只证明既有断言未坏；并发有孩子活着时**禁止按 `σ` 前缀批量回收 tab**，逐个核对 label 与自己孩子的短 id（`probe-stalled` 已把这条写成离线测试：只有本次运行自己的 tab 可被回收）；以及**判断派发结局只能看 `subagent_status` + 磁盘现场，不能看工具返回值**（§16.4）。
+
 
 已知未消除的耦合（不是待做，是要盯着的风险）：
 1. 就绪判定用的是 `agent_status === "idle"`——这是我**推断**出的 herdr 行为契约，herdr 文档没写。
@@ -921,6 +957,12 @@ completed (31s)
 - 写文件优先用 `edit`/`write` 工具，不要内联 python 打补丁
 - 脚本化编辑后**立刻** `git diff --stat` 并看关键 hunk，再谈编译与测试
 - 提交 message 声称"实现了 X"之前，`grep -c X` 一次
+
+### 16.4 工具的“没结果”不等于“没执行”
+
+`subagent` 返回 `No result provided` 时我写成“两次派发都被拒绝”。真相：其中一次**跑完并交付了 30KB 探针 + 5 条测试 + 112/112**。判据只能是 `subagent_status` 的 Job Board 与磁盘现场（新文件、mtime），不是工具返回值。写交接文档时这条尤其致命——下一个会话若照着“没跑”去重发，就会把已完成的交付变成重复劳动。
+
+同一小时还出现过第三例：我给 `§16.3` 打的补丁连续两次因**自身脚本的引号问题**没 parse，于是文档里那句错误论断一直活着——`git diff` 是唯一能说清“改没改上”的东西。
 
 ### 16.3 "没有失败证据"不等于"没有风险"，反之亦然
 
