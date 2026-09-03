@@ -49,7 +49,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { detectContext, Herdr } from "../runtime/herdr.ts";
 import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
-import { paneBackendAvailable, runPaneChild } from "../runtime/pane-runner.ts";
+import { paneBackendAvailable, paneChildTabExists, runPaneChild } from "../runtime/pane-runner.ts";
 import { StateStore } from "../runtime/storage.ts";
 import { releaseTabClaim } from "../runtime/tab-claims.ts";
 import { DEFAULT_STALLED_THRESHOLD_MS, TaskManager } from "../runtime/task-manager.ts";
@@ -268,6 +268,12 @@ async function main(): Promise<void> {
     // §15 3f: the injection seam. Everything else is production code paths.
     stalledThresholdMs: budgetMs,
     stalledTickMs: TICK_MS,
+    // P1 liveness gate (same wiring as `runtime/main.ts`): a *pane* child is
+    // alive while its own tab exists. The probe spawns a real child tab and
+    // waits for it before any verdict, so this can only ever confirm "alive"
+    // for the watched child — the 7 checks' semantics are unchanged; a herdr
+    // that cannot tell returns `undefined` and the pure time judgment stands.
+    isChildAlive: (task) => paneChildTabExists(task.role, task.taskId),
     onActivityStalled: (task, info) => {
       stallReports.push({ at: Date.now(), ...info });
       log(`onActivityStalled fired: ${task.taskId.slice(0, 8)} idle=${info.idleSeconds}s threshold=${info.thresholdSeconds}s (report-only callback)`);

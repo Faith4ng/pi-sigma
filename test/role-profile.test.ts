@@ -1,0 +1,185 @@
+/**
+ * H3 role profiles: the parse, the two failure tiers, and the wiring that keeps
+ * `--tools`, the child guard's env boundary, and the assembled prompt all
+ * sourced from the *same* profile object the manager resolved once per attempt.
+ */
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { CHILD_DISCIPLINE, ROLE_INSTRUCTIONS, makeChildPrompt, makeRevivePrompt } from "../runtime/child-prompt.ts";
+import { buildPaneChildArgs, childEnv, childToolBoundary } from "../runtime/pane-runner.ts";
+import {
+  ROLE_PROFILE_DIR,
+  builtinRoleProfile,
+  loadRoleProfile,
+  loadRoleProfileFrom,
+  parseRoleProfile,
+  type RoleProfile,
+} from "../runtime/role-profile.ts";
+import { ROLES, ROLE_TOOLS, type ChildRunOptions, type SigmaRole } from "../runtime/types.ts";
+
+const base = {
+  role: "explorer",
+  taskId: "1f0e7b8c-2d3a-4e5f-9a0b-1c2d3e4f5a6b",
+  sessionId: "85c8b9c2-7809-4038-bcf1-eaa7b507563f",
+  sessionDir: "/tmp/sessions",
+  name: "explorer: profile wiring",
+  parentSessionPath: "/tmp/parent.jsonl",
+  timeoutSeconds: 60,
+  signal: new AbortController().signal,
+} as ChildRunOptions;
+
+// ─────────────────────────────────────────────────── frontmatter parsing ──────
+
+test("a valid profile parses both the block list and the inline comma form", () => {
+  const block = parseRoleProfile(
+    "explorer",
+    ["---", "tools:", "  - read", "  - grep, find", "  - ls", "---", "", "You are Pi Sigma's explorer role.", "Body line."].join("\n"),
+    "test:block",
+  );
+  // Inline commas inside the block form, de-duplicated, all land in one list.
+  assert.deepEqual(block.tools, ["read", "grep", "find", "ls"]);
+  assert.equal(block.instructions, "You are Pi Sigma's explorer role.\nBody line.");
+
+  const inline = parseRoleProfile("explorer", "---\ntools: read, grep, find, ls\n---\n\nRead-only body.\n", "test:inline");
+  assert.deepEqual(inline.tools, ["read", "grep", "find", "ls"]);
+  assert.equal(inline.instructions, "Read-only body.");
+});
+
+test("a corrupt profile is refused with the role name and the reason (every shape)", () => {
+  const corrupt: Array<[string, string, RegExp]> = [
+    ["no opening frontmatter", "tools: read\n\nbody", /role profile for "explorer" must open with a "---"/],
+    ["unclosed frontmatter", "---\ntools: read\n\nbody", /frontmatter for role "explorer" is never closed/],
+    ["unknown key", "---\nmodel: sonnet\ntools: read\n---\nbody", /unknown frontmatter key "model" for role "explorer"/],
+    ["missing tools", "---\n---\nbody", /has no "tools" key/],
+    ["empty tools list", "---\ntools:\n---\nbody", /"tools" list for role "explorer" is empty/],
+    ["unparseable line", "---\ntools: read\nnot a key\n---\nbody", /cannot parse frontmatter line/],
+    ["unknown tool", "---\ntools: read, bash\n---\nbody", /declares unknown tool "bash"/],
+    ["empty body", "---\ntools: read\n---\n", /empty instruction body/],
+  ];
+  for (const [name, text, reason] of corrupt) {
+    assert.throws(() => parseRoleProfile("explorer", text, `test:${name}`), reason, name);
+  }
+});
+
+test("an unknown tool in a file profile is rejected at load, not silently dropped", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sigma-profile-unknown-"));
+  writeFileSync(join(dir, "fixer.md"), "---\ntools: read, sudo\n---\nbody\n", "utf8");
+  assert.throws(() => loadRoleProfileFrom(dir, "fixer"), /role "fixer" declares unknown tool "sudo"/);
+});
+
+// ────────────────────────────────────────────────── missing-file fallback ─────
+
+test("a missing profile file falls back to the built-ins with a one-time stderr note", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sigma-profile-missing-"));
+  const stderr: string[] = [];
+  const original = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((chunk: any) => {
+    stderr.push(String(chunk));
+    return true;
+  }) as typeof process.stderr.write;
+  try {
+    for (let round = 0; round < 3; round += 1) {
+      const profile = loadRoleProfileFrom(dir, "librarian");
+      assert.equal(profile.source, "builtin");
+      assert.deepEqual([...profile.tools], [...ROLE_TOOLS.librarian]);
+      assert.equal(profile.instructions, ROLE_INSTRUCTIONS.librarian);
+    }
+  } finally {
+    process.stderr.write = original;
+  }
+  // `reportSuppressed` style: it reports, and it never repeats per (dir, role).
+  assert.equal(stderr.length, 1, `expected exactly one fallback note, got ${stderr.length}`);
+  assert.match(stderr[0], /\[pi-sigma\] role profile .+librarian\.md not found; role "librarian" falls back/);
+});
+
+test("the shipped runtime/agents profiles equal the built-in fallback (drift guard)", () => {
+  for (const role of ROLES as readonly SigmaRole[]) {
+    const file = loadRoleProfileFrom(ROLE_PROFILE_DIR, role);
+    assert.equal(file.source, "file", `${role}.md must exist in the shipped profile dir`);
+    assert.deepEqual([...file.tools], [...ROLE_TOOLS[role]], `${role} file tools must match the built-in table`);
+    assert.equal(file.instructions, builtinRoleProfile(role).instructions, `${role} file body must match the built-in text`);
+  }
+  // `loadRoleProfile()` reads exactly that directory.
+  assert.equal(loadRoleProfile("explorer").source, "file");
+});
+
+// ────────────────────────────────────── `--tools` / guard same-source wiring ──
+
+test("--tools, PI_SIGMA_ALLOWED_TOOLS and options.profile are one boundary, not three", () => {
+  const profile: RoleProfile = { tools: ["read", "grep", "ls"], instructions: "custom body", source: "file" };
+
+  const args = buildPaneChildArgs({ ...base, profile }, "/agent", "/src");
+  const toolsArg = args[args.indexOf("--tools") + 1];
+  assert.equal(toolsArg, "read,grep,ls", "argv must carry the profile tools, not the built-in explorer list");
+
+  const env = childEnv({ ...base, profile });
+  assert.deepEqual(JSON.parse(env.PI_SIGMA_ALLOWED_TOOLS), [...profile.tools]);
+  // The exact same-source claim: whatever argv advertises, the guard enforces.
+  assert.deepEqual(JSON.parse(env.PI_SIGMA_ALLOWED_TOOLS), toolsArg.split(","));
+  assert.deepEqual([...childToolBoundary({ ...base, profile })], [...profile.tools]);
+
+  // No profile (old tests, probes, hand-built options): both channels fall
+  // back to the built-in table for the role — nothing dangles.
+  const fallbackArgs = buildPaneChildArgs(base, "/agent", "/src");
+  assert.equal(fallbackArgs[fallbackArgs.indexOf("--tools") + 1], ROLE_TOOLS.explorer.join(","));
+  assert.deepEqual(JSON.parse(childEnv(base).PI_SIGMA_ALLOWED_TOOLS), [...ROLE_TOOLS.explorer]);
+});
+
+test("the child access guard honours the env boundary and only falls back without it", async () => {
+  const { allowedToolsForChild } = await import("../runtime/child/access-guard.ts");
+  const saved = process.env.PI_SIGMA_ALLOWED_TOOLS;
+  try {
+    process.env.PI_SIGMA_ALLOWED_TOOLS = JSON.stringify(["read", "grep", "ls"]);
+    assert.deepEqual([...allowedToolsForChild("explorer")], ["read", "grep", "ls"], "profile-driven env wins over the table");
+    // Malformed or empty env never widens: it degrades to the built-in table.
+    process.env.PI_SIGMA_ALLOWED_TOOLS = "not json";
+    assert.deepEqual([...allowedToolsForChild("explorer")], [...ROLE_TOOLS.explorer]);
+    process.env.PI_SIGMA_ALLOWED_TOOLS = JSON.stringify([]);
+    assert.deepEqual([...allowedToolsForChild("fixer")], [...ROLE_TOOLS.fixer]);
+    delete process.env.PI_SIGMA_ALLOWED_TOOLS;
+    assert.deepEqual([...allowedToolsForChild("fixer")], [...ROLE_TOOLS.fixer], "no env: built-in table fallback");
+    assert.equal(allowedToolsForChild("wizard").size, 0, "unknown role with no env gets no tools at all");
+  } finally {
+    if (saved === undefined) delete process.env.PI_SIGMA_ALLOWED_TOOLS;
+    else process.env.PI_SIGMA_ALLOWED_TOOLS = saved;
+  }
+});
+
+// ─────────────────────────────────────────────── fixed assembly order ─────────
+
+test("prompt assembly order is envelope → profile body → code-injected discipline", () => {
+  const profile: RoleProfile = { tools: ["read"], instructions: "PROFILE_BODY_MARKER_XYZZY", source: "file" };
+  const prompt = makeChildPrompt("explorer", "Do the thing", [], ["/tmp/work"], "/tmp/scratch", profile);
+
+  const envelope = prompt.indexOf("Authorized read roots:");
+  const task = prompt.indexOf("Task:\nDo the thing");
+  const contract = prompt.indexOf("5. Next steps");
+  const body = prompt.indexOf("PROFILE_BODY_MARKER_XYZZY");
+  const discipline = prompt.indexOf(CHILD_DISCIPLINE[0]);
+  assert.ok(0 <= envelope && envelope < task && task < contract && contract < body, "profile body comes after the envelope");
+  assert.ok(body < discipline, "discipline clauses come after the profile body");
+  assert.ok(discipline < prompt.indexOf(CHILD_DISCIPLINE[1]), "both discipline clauses are present, in order");
+
+  // The clauses are code's, exactly once — a profile can neither drop them
+  // nor duplicate them by repeating the wording in its own body.
+  assert.equal(prompt.split("If the task is outside your role").length - 1, 1);
+  assert.equal(prompt.split("PROFILE_BODY_MARKER_XYZZY").length - 1, 1);
+
+  // Built-in fallback keeps the same order and the same single injection.
+  const fallback = makeChildPrompt("explorer", "Do the thing", [], ["/tmp/work"], "/tmp/scratch");
+  assert.ok(fallback.indexOf(ROLE_INSTRUCTIONS.explorer) < fallback.indexOf(CHILD_DISCIPLINE[0]));
+  assert.equal(fallback.split("You may receive parent follow-up messages").length - 1, 1);
+
+  // Revive envelopes ride the same assembly: the marker body still sits
+  // between the envelope and the discipline clauses.
+  const revived = makeRevivePrompt("explorer", "original", "wall_timeout", "continue", [], ["/tmp/work"], "/tmp/scratch", profile);
+  assert.ok(revived.indexOf("[Pi Sigma revive — resuming your previous session]") < bodyOf(revived));
+  assert.ok(bodyOf(revived) < revived.indexOf(CHILD_DISCIPLINE[0]));
+});
+
+function bodyOf(prompt: string): number {
+  return prompt.indexOf("PROFILE_BODY_MARKER_XYZZY");
+}

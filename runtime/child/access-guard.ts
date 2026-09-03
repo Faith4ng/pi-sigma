@@ -21,9 +21,7 @@ export default function registerAccessGuard(pi: ExtensionAPI): void {
   const scratchRoot = scratchRootFromEnv();
   const strictHardLinks = process.env.PI_SIGMA_STRICT_HARDLINKS === "1";
   const roleName = process.env.PI_SIGMA_ROLE?.trim();
-  const allowedTools = roleName && Object.prototype.hasOwnProperty.call(ROLE_TOOLS, roleName)
-    ? new Set(ROLE_TOOLS[roleName as keyof typeof ROLE_TOOLS])
-    : new Set<string>();
+  const allowedTools = allowedToolsForChild(roleName);
 
   pi.on("tool_call", async (event, ctx) => {
     if (!allowedTools.has(event.toolName)) {
@@ -44,6 +42,32 @@ export default function registerAccessGuard(pi: ExtensionAPI): void {
     }
     return undefined;
   });
+}
+
+/**
+ * The tool boundary this child must respect, in one place, same-sourced with
+ * the pane runner's `--tools` argv: the runner resolves the H3 role profile
+ * once per attempt and forwards `profile.tools` (or the built-in `ROLE_TOOLS`
+ * fallback when no profile was passed) through `PI_SIGMA_ALLOWED_TOOLS`. The
+ * env value is JSON; anything unparseable, empty, or non-string falls back to
+ * the built-in table keyed by `PI_SIGMA_ROLE`, so a manually launched child
+ * without the env is still bounded by code, never by its own wording.
+ */
+export function allowedToolsForChild(roleName: string | undefined): Set<string> {
+  const raw = process.env.PI_SIGMA_ALLOWED_TOOLS?.trim();
+  if (raw) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((tool) => typeof tool === "string" && tool.trim().length > 0)) {
+        return new Set(parsed as string[]);
+      }
+    } catch {
+      // Malformed env is not a licence to widen: fall through to the table.
+    }
+  }
+  return roleName && Object.prototype.hasOwnProperty.call(ROLE_TOOLS, roleName)
+    ? new Set(ROLE_TOOLS[roleName as keyof typeof ROLE_TOOLS])
+    : new Set<string>();
 }
 
 /** Exported for deterministic tests and for keeping all tool path semantics in one place. */

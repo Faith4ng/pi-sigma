@@ -376,6 +376,14 @@ export interface ChildRunOptions {
   workspaceRoot?: string;
   scratchRoot?: string;
   childPrompt?: string;
+  /**
+   * H3 role profile resolved once per attempt by the manager
+   * (`role-profile.ts`). The pane runner uses `profile.tools` for `--tools`
+   * and forwards the same list to the child guard through
+   * `PI_SIGMA_ALLOWED_TOOLS`. Optional: a hand-built `ChildRunOptions` (tests,
+   * probes) falls back to the built-in `ROLE_TOOLS` entry for the role.
+   */
+  profile?: import("./role-profile.ts").RoleProfile;
   blockedReadRoots?: string[];
   allowedWriteRoots?: string[];
   allowedReadRoots?: string[];

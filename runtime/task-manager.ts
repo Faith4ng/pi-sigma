@@ -14,6 +14,7 @@ import {
   resolveAuthorizedRoots,
 } from "./path-policy.ts";
 import { CHILD_CONTEXT_SOURCES, createAttemptId, makeChildPrompt, makeChildSessionName, makeContinuationPrompt, makeRevivePrompt, makeSystemSnapshot } from "./child-prompt.ts";
+import { loadRoleProfile } from "./role-profile.ts";
 import { findSessionFile } from "./pane-runner.ts";
 import { runPaneChild } from "./pane-runner.ts";
 import { reportSuppressed, runGuarded } from "./timer-guard.ts";
@@ -1032,6 +1033,15 @@ export class TaskManager {
 
     while (runAttempt < maxRunAttempts && task.status !== "cancelled") {
       runAttempt += 1;
+      // H3: resolve the role profile exactly once per attempt, BEFORE any
+      // attempt record or spawn — the same object feeds the prompt body and
+      // the runner's `--tools`/guard env. A missing file falls back to the
+      // built-in tables (one-time stderr note); a corrupt file throws here
+      // with the role name and reason, and `markUnexpectedFailure`
+      // terminalizes the task without ever spawning a pane. A corrupt
+      // profile is a static config error: an automatic sibling retry would
+      // reread the same file, so no retry is attempted.
+      const profile = loadRoleProfile(task.role);
       task.attemptNumber += 1;
       const attempt: AttemptRecord = {
         attemptId: createAttemptId(),
@@ -1085,6 +1095,7 @@ export class TaskManager {
             allowedRoots,
             allowedReadRoots,
             scratchRoot,
+            profile,
           )
           : makeRevivePrompt(
             task.role,
@@ -1094,8 +1105,9 @@ export class TaskManager {
             allowedRoots,
             allowedReadRoots,
             scratchRoot,
+            profile,
           )
-        : makeChildPrompt(task.role, task.prompt, allowedRoots, allowedReadRoots, scratchRoot);
+        : makeChildPrompt(task.role, task.prompt, allowedRoots, allowedReadRoots, scratchRoot, profile);
       task.systemSnapshot = makeSystemSnapshot(task.childPrompt, [
         ...CHILD_CONTEXT_SOURCES,
         ...(pendingRevive?.kind === "continuation" ? ["pi-sigma:continuation-envelope"] : []),
@@ -1127,6 +1139,7 @@ export class TaskManager {
         workspaceRoot: task.workspaceRoot,
         scratchRoot,
         childPrompt: task.childPrompt,
+        profile,
         blockedReadRoots: [this.options.store.legacyDir, dirname(this.options.store.dir)],
         allowedWriteRoots: allowedRoots,
         timeoutSeconds: task.timeoutSeconds,

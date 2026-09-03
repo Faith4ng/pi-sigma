@@ -323,7 +323,11 @@ export function buildPaneChildArgs(
     "--name",
     options.name,
     "--tools",
-    ROLE_TOOLS[options.role].join(","),
+    // H3: the per-attempt role profile owns the tool boundary; a hand-built
+    // options object (tests, probes) falls back to the built-in table. The
+    // child guard receives the *same* list through PI_SIGMA_ALLOWED_TOOLS
+    // (see `childEnv`), so argv and guard can never drift apart.
+    childToolBoundary(options).join(","),
   ];
   if (options.model?.trim()) args.push("--model", options.model.trim());
   for (const extension of childExtensions(options.role, agentDir, sourceDir)) args.push("-e", extension);
@@ -468,10 +472,23 @@ function jsonEnv(value: unknown): string {
   return JSON.stringify(value ?? []);
 }
 
+/**
+ * The effective child tool boundary for one run: the H3 profile's tools when
+ * the manager resolved a profile, else the built-in `ROLE_TOOLS` entry. The
+ * single source behind BOTH `--tools` (argv) and `PI_SIGMA_ALLOWED_TOOLS`
+ * (env, read by `child/access-guard.ts`).
+ */
+export function childToolBoundary(options: ChildRunOptions): readonly string[] {
+  return options.profile?.tools ?? ROLE_TOOLS[options.role];
+}
+
 export function childEnv(options: ChildRunOptions): Record<string, string> {
   return {
     PI_SIGMA_CHILD: "1",
     PI_SIGMA_ROLE: options.role,
+    // The tool boundary the guard must enforce — byte-identical to the
+    // `--tools` list this run is launched with (`childToolBoundary`).
+    PI_SIGMA_ALLOWED_TOOLS: jsonEnv(childToolBoundary(options)),
     PI_SIGMA_TASK_ID: options.taskId,
     PI_SIGMA_WORKSPACE_ROOT: options.workspaceRoot ?? "",
     PI_SIGMA_SCRATCH_ROOT: options.scratchRoot ?? "",

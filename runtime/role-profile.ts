@@ -1,0 +1,194 @@
+/**
+ * H3 role profiles: the per-role tool boundary and instruction text, loaded
+ * from `runtime/agents/<role>.md` at every attempt (spawn / revive /
+ * continuation), with no cache.
+ *
+ * File format — Markdown with a minimal frontmatter, parsed by hand (~20
+ * lines) so the runtime keeps its zero-dependency posture:
+ *
+ *   ---
+ *   tools:
+ *     - read
+ *     - grep
+ *   ---
+ *
+ *   You are Pi Sigma's <role> role.
+ *   …(the body is the role instruction text, delivered verbatim; the shared
+ *   discipline clauses are NOT part of any profile — `CHILD_DISCIPLINE` in
+ *   `child-prompt.ts` injects them from code after the body, every attempt)
+ *
+ * Failure policy (deliberate asymmetry):
+ *  - file **missing** → fall back to the built-in tables (`ROLE_TOOLS` /
+ *    `ROLE_INSTRUCTIONS` in `runtime/types.ts` / `child-prompt.ts`), i.e.
+ *    today's behaviour, plus a one-time stderr note in the timer-guard
+ *    `reportSuppressed` style (report, never throw, never repeat);
+ *  - file **present but broken** (unclosed frontmatter, unknown key, empty
+ *    list, unknown tool, empty body) → throw with the role name and the
+ *    reason. The caller (TaskManager, at attempt construction) terminalizes
+ *    the task with that error; a half-parsed profile must never silently
+ *    degrade into "some of the profile".
+ *
+ * What deliberately does NOT live here: extension loadouts. `childExtensions()`
+ * in `runtime/pane-runner.ts` stays code-controlled — a profile file may shape
+ * the soft side of a role (tools + wording), never the hard side (extensions,
+ * permission roots).
+ */
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { ROLE_INSTRUCTIONS } from "./child-prompt.ts";
+import { ROLES, ROLE_TOOLS, type SigmaRole } from "./types.ts";
+
+/** A resolved role profile: the boundary plus the wording, and where they came from. */
+export interface RoleProfile {
+  /** Tool allowlist for the role; replaces the built-in `ROLE_TOOLS` entry. */
+  tools: readonly string[];
+  /** Role instruction body; replaces the built-in `ROLE_INSTRUCTIONS` entry. */
+  instructions: string;
+  /** `"file"` = parsed from `runtime/agents/<role>.md`; `"builtin"` = built-in fallback. */
+  source: "file" | "builtin";
+}
+
+/** Where the shipped profiles live, next to this module (deployed via the runtime symlink). */
+export const ROLE_PROFILE_DIR = join(import.meta.dirname, "agents");
+
+/**
+ * Every tool name a profile may declare. Derived from the built-in tables so
+ * the universe and the fallback can never drift apart: a profile may subset or
+ * reorder the known child tools, but it cannot introduce a name the runtime
+ * has never vetted (that is a code change, not a wording change).
+ */
+const KNOWN_TOOLS: ReadonlySet<string> = new Set(Object.values(ROLE_TOOLS).flat());
+
+/** The built-in fallback profile for a role (the pre-H3 behaviour: the same instruction text, minus the discipline clauses the assembly now injects separately). */
+export function builtinRoleProfile(role: SigmaRole): RoleProfile {
+  return {
+    tools: ROLE_TOOLS[role],
+    instructions: ROLE_INSTRUCTIONS[role],
+    source: "builtin",
+  };
+}
+
+/**
+ * Parse one profile file's text. Pure, so the corruption cases are unit-testable
+ * without touching the deployed files. `origin` names the file in errors.
+ */
+export function parseRoleProfile(role: SigmaRole, text: string, origin: string): { tools: string[]; instructions: string } {
+  const lines = text.split(/\r?\n/);
+  if (lines[0]?.trim() !== "---") {
+    throw new Error(
+      `${origin}: role profile for "${role}" must open with a "---" frontmatter block (first line is ${JSON.stringify(lines[0] ?? "")})`,
+    );
+  }
+  let close = -1;
+  for (let index = 1; index < lines.length; index += 1) {
+    if (lines[index].trim() === "---") {
+      close = index;
+      break;
+    }
+  }
+  if (close < 0) {
+    throw new Error(`${origin}: frontmatter for role "${role}" is never closed with a second "---" line`);
+  }
+
+  // Only `tools` is supported, in either of two shapes:
+  //   tools: read, grep            (inline, comma-separated)
+  //   tools:                       (block list, one `- name` per line)
+  const tools: string[] = [];
+  let sawTools = false;
+  const frontmatter = lines.slice(1, close);
+  let index = 0;
+  while (index < frontmatter.length) {
+    const line = frontmatter[index];
+    const match = /^([A-Za-z_][A-Za-z0-9_-]*):\s*(.*)$/.exec(line);
+    if (!match) {
+      throw new Error(`${origin}: cannot parse frontmatter line for role "${role}": ${JSON.stringify(line)}`);
+    }
+    const [, key, value] = match;
+    if (key !== "tools") {
+      throw new Error(`${origin}: unknown frontmatter key "${key}" for role "${role}" (only "tools" is supported)`);
+    }
+    if (sawTools) {
+      throw new Error(`${origin}: duplicate "tools" key for role "${role}"`);
+    }
+    sawTools = true;
+    if (value.trim()) {
+      tools.push(...value.split(",").map((item) => item.trim()).filter(Boolean));
+      index += 1;
+    } else {
+      index += 1;
+      while (index < frontmatter.length && /^\s*-\s+/.test(frontmatter[index])) {
+        tools.push(...frontmatter[index].replace(/^\s*-\s+/, "").split(",").map((item) => item.trim()).filter(Boolean));
+        index += 1;
+      }
+    }
+  }
+  if (!sawTools) {
+    throw new Error(`${origin}: frontmatter for role "${role}" has no "tools" key`);
+  }
+  if (tools.length === 0) {
+    throw new Error(`${origin}: "tools" list for role "${role}" is empty`);
+  }
+  for (const tool of tools) {
+    if (!KNOWN_TOOLS.has(tool)) {
+      throw new Error(
+        `${origin}: role "${role}" declares unknown tool "${tool}" (known tools: ${[...KNOWN_TOOLS].sort().join(", ")})`,
+      );
+    }
+  }
+
+  const instructions = lines.slice(close + 1).join("\n").trim();
+  if (!instructions) {
+    throw new Error(`${origin}: role profile for "${role}" has an empty instruction body`);
+  }
+  return { tools: [...new Set(tools)], instructions };
+}
+
+/**
+ * Fallback notes are one-time per (dir, role): a long parent session spawns
+ * many attempts, and the same stderr line on every one of them would be noise,
+ * not a hint. Same contract as `timer-guard.reportSuppressed` — report to
+ * stderr, never throw, and let a failing report stay silent.
+ */
+const builtinFallbackNoted = new Set<string>();
+
+function noteBuiltinFallback(dir: string, role: SigmaRole, path: string): void {
+  const key = `${dir}:${role}`;
+  if (builtinFallbackNoted.has(key)) return;
+  builtinFallbackNoted.add(key);
+  try {
+    process.stderr.write(
+      `[pi-sigma] role profile ${path} not found; role "${role}" falls back to the built-in tools and instructions\n`,
+    );
+  } catch {
+    // Reporting must never become the crash itself.
+  }
+}
+
+/** Load a role's profile from an explicit directory (tests point this at a temp dir). */
+export function loadRoleProfileFrom(dir: string, role: SigmaRole): RoleProfile {
+  if (!(ROLES as readonly string[]).includes(role)) {
+    throw new Error(`unknown Pi Sigma role "${String(role)}" (known roles: ${ROLES.join(", ")})`);
+  }
+  const path = join(dir, `${role}.md`);
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (error: any) {
+    if (error?.code === "ENOENT") {
+      noteBuiltinFallback(dir, role, path);
+      return builtinRoleProfile(role);
+    }
+    throw new Error(`role profile ${path} for role "${role}" could not be read: ${error?.message ?? String(error)}`);
+  }
+  const parsed = parseRoleProfile(role, text, path);
+  return { tools: parsed.tools, instructions: parsed.instructions, source: "file" };
+}
+
+/**
+ * Load a role's profile from the shipped `runtime/agents/` directory.
+ * Called once per attempt by the manager — no cache, by design: a profile edit
+ * plus one revive is enough to see the new text, without a reload.
+ */
+export function loadRoleProfile(role: SigmaRole): RoleProfile {
+  return loadRoleProfileFrom(ROLE_PROFILE_DIR, role);
+}
