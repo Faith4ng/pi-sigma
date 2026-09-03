@@ -3,17 +3,10 @@
 以代码现实为唯一事实来源。每条必须带证据（文件:行）；完成即删除该条，不留划线尸体。
 审计基线：V2 主干（pane 后端、3 工具面、push 交付、stalled 只报不杀、pane resume）与 E1-E8 全部已实现；
 P0 stale-ctx 崩溃已修（`8787834`）；tab 身份已统一到 taskId（`c39669e`）；P1 两条已收口
-（idleTimeoutSeconds 描述改明仅 rpc 后端生效；stalled 判定加活体门 isChildAlive，pane 查 pane、rpc 查 pid）。
-
-## P2 — 体验收口
-
-3. **推送被抑制时无桌面提醒**。
-   session 切换导致推送放弃后完全静默（`runtime/main.ts:188-193`、stalled 守卫 `:108-109`）；
-   `herdr.ts:845` 的 `notify()` 能力已存在但零调用方。接上：抑制分支发一次性桌面通知指向 Job Board。
-4. **rpc fallback 的定位决策**。
-   该路径无人验证、无验收（`runtime/runner.ts` rpc 分支完整存在但多年未跑真环境）。
-   二选一：补验收脚本（沿用 `scripts/verify-*` 模式），或写死"仅逃生口、不再与 pane 路径同步演进"并加最小 smoke。
-   无人验证的 kill switch 是负资产。
+（idleTimeoutSeconds 描述改明仅 rpc 后端生效；stalled 判定加活体门 isChildAlive，pane 查 pane、rpc 查 pid）；
+P2 两条已收口：推送被抑制（session 切换）时经 `runtime/push-notify.ts` 发一次性 herdr 桌面通知指向
+Job Board（去重 + notify 注入 + 静默降级）；rpc 定位写死为无 herdr 环境的逃生口，仅保
+`npm run test:rpc:smoke` 最小 smoke，不与 pane 路径对等演进。
 
 ## P3 — 功能增量（按需，非欠债）
 

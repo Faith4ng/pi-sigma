@@ -61,7 +61,11 @@ npm run verify:runtime
 npm run test:rpc:e1  # streaming 中 steer + correlated ack
 npm run test:rpc:e2  # cancel 后以同 task/session id revive
 npm run test:rpc:e4e6  # spawn×2 → 部分 collect → completed 会话 continuation
+npm run test:rpc:smoke  # rpc 逃生口最小 smoke：强制 rpc → 完成型 child → completed + 非空 report
 ```
+
+**rpc 后端定位**：rpc 是无 herdr 环境（裸 SSH / CI）的**逃生口**，仅保 `test:rpc:smoke` 级最小验证，
+不与 pane 路径对等演进；新交付/验证能力只落在 pane 后端。
 
 `install:runtime` 不会删除已有 runtime；如目标不是正确 symlink，会先移动到 `/tmp` 备份。
 安装或修改 runtime 后，在当前 Pi 会话执行 `/reload`。

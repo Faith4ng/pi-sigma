@@ -178,6 +178,13 @@ export function createAttemptId(): string {
   return randomUUID();
 }
 
+/**
+ * Escape-hatch-only headless runner (TODO item 4 decision): the rpc backend
+ * exists so a child can still run where herdr is unavailable (bare SSH, CI).
+ * It is verified by the minimal smoke only (`npm run test:rpc:smoke`) and does
+ * NOT track the pane backend's feature surface; new delivery/verification
+ * work lands on the pane path (runtime/pane-runner.ts).
+ */
 export async function runPiChild(options: ChildRunOptions): Promise<ChildRunResult> {
   const startedAt = new Date().toISOString();
   const { command, prefixArgs } = resolvePiSpawn();

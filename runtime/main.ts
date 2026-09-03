@@ -19,6 +19,7 @@ import {
 import { openSessionPicker } from "./picker.ts";
 import { openLiveViewer } from "./live-viewer.ts";
 import { paneChildTabExists } from "./pane-runner.ts";
+import { SuppressedPushNotifier } from "./push-notify.ts";
 import { runnerFor, selectBackend, type SigmaBackend } from "./backend.ts";
 import { Herdr, detectContext } from "./herdr.ts";
 import { StateStore } from "./storage.ts";
@@ -123,6 +124,22 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
     }
   };
 
+  /**
+   * P2 item 3: the two suppression branches that strand a report on the Job
+   * Board (a terminal push or a stalled observation whose parent session was
+   * switched away from) each raise exactly one desktop notice per (kind,
+   * taskId). `pushSuppressed` — the parent consuming the report through
+   * `subagent_status` — is the designed delivery path and stays silent.
+   *
+   * `Herdr` is a stateless CLI facade, so constructing it per attempt follows
+   * the pane-runner convention (`paneChildTabExists` / `focusChildTab`); every
+   * failure inside — herdr unavailable, socket error — is contained by the
+   * notifier itself and never reaches the push main path.
+   */
+  const pushNotifier = new SuppressedPushNotifier((title, body, sound) => {
+    new Herdr(detectContext()).notify(title, body, sound);
+  });
+
   const getRuntime = (ctx: ExtensionContext | ExtensionCommandContext): RuntimeEntry | undefined => {
     const parent = ctx.sessionManager.getSessionFile();
     if (!parent) return undefined;
@@ -161,8 +178,12 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         if (!stalledPushEnabled || count >= STALLED_PUSH_LIMIT) return;
         stalledPushes.set(task.taskId, count + 1);
         // Same session guard as the terminal push: never wake a conversation
-        // the child was not dispatched from.
-        if (activeSessionFile && resolve(activeSessionFile) !== key) return;
+        // the child was not dispatched from. The observation stays on the
+        // board; one desktop notice points there (P2 item 3).
+        if (activeSessionFile && resolve(activeSessionFile) !== key) {
+          pushNotifier.notifySuppressed({ kind: "stalled", role: task.role, taskId: task.taskId });
+          return;
+        }
         deliverPiMessage(
           {
             customType: "sigma_stalled",
@@ -240,7 +261,9 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         }
         if (activeSessionFile && resolve(activeSessionFile) !== spawnedIn) {
           // The session changed under us. Leave the report unreconciled on the
-          // board; `subagent_status` still delivers it on demand.
+          // board; `subagent_status` still delivers it on demand. The user gets
+          // exactly one desktop notice pointing there (P2 item 3).
+          pushNotifier.notifySuppressed({ kind: "terminal", role: result.task.role, taskId });
           return;
         }
         const task = result.task;
