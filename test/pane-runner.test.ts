@@ -13,8 +13,10 @@ import { test } from "node:test";
 import {
   buildPaneChildArgs,
   childBrief,
+  childClaimTtlMs,
   childExtensions,
   focusChildTab,
+  FINISHED_PANE_TTL_MS,
   herdrStateCandidates,
   herdrStateIntegration,
   lastSettledReport,
@@ -368,4 +370,16 @@ test("children still load herdr's state reporter, which is what lights the lamp"
   const agentDir = join(process.env.HOME ?? "/tmp", ".pi", "agent");
   const loaded = childExtensions("explorer", agentDir, src);
   assert.equal(loaded.some((path) => path.endsWith("herdr-agent-state.ts")), true);
+});
+
+// The close fence is only as strong as the claim behind it: a claim that lapses
+// before the child can have finished leaves a live tab unprotected.
+test("a running child's claim outlives its own wall budget plus retention", () => {
+  const wall = 24 * 3600; // the clamp ceiling: the old flat TTL expired here
+  const ttl = childClaimTtlMs(wall);
+  assert.ok(ttl > wall * 1000 + FINISHED_PANE_TTL_MS, `${ttl} must outlive wall + finished-tab retention`);
+  assert.equal(childClaimTtlMs(600) < childClaimTtlMs(1800), true, "TTL tracks the budget, monotonic");
+  for (const junk of [0, -5, Number.NaN]) {
+    assert.ok(childClaimTtlMs(junk) > 0, `${junk} must still yield a positive TTL`);
+  }
 });

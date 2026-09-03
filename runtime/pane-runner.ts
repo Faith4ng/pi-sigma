@@ -77,6 +77,24 @@ const INTERRUPT_SETTLE_MS = 15_000;
 // PI_SIGMA_TAB_TTL_MS (0 closes finished tabs immediately after the report).
 export const FINISHED_PANE_TTL_MS = Number(process.env.PI_SIGMA_TAB_TTL_MS ?? 5 * 60_000);
 
+/** Slack on top of wall budget + retention before a child's claim lapses. */
+const CLAIM_GRACE_MS = 10 * 60_000;
+
+/**
+ * How long a *running* child's tab claim stays valid.
+ *
+ * The claim is what the cross-process close fence reads (`Herdr.closeTab`,
+ * `closeTabViaCli`): while it is live, no other process may close the tab. A
+ * flat 24h used to lapse on exactly the tasks whose wall budget is also 24h
+ * (the clamp ceiling), leaving a live child unprotected for the tail of its run.
+ * Deriving it from the budget keeps the guarantee the fence needs: a claim never
+ * expires before the child could have finished plus its retention window.
+ */
+export function childClaimTtlMs(timeoutSeconds: number): number {
+  const wall = Number.isFinite(timeoutSeconds) && timeoutSeconds > 0 ? timeoutSeconds : 1;
+  return wall * 1000 + FINISHED_PANE_TTL_MS + CLAIM_GRACE_MS;
+}
+
 /** Tools a reopened view may use: browsing an old answer must not write. */
 const VIEW_ONLY_TOOLS = ["read", "grep", "find", "ls"];
 const FOLLOW_UP_ACK_TIMEOUT_MS = 20_000;
@@ -942,8 +960,9 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
     return finish({ failureKind: "spawn_error", error: `tab create failed: ${error?.message ?? error}`, infraFailure: true, retryable: true });
   }
   // Write ownership down where any process can see it: a retained tab is *not*
-  // garbage just because its agent exited (D20a).
-  claimTab(tabId!, { paneId: paneId!, label, ttlMs: 24 * 3600_000 });
+  // garbage just because its agent exited (D20a). The TTL is derived from this
+  // attempt's wall budget so the fence never lapses while the child can still run.
+  claimTab(tabId!, { paneId: paneId!, label, ttlMs: childClaimTtlMs(options.timeoutSeconds) });
 
   // ── start the child ──────────────────────────────────────────────────────
   const readyMs = Math.min(READY_TIMEOUT_MS, options.timeoutSeconds * 1000);

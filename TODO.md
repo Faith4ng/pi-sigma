@@ -46,12 +46,15 @@ role + 客观文本 + 权限根，model 不参与指纹，所以覆盖既不扰�
 
 ### 围栏的已知残余窗口（未修，故意留下）
 
-- **24h TTL 失效**：`claimTab` 对活孩子写 24h TTL（`runtime/pane-runner.ts:946`），超 24h 的任务
-  claim 转 `expired` → 围栏不再保护。需要心跳刷新或将 TTL 与 `timeoutSeconds` 挂钩。
-- **spawn 与 claim 之间的窗口**：claim 在 tab 创建之后才落盘（`:940 → :946`），此期间 tab 是
-  `unclaimed` → 可被关。此刻孩子还未起本危害有限。
+- **spawn 与 claim 之间的窗口**：claim 在 tab 创建之后才落盘（`:940 → ` claim 行），此期间 tab 是
+  `unclaimed` → 可被关。此刻孩子还未起，危害有限。
 - **不是安全边界**：台账在共享可写的 `/tmp`，同用户任何进程可 unlink/覆写。围栏是防误杀的礼仪，
   不是访问控制。
+
+已收口：~~24h TTL 失效~~ → `childClaimTtlMs()`（`runtime/pane-runner.ts`）把活孩子的 claim TTL 改为
+派生自本次 attempt 的墙钟预算（`wall + FINISHED_PANE_TTL_MS + 10min`），取代旧的黑码 24h——
+旧值恰好与墙钟上限（24h）齐平，使得满额长跑任务在后半段失去保护。单测钉住“TTL 必大于墙钟+保留期”
+且对 0/负/NaN 仍有正数兼底。
 
 ## P3 — 功能增量（按需，非欠债）
 
@@ -72,6 +75,23 @@ role + 客观文本 + 权限根，model 不参与指纹，所以覆盖既不扰�
   接入 `~/.pi/agent/extensions/pi-sigma-runtime`，入口文件 `pi-sigma.ts` 则是仓库 `bootstrap/pi-sigma.ts` 的
   **副本**（`cp` + `cmp` 校验，改入口必须改仓库源再跑安装）。日常改 `runtime/` → `/reload` 即生效；
   移动/重命名仓库会断链，需在新位置重跑 `npm run install:runtime`。
+
+## 备份（仓库无 remote，32 个 commit 仅存本地）
+
+快照命令（已执行，bundle 已 `git bundle verify` 报“complete history”）：
+
+```bash
+cd ~/Projects/pi-sigma-enhancements
+git tag -f backup-$(date +%Y%m%d)-<sha7> -m "backup: <一句话>"
+git bundle create ~/backups/pi-sigma-enhancements-$(date +%Y%m%d-%H%M%S).bundle --all
+git bundle verify ~/backups/pi-sigma-enhancements-*.bundle
+```
+
+恢复：`git clone <bundle> <dir>` 或 `git fetch <bundle> 'refs/*:refs/*'`。
+
+**待办：离盘副本。** WSL 根与 `~/backups` 在同一块盘（`/dev/sdd` 就是 WSL 本身，无第二块物理盘）。
+可选目标：`ssh maxwell`（需机器开机，目前 `Connection closed by 192.168.130.228:22`）或建私有
+GitHub 仓库推上去（需批准）。卡死已发生过一次，这类备份丢了找不回。
 
 ## 历史文档
 
