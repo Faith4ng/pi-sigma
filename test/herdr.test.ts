@@ -7,16 +7,19 @@
  * filter and derived request-id matching.
  */
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { releaseTabClaim, tabClaimsDir } from "../runtime/tab-claims.ts";
 import {
   HERDR_EVENT,
   OwnedSurfaces,
+  Herdr,
   HerdrError,
   HerdrSocket,
   canonicalEventName,
+  closeTabViaCli,
   decodeBlockedLabel,
   detectContext,
   encodeBlockedLabel,
@@ -282,4 +285,119 @@ test("malformed lines surface as protocol_error instead of throwing", () => {
   assert.doesNotThrow(() => socket.ingestLine("not json at all"));
   assert.equal(protocolError, "not json at all");
   socket.close();
+});
+
+// ── cross-process tab-close fence ────────────────────────────────────────────
+
+/** A claim held by a foreign but still-live pid (1 = init: always alive, never us). */
+function foreignTabClaim(tabId: string, pid = 1): void {
+  const dir = tabClaimsDir();
+  mkdirSync(dir, { recursive: true });
+  const now = Date.now();
+  writeFileSync(
+    join(dir, `${tabId.replace(/[^A-Za-z0-9_.-]/g, "_")}.json`),
+    JSON.stringify({
+      pid,
+      tabId,
+      claimedAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + 600_000).toISOString(),
+    }),
+    "utf8",
+  );
+}
+
+/** Stub bin that records whether the close command was ever reached. */
+function closingStub(marker: string): void {
+  mkdirSync(tmpdir(), { recursive: true });
+  process.env.HERDR_BIN_PATH = withStub("close-fence", `touch '${marker}'\nexit 0`);
+}
+
+test("closeTab refuses a tab a live foreign parent owns, without reaching the CLI", () => {
+  const previous = process.env.HERDR_BIN_PATH;
+  const dir = join(tmpdir(), "sigma-herdr-test");
+  mkdirSync(dir, { recursive: true });
+  const marker = join(dir, "close-foreign-marker");
+  rmSync(marker, { force: true });
+  closingStub(marker);
+  const herdr = new Herdr({ available: true });
+  const tabId = "wA:tForeignFence";
+  foreignTabClaim(tabId);
+  // The in-memory fence is deliberately satisfied: this is exactly what the
+  // loose "close every sigma tab" script cleanups do before closing.
+  herdr.owned.claimTab(tabId);
+  try {
+    assert.throws(
+      () => herdr.closeTab(tabId),
+      (error: unknown) => error instanceof HerdrError && error.code === "owned_by_other_parent",
+    );
+    assert.equal(existsSync(marker), false, "the herdr CLI must never be reached for a foreign tab");
+  } finally {
+    releaseTabClaim(tabId);
+    process.env.HERDR_BIN_PATH = previous;
+  }
+});
+
+test("closeTab still closes an unclaimed tab (leftovers and sweeps keep working)", async () => {
+  const previous = process.env.HERDR_BIN_PATH;
+  const dir = join(tmpdir(), "sigma-herdr-test");
+  mkdirSync(dir, { recursive: true });
+  const marker = join(dir, "close-unclaimed-marker");
+  rmSync(marker, { force: true });
+  closingStub(marker);
+  const herdr = new Herdr({ available: true });
+  const tabId = "wA:tUnclaimedFence";
+  releaseTabClaim(tabId);
+  herdr.owned.claimTab(tabId);
+  try {
+    await herdr.closeTabAsync(tabId);
+    assert.equal(existsSync(marker), true, "an unclaimed tab must still be closable");
+  } finally {
+    releaseTabClaim(tabId);
+    process.env.HERDR_BIN_PATH = previous;
+  }
+});
+
+test("closeTab still closes a tab this process owns (mine wins over the fence)", () => {
+  const previous = process.env.HERDR_BIN_PATH;
+  const dir = join(tmpdir(), "sigma-herdr-test");
+  mkdirSync(dir, { recursive: true });
+  const marker = join(dir, "close-mine-marker");
+  rmSync(marker, { force: true });
+  closingStub(marker);
+  const herdr = new Herdr({ available: true });
+  const tabId = "wA:tOwnFence";
+  foreignTabClaim(tabId, process.pid); // own pid => verdict "mine"
+  herdr.owned.claimTab(tabId);
+  try {
+    herdr.closeTab(tabId);
+    assert.equal(existsSync(marker), true, "a parent must still reclaim its own child tab");
+  } finally {
+    releaseTabClaim(tabId);
+    process.env.HERDR_BIN_PATH = previous;
+  }
+});
+
+test("closeTabViaCli obeys the same fence as closeTab (no raw-CLI bypass)", () => {
+  const previous = process.env.HERDR_BIN_PATH;
+  const dir = join(tmpdir(), "sigma-herdr-test");
+  mkdirSync(dir, { recursive: true });
+  const marker = join(dir, "cli-close-marker");
+  rmSync(marker, { force: true });
+  closingStub(marker);
+  const tabId = "wA:tCliFence";
+  foreignTabClaim(tabId);
+  try {
+    assert.throws(
+      () => closeTabViaCli(tabId),
+      (error: unknown) => error instanceof HerdrError && error.code === "owned_by_other_parent",
+    );
+    assert.equal(existsSync(marker), false, "a raw-CLI close must not reach herdr for a foreign tab");
+    // Own claim still goes through, which is what keeps probe/verify cleanup working.
+    foreignTabClaim(tabId, process.pid);
+    closeTabViaCli(tabId);
+    assert.equal(existsSync(marker), true, "a tab this process owns must still be reclaimable");
+  } finally {
+    releaseTabClaim(tabId);
+    process.env.HERDR_BIN_PATH = previous;
+  }
 });

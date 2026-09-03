@@ -103,9 +103,18 @@ test("the probe never raises or clears the marker by hand and never sweeps forei
   const manualVerdict = ["manager", ".", "refresh", "Stalled", "("].join("");
   assert.equal(codeLines.includes(manualVerdict), false, "the verdict must come from the supervision tick only");
   assert.equal(codeLines.includes(["clear", "Stalled"].join("")), false, "the probe must not touch the marker directly");
-  for (const foreign of ["sweepDeadChildTabs", "releaseTranscriptOwner", "closeTab"]) {
+  for (const foreign of [
+    "sweepDeadChildTabs",
+    "releaseTranscriptOwner",
+    ["herdr", ".", "closeTab", "("].join(""),
+    // A raw `herdr tab close` walks straight past the cross-process claim fence.
+    "\"tab\", \"close\"",
+  ]) {
     assert.equal(codeLines.includes(foreign), false, `${foreign} can reach a tab that is not ours`);
   }
+  // Reclaim must go through the fenced helper: this process never created the tab,
+  // and the helper is what refuses a tab another live parent owns.
+  assert.ok(codeLines.includes(["closeTab", "ViaCli"].join("")), "reclaim must use the fenced close helper");
   // …and it really does inject the seam instead of editing the runtime.
   assert.ok(codeLines.includes("stalledThresholdMs:") && codeLines.includes("stalledTickMs:"));
   assert.ok(codeLines.includes("runChild: runPaneChild"), "a real pane child, not a fake runner");

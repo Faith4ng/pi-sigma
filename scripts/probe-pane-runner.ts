@@ -11,7 +11,8 @@
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { Herdr, detectContext, toAgentName } from "../runtime/herdr.ts";
+import { closeTabViaCli, Herdr, detectContext, toAgentName } from "../runtime/herdr.ts";
+import { classifyClaim, readTabClaim } from "../runtime/tab-claims.ts";
 import { paneBackendAvailable, runPaneChild } from "../runtime/pane-runner.ts";
 import type { ChildFollowUpResult, ChildFollowUpSender, ChildRunOptions, ChildRunResult } from "../runtime/types.ts";
 
@@ -63,14 +64,17 @@ function baseOptions(overrides: Partial<ChildRunOptions>): {
  */
 async function reclaim(name: string, taskId = ""): Promise<void> {
   const short = taskId.slice(0, 4);
+  // An empty task id would degrade this into "close the first sigma tab I can
+  // find", which is how one script once killed a sibling session's child.
+  if (!short) return;
   const byLabel = herdr
     .listTabs()
-    .find((tab) => /^(σ|✓|↺)/.test(String(tab.label ?? "")) && (!short || String(tab.label).endsWith(short)));
+    .find((tab) => /^(σ|✓|↺)/.test(String(tab.label ?? "")) && String(tab.label).endsWith(short));
   const agent = herdr.get(name);
   if (!agent) {
     if (!byLabel) return;
     try {
-      execFileSync("herdr", ["tab", "close", byLabel.tab_id], { encoding: "utf8" });
+      closeTabViaCli(byLabel.tab_id);
     } catch (error: any) {
       console.log(`reclaim warning: ${error?.message ?? error}`);
     }
@@ -249,7 +253,24 @@ async function main(): Promise<void> {
   const leftovers = herdr.listAgents().filter((agent) => mine.has(agent.name ?? ""));
   check("no leftover child agents", leftovers.length === 0, leftovers.map((a) => `${a.name}:${a.agent_status}`).join(",") || "clean");
   const tabsLeft = (herdr.snapshot().tabs ?? []).filter((tab) => tab.label?.startsWith("σ"));
-  check("no leftover sigma tabs", tabsLeft.length === 0, tabsLeft.map((tab) => `${tab.tab_id}=${tab.label}`).join(",") || "clean");
+  // Partition by ownership. A σ tab whose claim is held by another *live* parent
+  // is not this probe's garbage — the cross-process fence refuses to close it,
+  // and that refusal is precisely what stopped a verify/probe cleanup from
+  // killing a sibling session's child. Only our own or genuinely orphaned
+  // (stale / expired / unclaimed) leftovers count against this run.
+  const foreignOwned: string[] = [];
+  const oursLeft: string[] = [];
+  for (const tab of tabsLeft) {
+    const entry = `${tab.tab_id}=${tab.label}`;
+    if (classifyClaim(readTabClaim(tab.tab_id)) === "owned-live") foreignOwned.push(entry);
+    else oursLeft.push(entry);
+  }
+  check(
+    "no leftover sigma tabs of ours or orphaned",
+    oursLeft.length === 0,
+    oursLeft.join(",") || "clean",
+  );
+  if (foreignOwned.length) console.log(`[observe] live tabs owned by another parent, left alone: ${foreignOwned.join(", ")}`);
 
   const failed = results.filter((entry) => !entry.ok);
   console.log(`\n${results.length - failed.length}/${results.length} checks passed in ${mark()}`);

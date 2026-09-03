@@ -13,6 +13,7 @@
 import { execFile, execFileSync } from "node:child_process";
 import net from "node:net";
 import { EventEmitter } from "node:events";
+import { classifyClaim, readTabClaim } from "./tab-claims.ts";
 
 export const SUPPORTED_HERDR_PROTOCOL = 20 as const;
 
@@ -507,9 +508,26 @@ export class Herdr {
     herdrCli(["tab", "rename", tabId, label]);
   }
 
+  /**
+   * Cross-process fence for closing a tab. `owned.assertTab()` alone cannot
+   * express ownership: any process can claim any tab id it has just listed,
+   * which is how the loose "close every sigma/checkmark tab" cleanups in
+   * `scripts/` used to take down a running child of another parent — and, when a
+   * sigma child ran one of those scripts itself, kill its OWN parent session: the
+   * script's herdr client sees the whole workspace, and since `c39669e` every
+   * child tab carries a sigma mark. The persisted claim ledger is the only view
+   * that survives process boundaries, so `owned-live` by another pid means: not
+   * ours. `mine`, `stale`, `expired` and `unclaimed` keep today's behavior, so a
+   * parent still reclaims its own tabs and sweeps still clean real leftovers.
+   */
+  private assertCloseableTab(tabId: string): void {
+    assertTabNotForeignOwned(tabId);
+  }
+
   closeTab(tabId: string): void {
     this.requireAvailable();
     this.owned.assertTab(tabId);
+    this.assertCloseableTab(tabId);
     herdrCli(["tab", "close", tabId]);
     this.owned.releaseTab(tabId);
   }
@@ -517,6 +535,7 @@ export class Herdr {
   async closeTabAsync(tabId: string): Promise<void> {
     this.requireAvailable();
     this.owned.assertTab(tabId);
+    this.assertCloseableTab(tabId);
     await herdrCliAsync(["tab", "close", tabId]);
     this.owned.releaseTab(tabId);
   }
@@ -1140,6 +1159,36 @@ let reportSeq = Date.now() * 1000;
 export function nextReportSeq(): number {
   reportSeq += 1;
   return reportSeq;
+}
+
+/**
+ * The cross-process half of the tab fence, stated once: a tab whose persisted
+ * claim is held by *another live* pid belongs to a different parent session,
+ * and closing it would kill that session's child. Used by `Herdr.closeTab` and
+ * by `closeTabViaCli`, because `owned.assertTab()` is only an in-memory claim
+ * any process can hand itself for any id it has just listed.
+ */
+function assertTabNotForeignOwned(tabId: string): void {
+  const claim = readTabClaim(tabId);
+  if (classifyClaim(claim) === "owned-live") {
+    throw new HerdrError(
+      `refused to close ${tabId}: its claim is held by live pid ${claim?.pid} (another parent owns this surface)`,
+      "owned_by_other_parent",
+    );
+  }
+}
+
+/**
+ * Sanctioned way for a *different* process to close a tab it did not create —
+ * a verify/probe script reclaiming a tab its own runner owns. The in-memory
+ * `owned` fence cannot express that (this process never created the tab), so
+ * those scripts reached for `execFileSync("herdr", ["tab", "close", …])` — which
+ * also walks straight past the cross-process claim check. This helper keeps the
+ * one thing that matters: a claim held live by another pid is not ours to close.
+ */
+export function closeTabViaCli(tabId: string): void {
+  assertTabNotForeignOwned(tabId);
+  herdrCli(["tab", "close", tabId]);
 }
 
 export function toAgentName(...parts: string[]): string {

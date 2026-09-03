@@ -47,7 +47,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSyn
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { detectContext, Herdr } from "../runtime/herdr.ts";
+import { closeTabViaCli, detectContext, Herdr } from "../runtime/herdr.ts";
 import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
 import { paneBackendAvailable, paneChildTabExists, runPaneChild } from "../runtime/pane-runner.ts";
 import { StateStore } from "../runtime/storage.ts";
@@ -560,9 +560,10 @@ function reclaimOwnTab(herdr: Herdr, own: { role: string; taskId: string; tabId:
   }
   for (const tab of mine) {
     try {
-      // Through the CLI, like `probe:pane`: this process does not own the tab (the
-      // runner's handle does), and closing the tab is what ends pi anyway.
-      execFileSync("herdr", ["tab", "close", tab.tab_id], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      // Through the fenced CLI helper: this process does not own the tab (the
+      // runner's handle does), and closing the tab is what ends pi anyway — but a
+      // claim held live by another parent still means it is not ours to close.
+      closeTabViaCli(tab.tab_id);
       closed.push(`${tab.label}=${tab.tab_id}`);
     } catch (error: any) {
       log(`close ${tab.tab_id} failed: ${error?.message ?? error}`);

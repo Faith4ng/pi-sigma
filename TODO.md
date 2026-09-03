@@ -22,18 +22,36 @@ providerBridge 按**生效模型**捕获；provider/配额类错误（`looksLike
 终态报告与 resume 失败通知里追加“传 model 覆盖后重试 resume”提示；`makeDuplicateFingerprint` 只用
 role + 客观文本 + 权限根，model 不参与指纹，所以覆盖既不扰重复派发守卫也不碰权限封套校验。
 
-## P1 — 待查异常（未复现成因）
+## P1 已清空：嵌套 pane 误杀已根因开除
 
-9. **嵌套使用时子代理 pane 在运行中途消失（`premature_exit`）**。
-   实测：任务 `16d9d827`（fixer）连续 3 次 attempt 均在“child at a stable prompt”后约 30-60s 报
-   `pane disappeared while the child was running` + `interrupt failed / screen capture failed / rename failed:
-   pane wD:p25|p28|p2B not found`；第 3 次转录显示当时（15:37:14）仍在正常 `toolUse`（已耗 25k tokens），
-   且它在 `verify:pane:resume` 里生成的孙进程 pane（`/tmp/sigma-resume-46fb0c97`，idle）在父 pane 死后仍短暂残留，
-   约几分钟后自行消失。用户确认未手动关闭，怀疑是超时回收。
-   可疑面（待证实，目测未下结论）：`FINISHED_PANE_TTL_MS` / `sweepDeadChildTabs()`（每次 spawn 都跑）/
-   tab-claims `expiresAt` 在嵌套场景（子代理自己又跑起 TaskManager 的脚本）下的归属判定。
-   复现路径：在一个 pane 后端子代理里执行会自己 spawn 孙进程的脚本（如 `verify:pane:resume`），
-   观察子代理 pane 是否被提前关闭。影响：子代理不能跑“会开新 pane”的验收脚本（单层可行，已实测）。
+子代理跑 `verify:pane:resume` 时连 3 次 `premature_exit`（attempt 存活 6min / 93s / 68s，均在脚本运行中）：
+脚本收尾循环**无条件关掉工作区内所有 σ/✓/↺ tab**（`scripts/verify-pane-resume.ts:139`、
+`scripts/verify-pane-manager.ts:173`、`scripts/probe-pane-runner.ts:113`、`scripts/probe-herdr.ts:216`），
+且先 `owned.claimTab()` 自我授权绕过内存围栏；自 `c39669e` 起孩子的 tab 也带 sigma 标记，
+于是“孩子在 `run` 里跑验收脚本”就会关掉**自己父会话**的 tab。判别证据：脚本进程（孙 pane）
+活过了孩子的 pane ⇒ 是 pi 自身退出，不是外部关 tab（否则 SIGHUP 会连带杀脚本）。
+修复是**一处围栏而非逐个改脚本**：`Herdr.assertCloseableTab()`（`runtime/herdr.ts` 的 `closeTab`/`closeTabAsync`）
+查持久化 claim 台账，`owned-live` 且非本进程 → 抛 `owned_by_other_parent`；`mine`/`stale`/`expired`/`unclaimed`
+行为逐字不变（父会话照旧回收自己的孩子、清扫照旧清孤儿），而四处脚本早已有 `try/catch /* not ours */`。
+验证：3 条围栏单测（外国拥有拒 / unclaimed 放行 / own 放行）+ A/B 实测（同一脚本在主会话跑，
+修复前把受害者 tab 清零，修复后受害者存活）。副产品：**子代理现在可以跑会开新 pane 的验收脚本**。
+
+跟进收口的两处（同一个围栏的延伸）：
+- 围栏曾可被**裸 CLI 绕过**：`scripts/probe-stalled.ts:565` 与 `scripts/probe-pane-runner.ts:73` 直调
+  `execFileSync("herdr", ["tab","close"])`。现在走 `closeTabViaCli()`（`runtime/herdr.ts`）——同一归属判定，
+  但不依赖内存围栏（跨进程场景本进程从未创建该 tab）。新增第 4 条单测钉住“裸 CLI 路径同样受限”，
+  并把 `test/probe-stalled.test.ts` 的静态禁串改为禁 `herdr.closeTab(` 与 `"tab", "close"`、要求必须出现围栏助手。
+- `probe:pane` 的“无残留 σ tab”检查原本把**别人家的活 tab** 当自己的垃圾（围栏生效后必FAIL），
+  现按 `classifyClaim` 分区：只计入自己的/孤儿（stale/expired/unclaimed），外国活 tab 另行走 `[observe]`。
+
+### 围栏的已知残余窗口（未修，故意留下）
+
+- **24h TTL 失效**：`claimTab` 对活孩子写 24h TTL（`runtime/pane-runner.ts:946`），超 24h 的任务
+  claim 转 `expired` → 围栏不再保护。需要心跳刷新或将 TTL 与 `timeoutSeconds` 挂钩。
+- **spawn 与 claim 之间的窗口**：claim 在 tab 创建之后才落盘（`:940 → :946`），此期间 tab 是
+  `unclaimed` → 可被关。此刻孩子还未起本危害有限。
+- **不是安全边界**：台账在共享可写的 `/tmp`，同用户任何进程可 unlink/覆写。围栏是防误杀的礼仪，
+  不是访问控制。
 
 ## P3 — 功能增量（按需，非欠债）
 
