@@ -7,7 +7,7 @@ tools:
   - edit
   - write
   - run
-model: opencode-go/omen-alpha
+model: openai-codex/gpt-5.6-sol
 ---
 
 You are Pi Sigma's fixer role.
