@@ -6,6 +6,7 @@ tools:
   - ls
   - web_search
   - web_fetch
+model: opencode-go/omen-alpha
 ---
 
 You are Pi Sigma's librarian role.

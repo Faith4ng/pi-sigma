@@ -10,12 +10,20 @@
  *   tools:
  *     - read
  *     - grep
+ *   model: opencode-go/omen-alpha
  *   ---
  *
  *   You are Pi Sigma's <role> role.
  *   …(the body is the role instruction text, delivered verbatim; the shared
  *   discipline clauses are NOT part of any profile — `CHILD_DISCIPLINE` in
  *   `child-prompt.ts` injects them from code after the body, every attempt)
+ *
+ * `model` is optional and declares the role's **default** child model. It is a
+ * pin, not a guarantee: `model-default.ts` validates it against the parent
+ * registry at every dispatch and falls back to the parent session model when it
+ * cannot be honoured. An explicit `model` on the tool call always wins over it.
+ * The value must be fully qualified (`provider/id`) because model ids are not
+ * unique across providers here.
  *
  * Failure policy (deliberate asymmetry):
  *  - file **missing** → fall back to the built-in tables (`ROLE_TOOLS` /
@@ -36,6 +44,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ROLE_INSTRUCTIONS } from "./child-prompt.ts";
+import { splitModelRef } from "./model-default.ts";
 import { ROLES, ROLE_TOOLS, type SigmaRole } from "./types.ts";
 
 /** A resolved role profile: the boundary plus the wording, and where they came from. */
@@ -44,6 +53,12 @@ export interface RoleProfile {
   tools: readonly string[];
   /** Role instruction body; replaces the built-in `ROLE_INSTRUCTIONS` entry. */
   instructions: string;
+  /**
+   * Optional default child model (`provider/id`) for this role. Absent on the
+   * built-in fallback profile: a missing file must reproduce the pre-H3
+   * behaviour exactly, which is "inherit the parent session model".
+   */
+  model?: string;
   /** `"file"` = parsed from `runtime/agents/<role>.md`; `"builtin"` = built-in fallback. */
   source: "file" | "builtin";
 }
@@ -72,7 +87,11 @@ export function builtinRoleProfile(role: SigmaRole): RoleProfile {
  * Parse one profile file's text. Pure, so the corruption cases are unit-testable
  * without touching the deployed files. `origin` names the file in errors.
  */
-export function parseRoleProfile(role: SigmaRole, text: string, origin: string): { tools: string[]; instructions: string } {
+export function parseRoleProfile(
+  role: SigmaRole,
+  text: string,
+  origin: string,
+): { tools: string[]; instructions: string; model?: string } {
   const lines = text.split(/\r?\n/);
   if (lines[0]?.trim() !== "---") {
     throw new Error(
@@ -90,10 +109,12 @@ export function parseRoleProfile(role: SigmaRole, text: string, origin: string):
     throw new Error(`${origin}: frontmatter for role "${role}" is never closed with a second "---" line`);
   }
 
-  // Only `tools` is supported, in either of two shapes:
+  // Two keys are supported, `tools` (required) and `model` (optional).
   //   tools: read, grep            (inline, comma-separated)
   //   tools:                       (block list, one `- name` per line)
+  //   model: opencode-go/omen-alpha
   const tools: string[] = [];
+  let model: string | undefined;
   let sawTools = false;
   const frontmatter = lines.slice(1, close);
   let index = 0;
@@ -104,8 +125,25 @@ export function parseRoleProfile(role: SigmaRole, text: string, origin: string):
       throw new Error(`${origin}: cannot parse frontmatter line for role "${role}": ${JSON.stringify(line)}`);
     }
     const [, key, value] = match;
+    if (key === "model") {
+      if (model !== undefined) {
+        throw new Error(`${origin}: duplicate "model" key for role "${role}"`);
+      }
+      const trimmed = value.trim();
+      if (!trimmed) {
+        throw new Error(`${origin}: "model" for role "${role}" is empty (omit the key to inherit the parent session model)`);
+      }
+      if (!splitModelRef(trimmed)) {
+        throw new Error(
+          `${origin}: "model" for role "${role}" must be a fully qualified "provider/model" reference, got ${JSON.stringify(trimmed)}`,
+        );
+      }
+      model = trimmed;
+      index += 1;
+      continue;
+    }
     if (key !== "tools") {
-      throw new Error(`${origin}: unknown frontmatter key "${key}" for role "${role}" (only "tools" is supported)`);
+      throw new Error(`${origin}: unknown frontmatter key "${key}" for role "${role}" (supported keys: tools, model)`);
     }
     if (sawTools) {
       throw new Error(`${origin}: duplicate "tools" key for role "${role}"`);
@@ -140,7 +178,7 @@ export function parseRoleProfile(role: SigmaRole, text: string, origin: string):
   if (!instructions) {
     throw new Error(`${origin}: role profile for "${role}" has an empty instruction body`);
   }
-  return { tools: [...new Set(tools)], instructions };
+  return { tools: [...new Set(tools)], instructions, ...(model ? { model } : {}) };
 }
 
 /**
@@ -181,7 +219,7 @@ export function loadRoleProfileFrom(dir: string, role: SigmaRole): RoleProfile {
     throw new Error(`role profile ${path} for role "${role}" could not be read: ${error?.message ?? String(error)}`);
   }
   const parsed = parseRoleProfile(role, text, path);
-  return { tools: parsed.tools, instructions: parsed.instructions, source: "file" };
+  return { tools: parsed.tools, instructions: parsed.instructions, model: parsed.model, source: "file" };
 }
 
 /**

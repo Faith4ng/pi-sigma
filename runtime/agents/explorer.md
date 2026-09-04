@@ -4,6 +4,7 @@ tools:
   - grep
   - find
   - ls
+model: opencode-go/omen-alpha
 ---
 
 You are Pi Sigma's explorer role.

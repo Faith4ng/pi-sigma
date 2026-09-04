@@ -18,6 +18,7 @@ import {
   parseRoleProfile,
   type RoleProfile,
 } from "../runtime/role-profile.ts";
+import { splitModelRef } from "../runtime/model-default.ts";
 import { ROLES, ROLE_TOOLS, type ChildRunOptions, type SigmaRole } from "../runtime/types.ts";
 
 const base = {
@@ -48,11 +49,25 @@ test("a valid profile parses both the block list and the inline comma form", () 
   assert.equal(inline.instructions, "Read-only body.");
 });
 
+test("an optional fully qualified model pin parses, and its absence stays undefined", () => {
+  const pinned = parseRoleProfile("explorer", "---\ntools: read\nmodel: opencode-go/omen-alpha\n---\nbody\n", "test:model");
+  assert.equal(pinned.model, "opencode-go/omen-alpha");
+  // A model id containing slashes keeps the first segment as the provider.
+  const slashed = parseRoleProfile("explorer", "---\ntools: read\nmodel: proxy/v1/deepseek\n---\nbody\n", "test:slashed");
+  assert.equal(slashed.model, "proxy/v1/deepseek");
+
+  // No pin => "inherit the parent session model", the pre-change behaviour.
+  assert.equal(parseRoleProfile("explorer", "---\ntools: read\n---\nbody\n", "test:no-model").model, undefined);
+});
+
 test("a corrupt profile is refused with the role name and the reason (every shape)", () => {
   const corrupt: Array<[string, string, RegExp]> = [
     ["no opening frontmatter", "tools: read\n\nbody", /role profile for "explorer" must open with a "---"/],
     ["unclosed frontmatter", "---\ntools: read\n\nbody", /frontmatter for role "explorer" is never closed/],
-    ["unknown key", "---\nmodel: sonnet\ntools: read\n---\nbody", /unknown frontmatter key "model" for role "explorer"/],
+    ["unknown key", "---\ntheme: dark\ntools: read\n---\nbody", /unknown frontmatter key "theme" for role "explorer"/],
+    ["model without provider", "---\ntools: read\nmodel: sonnet\n---\nbody", /"model" for role "explorer" must be a fully qualified "provider\/model" reference/],
+    ["empty model", "---\ntools: read\nmodel:\n---\nbody", /"model" for role "explorer" is empty/],
+    ["duplicate model", "---\ntools: read\nmodel: a/b\nmodel: c/d\n---\nbody", /duplicate "model" key for role "explorer"/],
     ["missing tools", "---\n---\nbody", /has no "tools" key/],
     ["empty tools list", "---\ntools:\n---\nbody", /"tools" list for role "explorer" is empty/],
     ["unparseable line", "---\ntools: read\nnot a key\n---\nbody", /cannot parse frontmatter line/],
@@ -101,9 +116,19 @@ test("the shipped runtime/agents profiles equal the built-in fallback (drift gua
     assert.equal(file.source, "file", `${role}.md must exist in the shipped profile dir`);
     assert.deepEqual([...file.tools], [...ROLE_TOOLS[role]], `${role} file tools must match the built-in table`);
     assert.equal(file.instructions, builtinRoleProfile(role).instructions, `${role} file body must match the built-in text`);
+    // Children run on a pinned default model, not the parent's; the value must
+    // stay fully qualified so a cross-provider duplicate id can never be picked
+    // up by accident (`qwen3.8-flash` exists under two providers here).
+    assert.ok(splitModelRef(file.model ?? ""), `${role}.md must pin a fully qualified "provider/model" default`);
   }
   // `loadRoleProfile()` reads exactly that directory.
   assert.equal(loadRoleProfile("explorer").source, "file");
+});
+
+test("the built-in fallback carries no model pin (a missing file keeps inheriting the parent)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sigma-profile-nopin-"));
+  assert.equal(builtinRoleProfile("explorer").model, undefined);
+  assert.equal(loadRoleProfileFrom(dir, "explorer").model, undefined, "missing file must not invent a default model");
 });
 
 // ────────────────────────────────────── `--tools` / guard same-source wiring ──
