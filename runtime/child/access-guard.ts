@@ -22,8 +22,24 @@ export default function registerAccessGuard(pi: ExtensionAPI): void {
   const strictHardLinks = process.env.PI_SIGMA_STRICT_HARDLINKS === "1";
   const roleName = process.env.PI_SIGMA_ROLE?.trim();
   const allowedTools = allowedToolsForChild(roleName);
+  // `PI_SIGMA_WORKSPACE_ROOT` used to be a dead delivery: the runner injected it
+  // and nothing read it. It is now the coherence check below.
+  const declaredWorkspaceRoot = process.env.PI_SIGMA_WORKSPACE_ROOT?.trim();
+  let workspaceCoherenceChecked = false;
 
   pi.on("tool_call", async (event, ctx) => {
+    // Checked once: `ctx.cwd` cannot move inside a session (pi never calls
+    // `process.chdir`, and the runtime rebuilds cwd-bound services on session
+    // switch), and the realpath walk is not free per tool call.
+    if (!workspaceCoherenceChecked && declaredWorkspaceRoot) {
+      workspaceCoherenceChecked = true;
+      const warning = workspaceCoherenceWarning(ctx.cwd, declaredWorkspaceRoot);
+      if (warning) {
+        ctx.ui?.notify?.(warning, "warning");
+        emitSecurityWarning(warning);
+      }
+    }
+
     if (!allowedTools.has(event.toolName)) {
       const reason = event.toolName === "bash" || event.toolName === "powershell"
         ? "Pi Sigma child roles do not have shell execution permission"
@@ -173,6 +189,41 @@ function assertSafeSearchPattern(toolName: string, input: Record<string, unknown
   if (typeof value !== "string") throw new WorkspacePolicyError(`${toolName} blocked: ${field} must be a string`);
   if (isAbsolute(value) || value.trimStart().startsWith("~") || value.split(/[\\/]+/).includes("..")) {
     throw new WorkspacePolicyError(`${toolName} blocked: ${field} must not contain an absolute or parent-directory path`);
+  }
+}
+
+/**
+ * Does the child's session cwd still name the workspace it was dispatched to?
+ *
+ * The two are different things and only agree by construction: `ctx.cwd` comes
+ * from the transcript header and is what every built-in file tool resolves
+ * relative paths against, while the pane *process* starts in `workspaceRoot`
+ * and that is where the restricted `run` executor works. When they diverge a
+ * fixer reads and writes one tree while verifying another, then reports
+ * "verified" — this was measured, not hypothesized (TODO §决策留档).
+ *
+ * The guard cannot repair the split from inside the child, and blocking would
+ * strand tasks whose headers predate the fix, so it warns once, in terms a
+ * reader can act on.
+ */
+export function workspaceCoherenceWarning(
+  sessionCwd: string,
+  declaredWorkspaceRoot: string,
+): string | undefined {
+  try {
+    const session = canonicalExistingAncestor(sessionCwd);
+    const workspace = canonicalExistingAncestor(declaredWorkspaceRoot);
+    if (session === workspace) return undefined;
+    return [
+      "Pi Sigma child workspace mismatch:",
+      `the session cwd is ${session} (relative tool paths resolve here),`,
+      `but the dispatched workspaceRoot is ${workspace} (the pane process and the run tool execute here).`,
+      "A child in this state edits one tree and verifies another;",
+      "the dispatcher must pin both to the normalized workspaceRoot.",
+    ].join(" ");
+  } catch {
+    // Diagnostics must never change an allow/block decision.
+    return undefined;
   }
 }
 

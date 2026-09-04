@@ -11,7 +11,7 @@
 
 ```bash
 npm run install:runtime     # 把 runtime/ 以 symlink 接入 ~/.pi/agent/extensions
-npm test                    # 202 项单测 + typecheck，不调模型
+npm test                    # 207 项单测 + typecheck，不调模型
 ```
 
 然后在当前 pi 会话里执行 `/reload`（改 `runtime/` 只需 `/reload`；改入口要重跑安装）。
@@ -44,8 +44,19 @@ frontmatter 的 `tools` 是**唯一真相源**——它同时决定 `--tools` �
 | `fixer` | `read, grep, find, ls, edit, write, run` | `run` 是受限执行器（见 `runtime/child/exec-policy.ts`），不是任意 shell |
 
 档案里出现未知工具名会**拒绝派发**，不会静默放宽边界。工具名集合由 `runtime/types.ts:15-21` 钉住，
-profile 只能从这个集合里挑（`KNOWN_TOOLS`，`runtime/role-profile.ts:56,132-137`）——**profile 加不了
+profile 只能从这个集合里挑（`KNOWN_TOOLS`，`runtime/role-profile.ts:60,132-137`）——**profile 加不了
 `bash`**，那需要改代码。
+
+### 文件边界的两条硬规则（踩过再来读）
+
+1. **孩子的相对路径以它自己的 `workspaceRoot` 为基准**，不是父会话目录，也不是 pane 起在哪。pi 把
+   transcript header 的 `cwd` 当作孩子的 `ctx.cwd`，全部内置文件工具按它解析相对路径；而受限的 `run`
+   在 pane 进程目录执行。两者历史上确实分家过（fixer 改一棵树、验另一棵），现由 `task-manager.ts`
+   钉成同值，子侧守卫再比对 `PI_SIGMA_WORKSPACE_ROOT` 做一致性自检，不一致就一次性告警
+   （`runtime/child/access-guard.ts`），不再依赖人跑 grep 才能发现。
+2. **根内的 symlink 会被判越界**：授权比较走 canonical（会跟随 symlink），所以 `node_modules/...`
+   这类指向仓库外的 symlink 目录读不到。拒绝报文现在会直接给出 realpath 并提示用 `authorizedPaths`
+   显式授权它——**不放宽默认判定是刻意选择**，放宽等于允许 symlink 把请求带出围栏。
 
 ### 并发与重试上限（`runtime/types.ts:2-4`）
 
@@ -105,7 +116,8 @@ supervisor 是终止信号——那等于"你刚答完话，任务就被判死"�
 
 `PI_SIGMA_CHILD` / `PI_SIGMA_ROLE` / `PI_SIGMA_TASK_ID` / `PI_SIGMA_WORKSPACE_ROOT` /
 `PI_SIGMA_ALLOWED_*` / `PI_SIGMA_BLOCKED_READ_ROOTS` / `PI_SIGMA_SCRATCH_ROOT` 等是**父子之间的协议变量**，
-由 `childEnv()` 注入；手设不会提高权限（守卫只认自己算出来的根）。
+由 `childEnv()` 注入；手设不会提高权限（守卫只认自己算出来的根）。其中
+`PI_SIGMA_WORKSPACE_ROOT` 只参与上文那条一致性自检（只会多报一条告警，不会放宽任何判定）。
 
 ## 部署形态（有意为之，别踩）
 

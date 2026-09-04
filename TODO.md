@@ -1,6 +1,52 @@
 # TODO
 
 以代码现实为唯一事实来源。每条必须带证据（文件:行）；完成即删除该条，不留划线尸体。
+
+## 交接（从这里开始）
+
+**一分钟对齐**
+- 仓库 `/home/oyxl/Projects/pi-sigma-enhancements` · 分支 `feat/phase-2-interaction-revive` · 工作区干净
+  （领先量别抄文档，现算：`git rev-list --count main..HEAD`）
+- 一级备份 = 私有远端 `origin`（`https://github.com/Faith4ng/pi-sigma-enhancements`）：每个里程碑
+  `git push origin --all && git push origin --tags`；`~/backups/*.bundle` 只是同盘双保险，不算离盘
+- 部署（细节见 §部署）：`~/.pi/agent/extensions/pi-sigma-runtime` → symlink 到本仓库 `runtime/`；
+  `~/.pi/agent/extensions/pi-sigma.ts` ← copy 自 `bootstrap/pi-sigma.ts`。
+  **含义：改 `runtime/` 立即是"新孩子"的代码，而"已加载的父会话"仍是旧模块——两者可以不同步**
+- 当前闸门（锚定到写下它们的提交，改动后请重跑而不是信数字）：`npm test` 216/216 · typecheck 0 real / 0 expected ·
+  `probe:pane` 20/20（同源化后重跑过）· `probe:blocked` 23/23 · `probe:stalled` 7/7
+  （后两者本轮未重跑：未碰等待/停滞通路，沿用旧锚定值）
+
+**接手后前三个动作**
+1. `/reload`——磁盘 HEAD 含 H5 子侧桥接、V13 `done` 宽限、librarian 收窄边界；父会话若停在旧模块，
+   这三件事对它派生的孩子/监督器不生效（混态已知无害：旧 allowlist 带已删别名照样跑）
+2. 派一个极小 explorer 孩子，肉眼确认结果卡（折叠 = 头 + 5 行、tab 标签取 taskId 前 8 位）
+3. 之后：改码先 `npm test`；碰 pane/herdr 通路再加 `probe:pane`；碰等待通路加 `probe:blocked`
+
+**open list 就这些（别再为同类问题新开条目）**
+- §未验证：V4b（socket 断线重连/事件丢失）、V11（超长报告 jsonl）、V12（`blocked-bridge` 只测过 `confirm`）
+- §P3：H4（`⏸` 该不该在 `/live` 里优先跳转——纯体验，需先拍设计）
+- §围栏的已知残余窗口：spawn→claim 落盘之间、台账在共享 `/tmp`（**礼仪而非访问控制**）、
+  `openSessionTab` 的 `|| process.cwd()` 兜底（`pane-runner.ts:738`，view-only 无写面），均为故意保留
+- 外部依赖一次：Exa 主腿未验（上次 librarian 冒烟只验到 DuckDuckGo 回退腿）
+
+**环境硬约束（违反就是浪费下一位的时间）**
+- bash 工具 120s 硬顶（`bash-timeout-guard` 扩展注入）。跑测试/探针一律
+  `~/Tools/scripts/idle-run <idle> <max> -- cmd`，**两个数都要显式传**（脚本里 `MAX` 省略即 `0` = 无墙钟上限）
+- 派子代理必须显式给 `workspaceRoot`（cwd 常在 `~`，会被拒）+ `timeoutSeconds` + `idleTimeoutSeconds`；
+  **不要钉 `model`**（默认继承父会话；`opencode-go/glm-5.3` 月配额已耗尽）
+- 本地 `rm` 禁用（只输出命令由用户执行）；`/home/oyxl/miniconda3` 只读；网页正文用 `websearch` / `agent-browser`，不用 curl
+- `git commit` 必须先经用户确认，message 用英文 conventional commits；**做完一条 TODO 就删该条，不留删除线**
+
+**五条已付费的教训（重读比重新踩便宜）**
+1. herdr 线上四条事实见 §herdr 线上事实——尤其 `pane.report_agent.message` 不在线上、
+   `blocked` 释放沿可以产生 `done`（这就是 V13 的成因）
+2. "渲染出来的卡片文本"和"模型正文里引用卡片文本"不是一回事，grep 的首个命中不是证据
+3. 协议字段是否存在要看实测，不能因为 runtime 读了它就假定有生产者（`state_labels` 曾被读了很久而无人写）
+4. 等待态绝不能终局化一个活孩子（V13 的全部教训；"`idle|done` 皆终态"这个旧假设已废，`done` 有宽限、`idle` 没有）
+5. 未复现的"偶发 fail"不改测试（V14）：先保住 `✖` 块全文（`AssertionError`/`actual`/`expected`/`at`）再动手
+
+## 决策留档（已闭环，只留理由，不是待办）
+
 审计基线：V2 主干（pane 后端、3 工具面、push 交付、stalled 只报不杀、pane resume）与 E1-E8 全部已实现；
 P0 stale-ctx 崩溃已修（`8787834`）；tab 身份已统一到 taskId（`c39669e`）；P1 两条已收口（stalled 判定加活体门 isChildAlive，pane 查 tab）；
 P2 两条已收口：推送被抑制（session 切换）时经 `runtime/push-notify.ts` 发一次性 herdr 桌面通知指向
@@ -25,6 +71,76 @@ P1 已清空：除上述两条，`resume` 忽略 `model` 覆盖也已收口—�
 providerBridge 按**生效模型**捕获；provider/配额类错误（`looksLikeProviderQuotaError`，不新增失败类别）在
 终态报告与 resume 失败通知里追加“传 model 覆盖后重试 resume”提示；`makeDuplicateFingerprint` 只用
 role + 客观文本 + 权限根，model 不参与指纹，所以覆盖既不扰重复派发守卫也不碰权限封套校验。
+
+0.85 升级审计已闭环：**两条上游修复对本仓库都是 no-op，但顺带挖出一个既有缺陷并已修**。
+`#8627`（内置工具改用 `ctx.cwd`）无可观察差异——工具创建时闭包 cwd 与 `ctx.cwd` 本就同源
+（上游 `agent-session.js:145` `_cwd = config.cwd`、`:2191` `createAllToolDefinitions(this._cwd)`、
+`main.js:799` 传 `sessionManager.getCwd()`），新写法 `ctx?.cwd || cwd` 两侧等值；`#8552`
+（skills 在 bash-only 时可用）亦无影响——新门控 `system-prompt.js:14` 取
+`["read","bash"].find(...)`，三角色 profile 全含 `read`（与旧 `hasRead` 同结果），且孩子无条件
+`--no-skills`。其余 0.85.0 变更实测：内建工具仅 8 个（bash/edit/find/grep/ls/powershell/read/write），
+不与自定义 `run`/`web_search`/`web_fetch` 撞名；`--tools` 仍门控扩展注册的工具
+（`agent-session.js:2110-2118`）；transcript 的 `toolCall` block 形状未变，`lastSettledReport` 判据照旧。
+
+真缺陷（与 pi 版本无关，一直存在，且旧 harness 结构性测不到）：孩子的 session header `cwd` 被写成
+`task.parentCwd`，而 pane 进程 cwd 是 `workspaceRoot`。pi 的 `SessionManager.open` 按
+`cwdOverride ?? header.cwd ?? process.cwd()` 取值（`dist/core/session-manager.js:1216`；
+`getMissingSessionCwdIssue` 只在目录不存在时才介入），于是孩子**全部内置文件工具在父目录树下解析
+相对路径**，而受限 `run` 在 workspaceRoot 执行——fixer 因此会“改一棵树、验另一棵”，再按
+`child-prompt.ts` 的契约报“已验证”。真机取证（fixer，workspaceRoot=`/tmp/sigma-085-probe`，
+父 cwd=`/home/oyxl`）：`read "package.json"` → `resolves to /home/oyxl/package.json`；
+`run ["git","status"]` → `exit=0` 且识别到 workspaceRoot 里的仓库。
+
+修法（同源）：`task-manager.ts:1253` 的 `cwd` 与 `:1265` 的 `workspaceRoot` 都钉到已归一的
+`fallbackWorkspaceRoot`（顺带消灭“原始相对 workspaceRoot 跨 herdr `--cwd` /
+`PI_SIGMA_WORKSPACE_ROOT` / 权限根三处按三基准解析”），`fixer-exec.ts:65` 的 `run` 改取 `ctx?.cwd`
+（原 `process.cwd()` 只是与 pane 启动目录巧合一致）。连带：header.cwd 一变，`/resume` 的 current
+scope 必须豁免 sigma 管理的孩子行，否则 fixer 孩子从面板消失——规则下沉到
+`live-policy.ts:111 isRowVisibleInCurrentScope`（无 pi-tui 依赖、可单测，沿用本文件开头的分层理由），
+判据用 `row.managedTask`（源自父台账，不读 transcript 内容），`picker.ts:488` 调用。
+
+回归钉：`test/workspace-cwd.test.ts` 5 条，harness **强制 parentCwd / workspaceRoot /
+process.cwd() 三者互不相同**（`task-manager.phase*.test.ts` 的 `createHarness()` 令
+`parentCwd === workspaceRoot`，缺陷正因此在旧测试下隐形）；单独回退 `task-manager.ts` 后其中 4 条
+以 AssertionError 失败（已验证非空跑）。闸门：`npm test` 207/207 · typecheck 0/0 · `probe:pane` 20/20
+· 端到端直驱 `runPaneChild`（`cwd === workspaceRoot`）的孩子 `read "package.json"` 成功落在
+`/tmp/sigma-085-probe/package.json`。**生效前提：改的是父侧模块，须 `/reload` 后新派发才走新传参**
+（已加载的父会话仍传 `parentCwd`）。
+
+审计同时带回三条**经核实不成立或需降级**的候选，记下免得下一位重推一遍：
+
+- **R4（`ls/grep/find` 省略 path 时守卫代填 `"."`，撞上 `legacyDir` 祖先 → 递归读被拦）已随同源化消解**：
+  `assertProtectedReadPath`（`runtime/child/access-guard.ts`）的 `isWithin(target, protectedRoot)` 反向分支，
+  过去会因 `"."` = `parentCwd` 而把 `<parentCwd>/.pi/sigma` 判成“遍历可枚举到受保护路径”；现在 `"."` =
+  workspaceRoot，与父台账无包含关系。剩余形态（`workspaceRoot === parentCwd` 时仍拦）正是设计意图，不是缺陷。
+- **R8（`main.ts` 的 runtime 缓存 key 只含 session 文件、不含 cwd）不成立**：
+  `grep -rn "process.chdir" dist/core/ dist/main.js` 零命中（bundle 里的 `chdir` 字样属打包进来的第三方代码），
+  pi 不在会话内改 cwd；上游 0.65.0 的 `createAgentSessionRuntime()` 在 `/new`、`/resume`、`/fork` 时重建
+  cwd-bound 服务，而那时 session 文件一起变，故缓存 key 与 `ctx.cwd` 不会分叉。
+- **C6（`runtime/child/exec-policy.ts:119-126` 的 `isWorkspaceScript` 是纯词法 `resolve`，挡得住
+  `scripts/../x` 挡不住 `scripts/<symlink>/x`）降级为一致性问题，不是安全洞**：同一白名单已允许执行任意
+  `scripts/*.ts`（即任意代码执行本就是授权面），且 §围栏 开头已写明“围栏是防误杀的礼仪，不是访问控制”。
+  它与 `path-policy` 的 canonical 两套语义并存，值得在函数上留一句注释说明差异，但不构成提权。
+
+本轮另两条尾巴按「最小侵入、不放宽默认」收口（用户拍板：`PI_SIGMA_WORKSPACE_ROOT` 改造而非删除；
+symlink 误拦不放宽、只说清楚）：
+
+- **`PI_SIGMA_WORKSPACE_ROOT` 由死投递改为一致性自检**：`registerAccessGuard` 首次 tool_call 时比对
+  `ctx.cwd` 与该 env（`workspaceCoherenceWarning`，`runtime/child/access-guard.ts`），不一致就 `notify` +
+  `[Pi Sigma security]` stderr **恰好一次**告警（会话内 cwd 不可变，已核实 pi 不调 `process.chdir`；
+  realpath 也非免费）。只告警不 block——混态下的在途任务仍要跑得完。**接线本身有测试钉**
+  （父侧 `childEnv` 仍发布该 key → 守卫真的读 → 只报一次 → 一致时完全静默），因为「函数存在」
+  不等于「有人调用它」，正是教训 3 的镜像形态。
+- **根内 symlink 误拦：保持 canonical 判定不放宽，改为让拒绝报文可操作**。`assertPathAllowed` 的
+  `matched root: none` 分支新增 `symlinkOutboundHint`（`runtime/path-policy.ts`），专门识别
+  「词法在授权根内、canonical 后被带出」这一种情形，报文给出 realpath 并提示可用 `authorizedPaths`
+  显式授权。可操作性已实测：realpath 的文件本身或其父目录作为授权根都能放行。
+  README §文件边界的两条硬规则 已同步该决策与其代价。
+- **新增 `test/child-access-guard.test.ts` 9 条**：此前**没有任何测试直接测过** `guardToolPath` /
+  `assertPathAllowed` 的判定结果。fixture 要点记下来：`canonicalExistingAncestor` 只 realpath
+  **已存在的祖先**，所以末端 symlink 文件根本不是失败场景，必须让**中间目录段**是 symlink 才能复现
+  `node_modules` 那一类误拦。两条反向实验（摘掉接线 / 摘掉 hint）各使对应测试 fail，确认非空跑。
+  本轮闸门：`npm test` 216/216 · typecheck 0 real / 0 expected。
 
 ## P1 已清空：嵌套 pane 误杀已根因开除
 
@@ -54,11 +170,12 @@ role + 客观文本 + 权限根，model 不参与指纹，所以覆盖既不扰�
   `unclaimed` → 可被关。此刻孩子还未起，危害有限。
 - **不是安全边界**：台账在共享可写的 `/tmp`，同用户任何进程可 unlink/覆写。围栏是防误杀的礼仪，
   不是访问控制。
+- **`openSessionTab` 的 `|| process.cwd()` 兜底**（`runtime/pane-runner.ts:738`）不在同源化路径上：
+  它取的是父进程 cwd（未必等于任何授权根）。view-only、无写面，暂留。
 
-已收口：~~24h TTL 失效~~ → `childClaimTtlMs()`（`runtime/pane-runner.ts`）把活孩子的 claim TTL 改为
-派生自本次 attempt 的墙钟预算（`wall + FINISHED_PANE_TTL_MS + 10min`），取代旧的黑码 24h——
-旧值恰好与墙钟上限（24h）齐平，使得满额长跑任务在后半段失去保护。单测钉住“TTL 必大于墙钟+保留期”
-且对 0/负/NaN 仍有正数兼底。
+活孩子的 claim TTL 由 `childClaimTtlMs()`（`runtime/pane-runner.ts`）派生自本次 attempt 的墙钟预算
+（`wall + FINISHED_PANE_TTL_MS + 10min`）。早期是黑码 24h，恰好与墙钟上限（24h）齐平，满额长跑任务
+在后半段会失去保护。单测钉住“TTL 必大于墙钟 + 保留期”，且对 0/负/NaN 仍有正数兜底。
 
 ## herdr 线上事实（H5 实测，别再试探）
 

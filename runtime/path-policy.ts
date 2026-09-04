@@ -223,10 +223,39 @@ export function assertPathAllowed(
   const matchedRoot = allowedRoots.find((root) => isWithin(root, resolved));
   if (!matchedRoot) {
     throw new WorkspacePolicyError(
-      `${action} blocked outside authorized roots: requested ${requestedPath}; resolves to ${resolved}; matched root: none; authorized roots: ${formatRoots(allowedRoots)}`,
+      `${action} blocked outside authorized roots: requested ${requestedPath}; resolves to ${resolved}; matched root: none; authorized roots: ${formatRoots(allowedRoots)}${symlinkOutboundHint(targetPath, resolved, allowedRoots)}`,
     );
   }
   return resolved;
+}
+
+/**
+ * Explain *why* an inside-looking request landed outside, and name the one
+ * thing that actually fixes it.
+ *
+ * `isWithin` canonicalizes both sides on purpose — a symlink must not smuggle a
+ * request past the fence — so a path that merely *passes through* a symlink
+ * under an authorized root gets blocked even though it reads as authorized. The
+ * verdict is right and the message was not: this is what made two sub-agents of
+ * the 0.85 audit bounce off `node_modules/` (a symlink to the global install)
+ * with a `matched root: none` they could not act on. The answer is to tell the
+ * caller the realpath, never to weaken the comparison; `authorizedPaths` accepts
+ * the realpath verbatim, for the file or for its directory (both verified).
+ */
+function symlinkOutboundHint(targetPath: string, resolved: string, allowedRoots: readonly string[]): string {
+  try {
+    const lexical = resolve(targetPath);
+    if (lexical === resolved) return "";
+    const previouslyInside = allowedRoots.find((root) => {
+      const base = resolve(root);
+      return lexical === base || lexical.startsWith(base + sep);
+    });
+    if (!previouslyInside) return "";
+    return `; note: ${lexical} sits lexically inside authorized root ${previouslyInside}, but a symlink on the way resolves it outside every root; if that is intended, add "${resolved}" (or its directory) to authorizedPaths`;
+  } catch {
+    // Diagnostics must never change an allow/block decision.
+    return "";
+  }
 }
 
 function formatRoots(roots: readonly string[]): string {
