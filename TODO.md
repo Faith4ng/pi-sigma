@@ -71,6 +71,14 @@ H3 角色档案已落地：`runtime/agents/<role>.md`（frontmatter `tools:` + �
 决策：档案只管软的（tools + 话术），代码管硬的（`childExtensions()` 扩展 + 权限根不进档案）；
 失败两档：文件缺失 → 内置 fallback + 一次性 stderr 提示，frontmatter 损坏/未知工具 → 拒绝 spawn，
 任务以 `markUnexpectedFailure`（"manager failure"，不新增失败类别、不自动重试——静态配置错误重试无意义）终态化。
+H3b 角色默认模型已落地：档案新增可选 `model:`（必须全限定 `provider/id`，本机 `qwen3.8-flash` 在两个 provider
+下重名，裸 id 一律拒），优先级 `显式 model 参数 > 档案 pin > 继承父会话`（`runtime/model-default.ts` 纯函数）。
+与 `model` 参数不同，pin **在派发前查表校验**（`modelRegistry.find()` + `hasConfiguredAuth()`），不通过则回退父模型
+并在派发结果里发声（不静默降级）。决策理由：`pi` 对不认识的 model id 只在首请求 401、**退出码仍为 0**，
+事后拿不到失败信号，只能事前查；自动的运行时故障回落（provider 当场挂/配额耗尽）故意**不做**——信号不可靠且易重试风暴，
+沿用 `resume` + `model` 的人工换模型路径。已端到端实测（嵌套会话，父 qwen3.8-flash）：孩子 transcript 记
+`model_change opencode-go/omen-alpha`；改坏 pin 后返回体明确报 "pin was dropped … inherits the parent model"。
+已知缺口：`wait=true` 分支返回报告正文，正向情况不显示 "on model X"（仅 pin 被丢弃时附 notice）。
 **rpc 后端已彻底删除**（pane 是唯一后端）：无 herdr 环境时 subagent 派发直接返回清晰拒绝
 （`subagentDispatchBlocker()`，`runtime/pane-runner.ts`），不再有 headless rpc 自动 fallback；
 `idle_timeout` 失败类别随之移除（旧台账由 `StateStore.load()` 宽容映射/丢弃），

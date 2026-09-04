@@ -47,6 +47,26 @@ frontmatter 的 `tools` 是**唯一真相源**——它同时决定 `--tools` �
 profile 只能从这个集合里挑（`KNOWN_TOOLS`，`runtime/role-profile.ts:60,132-137`）——**profile 加不了
 `bash`**，那需要改代码。
 
+#### 孩子的默认模型：`model:` 钉住
+
+frontmatter 还可以写一个可选的 `model:`，表示**这个角色的默认模型**（三个档案当前都钉在
+`opencode-go/omen-alpha`，即 Omen Alpha）。派发时的优先级：
+
+```
+显式 model 参数  >  角色档案 model:  >  继承父会话模型
+```
+
+与 `model` 参数不同，档案里的 pin **会在派发前查表校验**（`runtime/model-default.ts`）：模型不存在
+或凭据没解析成功，就回退到父会话模型，并在派发结果里**明说回退了**——不静默降级。
+之所以必须事前查：`pi` 拿到不认识的模型 id 只在首个请求上 401，**进程退出码仍是 0**，事后无从判定。
+
+两条约束：
+
+- 值必须写全 `provider/id`。本机的 `qwen3.8-flash` 在 `qwen-token-plan-cn` 和 `opencode-go` 下**同时存在**，
+  裸 id 有歧义，校验会直接拒绝。
+- 每次派发都重读档案、无缓存：**改这一行 + 下次派发即生效，不用 `/reload`**（新增 `model:` 这个键本身
+  属于代码改动，需要 `/reload`）。
+
 ### 文件边界的两条硬规则（踩过再来读）
 
 1. **孩子的相对路径以它自己的 `workspaceRoot` 为基准**，不是父会话目录，也不是 pane 起在哪。pi 把
