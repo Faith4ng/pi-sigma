@@ -5,8 +5,14 @@
 ## 交接（从这里开始）
 
 **一分钟对齐**
-- 仓库 `/home/oyxl/Projects/pi-sigma-enhancements` · 分支 `feat/phase-2-interaction-revive` · 工作区干净
-  （领先量别抄文档，现算：`git rev-list --count main..HEAD`）
+- 仓库 `/home/oyxl/Projects/pi-sigma-enhancements` · 分支 `feat/phase-2-interaction-revive` ·
+  开工前先 `git status --short`（本文件自己就经常是脏的，“工作区干净”这种描述只对写下它的
+  那一刻成立）
+- 领先量/备份量一律现算，别抄本文数字。**坑在本机踩过**：`origin/main..HEAD` 是“分支领先主干”，
+  不是“未推送量”；本分支的未推送要对着自己的远端对应分支算
+  （`git rev-list --count origin/feat/phase-2-interaction-revive..HEAD`）——差点把 44 当成
+  “44 笔没备份”，实际只有 2。tag 同理：`git ls-remote --tags` 对 annotated tag 每个出两行，
+  数出来翻倍属正常。
 - 一级备份 = 私有远端 `origin`（`https://github.com/Faith4ng/pi-sigma-enhancements`）：每个里程碑
   `git push origin --all && git push origin --tags`；`~/backups/*.bundle` 只是同盘双保险，不算离盘
 - 部署（细节见 §部署）：`~/.pi/agent/extensions/pi-sigma-runtime` → symlink 到本仓库 `runtime/`；
@@ -17,13 +23,20 @@
   （后两者本轮未重跑：未碰等待/停滞通路，沿用旧锚定值）
 
 **接手后前三个动作**
-1. `/reload`——磁盘 HEAD 含 H5 子侧桥接、V13 `done` 宽限、librarian 收窄边界；父会话若停在旧模块，
-   这三件事对它派生的孩子/监督器不生效（混态已知无害：旧 allowlist 带已删别名照样跑）
-2. 派一个极小 explorer 孩子，肉眼确认结果卡（折叠 = 头 + 5 行、tab 标签取 taskId 前 8 位）
+1. `/reload`——磁盘 HEAD 含 H5 子侧桥接、V13 `done` 宽限、librarian 收窄边界，**以及本轮的孩子
+   会话 cwd 同源化 + 基准自检**（`dc62597`/`b4f2615`）；父会话若停在旧模块，这几件事对它派生的
+   孩子/监督器不生效——cwd 同源化恰好就是一条**只在父侧生效**的修复，混态下新派的孩子仍会拿到
+   旧 header（已知无害：守卫与工具读同一个基准，不会错位，只是 workspaceRoot 不发力）
+2. 派一个极小 explorer 孩子，肉眼确认结果卡（折叠 = 头 + 5 行、tab 标签取 taskId **前 4 位**）
 3. 之后：改码先 `npm test`；碰 pane/herdr 通路再加 `probe:pane`；碰等待通路加 `probe:blocked`
 
-**open list 就这些（别再为同类问题新开条目）**
-- §未验证：V4b（socket 断线重连/事件丢失）、V11（超长报告 jsonl）、V12（`blocked-bridge` 只测过 `confirm`）
+**open list 已收口（无可排期的实现工作；以下全是决策记录或等外部条件，别当待办读）**
+
+上一里程碑（pi 0.85 升级审计 + 孩子会话 cwd 同源化 + 基准自检）已闭环：
+`dc62597` / `b4f2615` + 验收一笔，`npm test` 216/216、`probe:pane` 20/20、真派发路径已复验。
+结论与理由全部写进 §决策留档，本节不再挂可执行项。
+- §未验证：V4b（socket 断线重连/事件丢失）、V11（超长报告 jsonl）、V12（`blocked-bridge` 只测过 `confirm`；
+  它引用的上游 dist 快照已在 0.85.0 重验通过，见 §决策留档）
 - §P3：H4（`⏸` 该不该在 `/live` 里优先跳转——纯体验，需先拍设计）
 - §围栏的已知残余窗口：spawn→claim 落盘之间、台账在共享 `/tmp`（**礼仪而非访问控制**）、
   `openSessionTab` 的 `|| process.cwd()` 兜底（`pane-runner.ts:738`，view-only 无写面），均为故意保留
@@ -141,6 +154,14 @@ symlink 误拦不放宽、只说清楚）：
   **已存在的祖先**，所以末端 symlink 文件根本不是失败场景，必须让**中间目录段**是 symlink 才能复现
   `node_modules` 那一类误拦。两条反向实验（摘掉接线 / 摘掉 hint）各使对应测试 fail，确认非空跑。
   本轮闸门：`npm test` 216/216 · typecheck 0 real / 0 expected。
+- **结果卡验收已做（孩子 `6098d1fa`），并纠正本文件一处错述**：交接节原写“tab 标签取 taskId 前 8 位”，
+  实测标签是 `σ explorer·6098` = **前 4 位**（`paneRunTarget` 的 `label`，`pane-runner.ts:652`与 `:1000`；
+  前 8 位是 `agentName`，属 herdr 侧标识、探针按它回收 tab）。报告 10 行全文无缺行；“折叠只显 5 行”
+  属渲染层、不落 transcript，已由父会话操作者目视确认通过。静态读代码时 `paneRunTarget` 两个字段都读过，
+  因被错述带偏就没怀疑——这条本身就是“肉验不能全代理给 grep”的代价。
+- **V12 引用的上游 dist 快照已在 0.85.0 重验通过**：`dist/core/extensions/runner.js:280` 仍是
+  `custom: (factory, options) => this.withUIPrompt("custom", undefined, ...)`——`title` 硬编码
+  `undefined`，所以“`custom()` 永远只能归 `sigma:prompt`”的判断在新版本下继续成立，不必重开。
 
 ## P1 已清空：嵌套 pane 误杀已根因开除
 
