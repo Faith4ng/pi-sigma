@@ -94,10 +94,16 @@ role + 客观文本 + 权限根，model 不参与指纹，所以覆盖既不扰�
 - V11：报告长度逼近 TUI 极限时 jsonl 是否仍完整
 - V12：子侧 `blocked-bridge` 只测过 `confirm`；`select/input/editor/custom` 同源，但 `custom()`
   固定不带 title（`dist/core/extensions/runner.js:279-280`）→ 永远只能归 `sigma:prompt`
-- V14：`test/stalled.test.ts:645`（“supervision tick raises the stall marker…”）**计时敏感**，
-  真定时器自触发使其偶发 fail（实测：一次 46ms 就返回，正常应 ~1650ms；H5/V13 两轮共出现 1 次）。
-  修法是把那个用例改成注入时钟（与 `runtime/blocked-policy.ts` 的 `now` 参数化先例一致）；
-  故意不在 V13 轮里顺手改（禁止扩范围），但必须留档，否则下个人会把它当成新回归去查
+- V14：`test/stalled.test.ts:645`（“supervision tick raises the stall marker…”）据报偶发 fail
+  （一次 46ms 就返回，正常应 ~1650ms）。**本轮专门调查：未复现，且不改测试。**
+  - 复现尝试：11 次孤立运行 + 3 次满载全量（16 个空转进程，loadavg 16.92）= 14 次额外暴露，全绿
+  - 两个竞态假设已静态排除：标记与 phase 在**同一同步块**写完（`runtime/task-manager.ts:419-424`）；
+    `until()` 窗口 3000ms vs 阈值 1200ms（`test/stalled.test.ts:208-215`），饥饿只会慢到 3s 而不是 46ms 失败
+  - ⇒ 46ms 失败只能是“更早一处直接抛错”，而那份 `✖` 断言正文在子代理汇总时被丢掉了，无原始报错可查
+  - **为何不改：**该用例存在的理由就是“生产里没人poll，interval 自己触发”（见 `:637-642` 注释）；
+    改成注入时钟会取消对真实定时器的覆盖。拿一个未复现的观察去换真实路径的覆盖是亏的
+  - **下次再发生时要做的事：**先把 `✖` 块连同 `AssertionError` / `actual` / `expected` / `at`
+    完整保留下来再动手，不要第三次“听说它抖”
 
 ### 已修：V13 —— mid-run `done` 不再当场终局化孩子
 
