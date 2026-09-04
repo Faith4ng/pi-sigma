@@ -1242,7 +1242,15 @@ export class TaskManager {
         taskId: task.taskId,
         prompt: task.prompt,
         name: childName,
-        cwd: task.parentCwd,
+        // The child's *session* cwd, not the parent's. pi resolves the header we
+        // pre-write into `SessionManager.cwd` → `ctx.cwd` (`session-manager`
+        // `open` prefers `header.cwd` over the process cwd), and every built-in
+        // file tool then parses relative paths against it. Passing the parent
+        // cwd made a fixer whose workspaceRoot differs read and write one tree
+        // while `run` executed in another — measured, not theorized. Keep it
+        // pinned to the normalized workspaceRoot below so the header, the pane
+        // process cwd and the write roots all name the same tree.
+        cwd: fallbackWorkspaceRoot,
         parentSessionPath: task.parentSessionPath,
         sessionDir: pendingRevive?.sessionPath ? dirname(pendingRevive.sessionPath) : this.options.sessionDir,
         sessionId: attempt.sessionId,
@@ -1251,7 +1259,10 @@ export class TaskManager {
         model: task.model,
         providerBridge: submitOptions.providerBridge,
         allowedReadRoots,
-        workspaceRoot: task.workspaceRoot,
+        // Normalized, never the raw request string: the runner forwards this to
+        // herdr's `--cwd` and to `PI_SIGMA_WORKSPACE_ROOT`, neither of which
+        // shares the parent-cwd basis `resolveAccessRoot` just used above.
+        workspaceRoot: fallbackWorkspaceRoot,
         scratchRoot,
         childPrompt: task.childPrompt,
         profile,

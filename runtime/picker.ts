@@ -13,6 +13,7 @@ import { unlink } from "node:fs/promises";
 import { promisify } from "node:util";
 import { basename, resolve } from "node:path";
 import { descendantsOf, invalidateSessionIndex, loadSessionForest, searchForest, flattenForest, type SessionForest, type SessionRow } from "./session-index.ts";
+import { isRowVisibleInCurrentScope } from "./live-policy.ts";
 import { openLiveViewer } from "./live-viewer.ts";
 import type { TaskManager } from "./task-manager.ts";
 
@@ -470,9 +471,21 @@ async function moveGroupToTrash(paths: readonly string[]): Promise<{ deleted: st
   return { deleted, failures };
 }
 
+/**
+ * "Current" scope = this project's threads *plus* every sigma-managed child.
+ *
+ * A child header now carries the child's own workspaceRoot (the session cwd
+ * must match the tree the child works on, see `task-manager.ts`), which for a
+ * fixer is deliberately *not* the parent cwd. Filtering strictly by cwd would
+ * hide children that this very session manages, so `/resume` would stop showing
+ * work the Job Board still tracks. `managedTask` is the authoritative marker:
+ * it is set from the parent's own task ledger, never from the transcript.
+ */
 function filterByCwd(forest: SessionForest, cwd: string): SessionRow[] {
-  const root = resolve(cwd);
-  return forest.rows.filter((row) => resolve(row.cwd || "") === root);
+  // The rule lives in `live-policy.ts` (pi-tui free, unit-tested) rather than
+  // here, because a sigma child's header cwd is its own workspaceRoot, which
+  // for a fixer is not the parent cwd. See `isRowVisibleInCurrentScope`.
+  return forest.rows.filter((row) => isRowVisibleInCurrentScope(row, cwd));
 }
 
 function applySearchCollapse(rows: readonly SessionRow[], collapsed: ReadonlySet<string>): SessionRow[] {

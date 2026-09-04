@@ -58,8 +58,11 @@ const runTool = defineTool({
   description:
     "Run one allowlisted verification command (npm test, a repo probe/verify script, read-only git, or herdr status reads) and return its exit code and output. Not a shell: argv only, allowlisted programs, no writes to git state, no spawning agents.",
   parameters,
-  async execute(_toolCallId, params, signal): Promise<{ content: Array<{ type: "text"; text: string }>; details: ExecDetails }> {
-    const context = { cwd: process.cwd() };
+  async execute(_toolCallId, params, signal, _onUpdate, ctx): Promise<{ content: Array<{ type: "text"; text: string }>; details: ExecDetails }> {
+    // Verify the same tree the file tools edit. `process.cwd()` only happened to
+    // agree with the session cwd while the pane started in workspaceRoot; once
+    // they diverge a fixer reports "verified" about files it never touched.
+    const context = { cwd: ctx?.cwd || process.cwd() };
     const decision = validateExecRequest(params.command, context);
     if (!decision.ok || !decision.argv) {
       return {

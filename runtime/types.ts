@@ -420,6 +420,10 @@ export interface ChildRunOptions {
   role: SigmaRole;
   prompt: string;
   name: string;
+  /** Transcript header `cwd`, i.e. what pi turns into the child's `ctx.cwd`.
+   *  Must be the *child's* workspace root, never the parent's cwd: built-in file
+   *  tools resolve relative paths against it, so any mismatch splits them from
+   *  the pane process cwd (where `run` executes). */
   cwd: string;
   parentSessionPath: string;
   sessionDir: string;

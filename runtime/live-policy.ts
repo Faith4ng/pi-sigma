@@ -2,6 +2,7 @@
  * `/live` selection policy — deliberately free of `pi-tui` imports so the rule
  * can be unit-tested without the TUI package (live-viewer.ts is not).
  */
+import { resolve } from "node:path";
 import type { TaskRecord, TaskStatus } from "./types.ts";
 
 // `blocked` stays deliberately absent: it is a herdr *agent* state, and H5's
@@ -88,4 +89,29 @@ export function resolveLiveJump(
       ? tasks[0]
       : undefined;
   return { target: only, alive, chooser: only === undefined };
+}
+
+/**
+ * Is a transcript row part of the parent's "current" session scope?
+ *
+ * Two ways in, and the second one is the whole point:
+ *
+ *  1. it belongs to this working directory (the ordinary `/resume` semantic);
+ *  2. it is a sigma-managed child of this session.
+ *
+ * A child's transcript header now carries the *child's* workspace root as its
+ * cwd, because pi turns that field into the child's `ctx.cwd` and every built-in
+ * file tool resolves relative paths against it (see `task-manager.ts` and
+ * `writeChildSessionHeader`). For a fixer working outside the parent directory
+ * that deliberately differs from the parent cwd, so a cwd-only filter would
+ * hide children this very session manages and `/resume` would stop showing work
+ * the Job Board still tracks. `managedTask` is the authoritative marker: it is
+ * derived from the parent's own task ledger, never from transcript contents.
+ */
+export function isRowVisibleInCurrentScope(
+  row: { cwd?: string; managedTask?: unknown },
+  scopeCwd: string,
+): boolean {
+  if (row.managedTask !== undefined) return true;
+  return resolve(row.cwd || "") === resolve(scopeCwd);
 }
