@@ -7,7 +7,7 @@
  * filter and derived request-id matching.
  */
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tempDir, test } from "./temp-dir.ts";
 import { releaseTabClaim, tabClaimsDir } from "../runtime/tab-claims.ts";
@@ -24,6 +24,7 @@ import {
   encodeBlockedLabel,
   herdrCli,
   herdrCliAsync,
+  isHerdrNotFoundError,
   parseStatus,
   toAgentName,
   toPaneLabel,
@@ -287,6 +288,22 @@ test("malformed lines surface as protocol_error instead of throwing", () => {
 
 // ── cross-process tab-close fence ────────────────────────────────────────────
 
+/**
+ * Redirect the shared claim store into this test's temp root.
+ * The store is process-wide by design, so a test that plants a claim must not
+ * write into the real /tmp/pi-sigma/tab-claims (and a prune must not read it).
+ */
+function isolateClaimStore(t: { after: (fn: () => void) => void }): string {
+  const root = tempDir("sigma-claims-root-");
+  const previous = process.env.PI_SIGMA_TMP_ROOT;
+  process.env.PI_SIGMA_TMP_ROOT = root;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_SIGMA_TMP_ROOT;
+    else process.env.PI_SIGMA_TMP_ROOT = previous;
+  });
+  return root;
+}
+
 /** A claim held by a foreign but still-live pid (1 = init: always alive, never us). */
 function foreignTabClaim(tabId: string, pid = 1): void {
   const dir = tabClaimsDir();
@@ -309,8 +326,9 @@ function closingStub(marker: string): void {
   process.env.HERDR_BIN_PATH = withStub("close-fence", `touch '${marker}'\nexit 0`);
 }
 
-test("closeTab refuses a tab a live foreign parent owns, without reaching the CLI", () => {
+test("closeTab refuses a tab a live foreign parent owns, without reaching the CLI", (t) => {
   const previous = process.env.HERDR_BIN_PATH;
+  isolateClaimStore(t);
   const dir = tempDir("sigma-herdr-test-");
   const marker = join(dir, "close-foreign-marker");
   rmSync(marker, { force: true });
@@ -333,8 +351,9 @@ test("closeTab refuses a tab a live foreign parent owns, without reaching the CL
   }
 });
 
-test("closeTab still closes an unclaimed tab (leftovers and sweeps keep working)", async () => {
+test("closeTab still closes an unclaimed tab (leftovers and sweeps keep working)", async (t) => {
   const previous = process.env.HERDR_BIN_PATH;
+  isolateClaimStore(t);
   const dir = tempDir("sigma-herdr-test-");
   const marker = join(dir, "close-unclaimed-marker");
   rmSync(marker, { force: true });
@@ -352,8 +371,9 @@ test("closeTab still closes an unclaimed tab (leftovers and sweeps keep working)
   }
 });
 
-test("closeTab still closes a tab this process owns (mine wins over the fence)", () => {
+test("closeTab still closes a tab this process owns (mine wins over the fence)", (t) => {
   const previous = process.env.HERDR_BIN_PATH;
+  isolateClaimStore(t);
   const dir = tempDir("sigma-herdr-test-");
   const marker = join(dir, "close-mine-marker");
   rmSync(marker, { force: true });
@@ -371,8 +391,9 @@ test("closeTab still closes a tab this process owns (mine wins over the fence)",
   }
 });
 
-test("closeTabViaCli obeys the same fence as closeTab (no raw-CLI bypass)", () => {
+test("closeTabViaCli obeys the same fence as closeTab (no raw-CLI bypass)", (t) => {
   const previous = process.env.HERDR_BIN_PATH;
+  isolateClaimStore(t);
   const dir = tempDir("sigma-herdr-test-");
   const marker = join(dir, "cli-close-marker");
   rmSync(marker, { force: true });
@@ -391,6 +412,125 @@ test("closeTabViaCli obeys the same fence as closeTab (no raw-CLI bypass)", () =
     assert.equal(existsSync(marker), true, "a tab this process owns must still be reclaimable");
   } finally {
     releaseTabClaim(tabId);
+    process.env.HERDR_BIN_PATH = previous;
+  }
+});
+
+// ── idempotent close (the wJ:t25 false-alarm fix) ─────────────────────────────
+
+/** Stub bin that answers every call with a herdr error envelope. */
+function failingCloseStub(name: string, code: string, message: string): void {
+  process.env.HERDR_BIN_PATH = withStub(
+    name,
+    `printf '{"id":"x","error":{"code":"${code}","message":"${message}"}}' 1>&2\nexit 1`,
+  );
+}
+
+test("isHerdrNotFoundError recognises the not-found vocabulary", () => {
+  assert.equal(isHerdrNotFoundError(new HerdrError("tab wJ:t25 not found [tab_not_found]", "tab_not_found")), true);
+  assert.equal(isHerdrNotFoundError(new HerdrError("gone", "pane_not_found")), true);
+  assert.equal(isHerdrNotFoundError(new HerdrError("gone", "agent_not_found")), true);
+  assert.equal(isHerdrNotFoundError(new HerdrError("gone", "not_found")), true);
+  assert.equal(isHerdrNotFoundError(new HerdrError("gone", "workspace_not_found")), true);
+  assert.equal(isHerdrNotFoundError(new HerdrError("session not found", "weird_code")), true, "message fallback");
+  assert.equal(isHerdrNotFoundError(new HerdrError("refused", "owned_by_other_parent")), false);
+  assert.equal(isHerdrNotFoundError(new HerdrError("herdr tab close failed (exit 3): boom", "cli_failed")), false);
+  assert.equal(isHerdrNotFoundError(undefined), false);
+  assert.equal(isHerdrNotFoundError(new Error("boom")), false);
+});
+
+test("closeTab treats an already-vanished tab as successfully closed and frees the owned slot", (t) => {
+  const previous = process.env.HERDR_BIN_PATH;
+  isolateClaimStore(t);
+  // The exact wire response from the incident: user closed the tab, herdr says tab_not_found.
+  failingCloseStub("close-gone-sync", "tab_not_found", "tab wA:tGoneSync not found");
+  const herdr = new Herdr({ available: true });
+  const tabId = "wA:tGoneSync";
+  herdr.owned.claimTab(tabId);
+  try {
+    assert.doesNotThrow(() => herdr.closeTab(tabId), "not-found is the desired end state, not a failure");
+    assert.equal(herdr.owned.ownsTab(tabId), false, "the owned slot must still be released");
+    assert.equal(herdr.owned.ownsPane("wA:pGoneSync"), false);
+  } finally {
+    process.env.HERDR_BIN_PATH = previous;
+  }
+});
+
+test("closeTabAsync treats an already-vanished tab as successfully closed", async (t) => {
+  const previous = process.env.HERDR_BIN_PATH;
+  isolateClaimStore(t);
+  failingCloseStub("close-gone-async", "tab_not_found", "tab wA:tGoneAsync not found");
+  const herdr = new Herdr({ available: true });
+  const tabId = "wA:tGoneAsync";
+  herdr.owned.claimTab(tabId);
+  try {
+    await assert.doesNotReject(() => herdr.closeTabAsync(tabId));
+    assert.equal(herdr.owned.ownsTab(tabId), false, "the owned slot must still be released");
+  } finally {
+    process.env.HERDR_BIN_PATH = previous;
+  }
+});
+
+test("closeTabViaCli is idempotent on a vanished tab too", (t) => {
+  const previous = process.env.HERDR_BIN_PATH;
+  isolateClaimStore(t);
+  failingCloseStub("close-gone-cli", "tab_not_found", "tab wA:tGoneCli not found");
+  try {
+    assert.doesNotThrow(() => closeTabViaCli("wA:tGoneCli"));
+  } finally {
+    process.env.HERDR_BIN_PATH = previous;
+  }
+});
+
+test("closeTab still propagates every non-not-found herdr error", (t) => {
+  const previous = process.env.HERDR_BIN_PATH;
+  isolateClaimStore(t);
+  const tabId = "wA:tRealFail";
+  const herdr = new Herdr({ available: true });
+  herdr.owned.claimTab(tabId);
+  failingCloseStub("close-real-fail", "owned_by_other_parent", "tab is owned elsewhere");
+  assert.throws(
+    () => herdr.closeTab(tabId),
+    (error: unknown) => error instanceof HerdrError && error.code === "owned_by_other_parent",
+  );
+  assert.equal(herdr.owned.ownsTab(tabId), true, "a real failure must not free the slot silently");
+  failingCloseStub("close-cli-fail", "cli_failed", "herdr exploded");
+  assert.throws(
+    () => herdr.closeTab(tabId),
+    (error: unknown) => error instanceof HerdrError && error.code === "cli_failed",
+  );
+  process.env.HERDR_BIN_PATH = previous;
+});
+
+// ── global vs workspace-scoped tab listing ────────────────────────────────
+
+// Pinned by live measurement: `tab list --workspace wF` returns only wF's
+// tabs, bare `tab list` returns every workspace's. The claim-prune decides
+// "vanished" from the global view only, so the argv difference between the
+// two methods is load-bearing and must not be "unified" by a future edit.
+test("listAllTabs is the global view; listTabs stays workspace-scoped (argv pin)", () => {
+  const previous = process.env.HERDR_BIN_PATH;
+  const dir = tempDir("sigma-herdr-test-");
+  const argsFile = join(dir, "argv.log");
+  const path = join(dir, "argv.sh");
+  writeFileSync(
+    path,
+    `#!/bin/sh\nprintf '%s ' "$@" > '${argsFile}'\necho '{"result":{"tabs":[]}}'\n`,
+    "utf8",
+  );
+  chmodSync(path, 0o755);
+  process.env.HERDR_BIN_PATH = path;
+  const herdr = new Herdr({ available: true, workspaceId: "wA" });
+  try {
+    assert.deepEqual(herdr.listAllTabs(), []);
+    assert.equal(readFileSync(argsFile, "utf8").trim(), "tab list", "the global listing must never carry --workspace");
+    assert.deepEqual(herdr.listTabs(), []);
+    assert.equal(
+      readFileSync(argsFile, "utf8").trim(),
+      "tab list --workspace wA",
+      "the scoped listing must keep its workspace flag",
+    );
+  } finally {
     process.env.HERDR_BIN_PATH = previous;
   }
 });

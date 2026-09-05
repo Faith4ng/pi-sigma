@@ -6,8 +6,9 @@
  */
 import assert from "node:assert/strict";
 import type { ChildRunOptions } from "../runtime/types.ts";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { buildBlockedLabel, decodeBlockedSignal } from "../runtime/blocked-policy.ts";
+import { Herdr } from "../runtime/herdr.ts";
 import { join } from "node:path";
 import { tempDir, test } from "./temp-dir.ts";
 import {
@@ -29,7 +30,7 @@ import {
   sweepDeadChildTabs,
   __test__,
 } from "../runtime/pane-runner.ts";
-import { tabClaimsDir } from "../runtime/tab-claims.ts";
+import { claimTab, readTabClaim, releaseTabClaim, tabClaimsDir } from "../runtime/tab-claims.ts";
 
 const user = (text: string) => ({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
 const assistant = (...blocks: any[]) => ({ type: "message", message: { role: "assistant", content: blocks } });
@@ -306,6 +307,9 @@ function fakeHerdr(tabId: string) {
     context: { workspaceId: "wA" },
     snapshot: () => ({ panes: [{ pane_id: "wA:pF", tab_id: tabId }] }),
     listTabs: () => [{ tab_id: tabId, workspace_id: "wA", label: "\u03c3 explorer·f00d" }],
+    // The global view the claim prune is allowed to trust (same tab here;
+    // tests that need a wider world override this).
+    listAllTabs: () => [{ tab_id: tabId, workspace_id: "wA" }],
     // A dead child: the pane fell back to the shell, so the process test alone
     // would happily reclaim it.
     processInfo: () => ({ pid: 4242, name: "bash" }),
@@ -326,7 +330,24 @@ function writeForeignClaim(tabId: string, pid: number, expiresAt: string): void 
   );
 }
 
-test("a sweep leaves tabs that a live parent still retains", () => {
+/**
+ * Point the process-wide claim store into this test's temp root. Sweeps now
+ * prune vanished claims, so an un-isolated test could touch (or be fooled by)
+ * the real /tmp/pi-sigma/tab-claims of live parents on this machine.
+ */
+function isolateClaimStore(t: { after: (fn: () => void) => void }): string {
+  const root = tempDir("sigma-claims-root-");
+  const previous = process.env.PI_SIGMA_TMP_ROOT;
+  process.env.PI_SIGMA_TMP_ROOT = root;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_SIGMA_TMP_ROOT;
+    else process.env.PI_SIGMA_TMP_ROOT = previous;
+  });
+  return root;
+}
+
+test("a sweep leaves tabs that a live parent still retains", (t) => {
+  isolateClaimStore(t);
   const { herdr, closed } = fakeHerdr("wA:tLiveClaim");
   writeForeignClaim("wA:tLiveClaim", 1, new Date(Date.now() + 600_000).toISOString());
   const result = sweepDeadChildTabs(herdr);
@@ -335,19 +356,83 @@ test("a sweep leaves tabs that a live parent still retains", () => {
   assert.match(result.kept.join(" "), /retained by pid 1/);
 });
 
-test("an unclaimed sigma tab is left alone instead of guessed at", () => {
+test("an unclaimed sigma tab is left alone instead of guessed at", (t) => {
+  isolateClaimStore(t);
   const { herdr, closed } = fakeHerdr("wA:tNoClaim");
   const result = sweepDeadChildTabs(herdr);
   assert.equal(closed.length, 0);
   assert.match(result.kept.join(" "), /unclaimed/);
 });
 
-test("a tab whose owner died is reclaimed", () => {
+test("a tab whose owner died is reclaimed", (t) => {
+  isolateClaimStore(t);
   const { herdr, closed } = fakeHerdr("wA:tCorpse");
   writeForeignClaim("wA:tCorpse", 999_999, new Date(Date.now() + 600_000).toISOString());
   const result = sweepDeadChildTabs(herdr);
   assert.deepEqual(closed, ["wA:tCorpse"]);
   assert.equal(result.closed.length, 1);
+});
+
+// The sweep runs workspace-scoped (listTabs), but the claim prune must decide
+// "vanished" from the GLOBAL view: wY:tAlive still exists in herdr even though
+// the caller's workspace listing cannot see it — deleting its fence here is the
+// exact D20a disaster the workspace-scoped set once caused.
+test("a sweep never prunes a stale claim whose tab still exists in another workspace", (t) => {
+  isolateClaimStore(t);
+  const foreignTab = "wY:tAliveElsewhere";
+  const { herdr } = fakeHerdr("wX:tLocal");
+  herdr.context = { workspaceId: "wX" };
+  herdr.listTabs = () => [{ tab_id: "wX:tLocal", workspace_id: "wX", label: "\u03c3 explorer·f00d" }];
+  herdr.snapshot = () => ({ panes: [{ pane_id: "wX:pF", tab_id: "wX:tLocal" }] });
+  herdr.listAllTabs = () => [
+    { tab_id: "wX:tLocal", workspace_id: "wX" },
+    { tab_id: foreignTab, workspace_id: "wY" },
+  ];
+  // stale owner (pid certainly dead) → prune-eligible IF the tab looks gone;
+  // the global listing says it is not, so the claim must survive.
+  writeForeignClaim(foreignTab, 999_999, new Date(Date.now() + 600_000).toISOString());
+  sweepDeadChildTabs(herdr);
+  assert.notEqual(readTabClaim(foreignTab), undefined, "another workspace's live tab keeps its fence");
+});
+
+test("a stale claim for a tab gone from every workspace is pruned by the sweep", (t) => {
+  isolateClaimStore(t);
+  const goneTab = "wX:tGoneEverywhere";
+  // fakeHerdr's listAllTabs returns the one local tab: non-empty, so the
+  // prune path is genuinely exercised here (an empty listing must skip prune,
+  // pinned by the next test).
+  const { herdr } = fakeHerdr("wX:tLocal");
+  writeForeignClaim(goneTab, 999_999, new Date(Date.now() + 600_000).toISOString());
+  sweepDeadChildTabs(herdr);
+  assert.equal(readTabClaim(goneTab), undefined, "the vanished-tab residue self-heals");
+});
+
+// Measured risk that kills the "empty = fact" reading: `tab list` can answer
+// successfully with an EMPTY list while herdr restarts or has not finished
+// adopting workspaces, and a live session never truly has zero tabs. Pruning
+// on that blip would delete the close fence of tabs still on the user's screen
+// — exactly the accident the D20a header records.
+test("an empty global tab listing is unknown, not proven absence: the sweep prunes nothing", (t) => {
+  isolateClaimStore(t);
+  const { herdr } = fakeHerdr("wX:tLocal");
+  herdr.listAllTabs = () => [];
+  writeForeignClaim("wX:tStaleVictim", 999_999, new Date(Date.now() + 600_000).toISOString());
+  writeForeignClaim("wX:tExpiredVictim", 1, new Date(Date.now() - 1).toISOString());
+  assert.doesNotThrow(() => sweepDeadChildTabs(herdr), "an empty listing is a completed sweep, not an error");
+  assert.notEqual(readTabClaim("wX:tStaleVictim"), undefined, "stale claims survive an empty-listing round");
+  assert.notEqual(readTabClaim("wX:tExpiredVictim"), undefined, "expired claims survive an empty-listing round");
+});
+
+test("a sweep skips the claim prune when the global listing fails", (t) => {
+  isolateClaimStore(t);
+  const goneTab = "wX:tPruneBlind";
+  const { herdr } = fakeHerdr("wX:tLocal");
+  herdr.listAllTabs = () => {
+    throw new Error("tab list refused");
+  };
+  writeForeignClaim(goneTab, 999_999, new Date(Date.now() + 600_000).toISOString());
+  assert.doesNotThrow(() => sweepDeadChildTabs(herdr), "a failed global view must not fail the sweep");
+  assert.notEqual(readTabClaim(goneTab), undefined, "unknown existence is never proven absence");
 });
 
 const runScheduledImmediately = (callback: () => void) => {
@@ -370,7 +455,8 @@ test("registration queues a child-tab sweep and an unavailable herdr is a safe n
   __test__.resetChildTabReaping();
 });
 
-test("a thrown registration sweep leaves the first-spawn fallback armed", () => {
+test("a thrown registration sweep leaves the first-spawn fallback armed", (t) => {
+  isolateClaimStore(t);
   __test__.resetChildTabReaping();
   let registrationAttempts = 0;
   requestDeadChildTabSweep({
@@ -400,7 +486,8 @@ test("a thrown registration sweep leaves the first-spawn fallback armed", () => 
   __test__.resetChildTabReaping();
 });
 
-test("opportunistic child-tab sweeps are throttled", () => {
+test("opportunistic child-tab sweeps are throttled", (t) => {
+  isolateClaimStore(t);
   __test__.resetChildTabReaping();
   let sweeps = 0;
   let now = 1_000;
@@ -488,6 +575,43 @@ test("cleanup failures reach the task progress channel without escaping", async 
   await assert.doesNotReject(() => __test__.closeLater(broken, "finished-agent", "wA:tWarningFail", 0, () => {
     throw new Error("progress persistence failed");
   }));
+});
+
+// The wJ:t25 incident: the user closed the tab, the TTL close got
+// tab_not_found, closeLater reported a false cleanup failure and returned
+// false — so the claim was never released. With the idempotent close in
+// runtime/herdr.ts, the real Herdr now returns success and the claim goes.
+test("TTL reclaim of a tab herdr already lost releases the claim and warns nobody", (t) => {
+  isolateClaimStore(t);
+  const root = tempDir("sigma-runner-gone-");
+  const bin = join(root, "gone.sh");
+  // The measured wire response: error JSON on stderr, non-zero exit.
+  writeFileSync(
+    bin,
+    "#!/bin/sh\nprintf '{\"id\":\"x\",\"error\":{\"code\":\"tab_not_found\",\"message\":\"tab wA:tGoneByUser not found\"}}' 1>&2\nexit 1\n",
+    "utf8",
+  );
+  chmodSync(bin, 0o755);
+  const previous = process.env.HERDR_BIN_PATH;
+  process.env.HERDR_BIN_PATH = bin;
+  try {
+    const herdr = new Herdr({ available: true });
+    const tabId = "wA:tGoneByUser";
+    herdr.owned.claimTab(tabId);
+    claimTab(tabId, { ttlMs: 60_000 }); // ours ("mine"), so the D20a fence passes
+    const warnings: string[] = [];
+    const closed = __test__.closeLater(herdr, "gone-agent", tabId, 0, (message) => warnings.push(message));
+    return closed.then((result) => {
+      assert.equal(result, true, "a vanished tab is the desired end state, not a failed cleanup");
+      assert.deepEqual(warnings, [], "no cleanup warning may fire for a tab that is already gone");
+      if (result) releaseTabClaim(tabId); // mirrors retainFinishedChildTab's .then contract
+      assert.equal(readTabClaim(tabId), undefined, "the claim file must not leak");
+      assert.equal(herdr.owned.ownsTab(tabId), false);
+      process.env.HERDR_BIN_PATH = previous;
+    });
+  } finally {
+    if (process.env.HERDR_BIN_PATH === bin) process.env.HERDR_BIN_PATH = previous;
+  }
 });
 
 test("initializing pi-sigma does not add a SIGTERM listener", () => {

@@ -146,8 +146,11 @@ async function drive(steps: Step[], env: Record<string, string> = {}): Promise<{
   mkdirSync(sessionDir, { recursive: true });
   const sessionId = randomUUID();
   const taskId = randomUUID();
-  const previous = { ...envSnapshot(Object.keys(env)) };
-  for (const [key, value] of Object.entries(env)) process.env[key] = value;
+  // runPaneChild claims the child tab in the process-wide store; without this
+  // redirect every driven run leaves a real /tmp/pi-sigma/tab-claims file.
+  const merged = { PI_SIGMA_TMP_ROOT: tempDir("sigma-done-grace-claims-"), ...env };
+  const previous = { ...envSnapshot(Object.keys(merged)) };
+  for (const [key, value] of Object.entries(merged)) process.env[key] = value;
   const fake = makeFake(sessionDir, sessionId, steps);
   __testOnly.herdrFactory = () => fake.herdr;
   __testOnly.socketFactory = () => fake.socket;
@@ -173,7 +176,7 @@ async function drive(steps: Step[], env: Record<string, string> = {}): Promise<{
   } finally {
     __testOnly.herdrFactory = null;
     __testOnly.socketFactory = null;
-    for (const key of Object.keys(env)) {
+    for (const key of Object.keys(merged)) {
       if (previous[key] === undefined) delete process.env[key];
       else process.env[key] = previous[key];
     }

@@ -11,7 +11,7 @@
  * names the owning pid and an expiry. A tab with no claim is *unknown*, and
  * unknown is never garbage.
  */
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { kill } from "node:process";
@@ -27,7 +27,12 @@ export interface TabClaim {
 
 const DEFAULT_TTL_MS = 60 * 60_000; // well past any retention window we use
 
-export function tabClaimsDir(base = tmpdir()): string {
+/**
+ * `PI_SIGMA_TMP_ROOT` relocates the whole store (deployment override and the
+ * test-isolation seam: a test run must never write into, or prune claims from,
+ * the real shared directory).
+ */
+export function tabClaimsDir(base = process.env.PI_SIGMA_TMP_ROOT || tmpdir()): string {
   return join(base, "pi-sigma", "tab-claims");
 }
 
@@ -109,4 +114,62 @@ export function classifyClaim(claim: TabClaim | undefined, now = Date.now()): Cl
   if (!pidAlive(claim.pid)) return "stale";
   if (Date.parse(claim.expiresAt) <= now) return "expired";
   return "owned-live";
+}
+
+/**
+ * Self-heal claims whose tab no longer exists in herdr.
+ *
+ * The leak this closes: a tab is closed *outside* herdr's reach (user killed
+ * the workspace, server restart), so every later `closeTab` reports
+ * not-found, and a claim written for it is never released by anyone —
+ * `sweepDeadChildTabs` only walks tabs that still exist. Prune a claim only
+ * when BOTH facts hold: the tab is provably gone (`existingTabIds` must come
+ * from a successful, NON-EMPTY GLOBAL tab listing — `Herdr.listAllTabs()`,
+ * never the workspace-scoped `listTabs()`, which would mistake another
+ * workspace's live tab for a vanished one. A caller with no trustworthy
+ * listing — a throw, or an empty list, which a restarting herdr can answer
+ * truthfully-looking-but-wrong — must skip the call entirely. Inside this
+ * function's contract an empty set still means "zero tabs exist anywhere", so
+ * that guard belongs at the call site, not baked into this pure pass), and
+ * the claim is no one's live interest (`stale`/`expired`).
+ * `mine` and `owned-live` are never touched here: that is the D20a retention
+ * window of a live parent, gone tab or not. A corrupt file is skipped, not
+ * fatal — one bad claim must not disable the whole prune pass.
+ */
+export function pruneTabClaims(
+  existingTabIds: Set<string>,
+  opts: { dir?: string; now?: number } = {},
+): string[] {
+  const dir = opts.dir ?? tabClaimsDir();
+  const now = opts.now ?? Date.now();
+  const pruned: string[] = [];
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return pruned; // no store yet = nothing to prune
+  }
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    const path = join(dir, name);
+    let tabId: string | undefined;
+    let claim: TabClaim | undefined;
+    try {
+      claim = JSON.parse(readFileSync(path, "utf8")) as TabClaim;
+      tabId = claim?.tabId;
+      if (!tabId) continue;
+    } catch {
+      continue; // undecodable: leave it for a human, never fail the sweep
+    }
+    if (existingTabIds.has(tabId)) continue;
+    const verdict = classifyClaim(claim, now);
+    if (verdict !== "stale" && verdict !== "expired") continue;
+    try {
+      unlinkSync(path);
+      pruned.push(tabId);
+    } catch {
+      /* raced with its real owner's release */
+    }
+  }
+  return pruned;
 }

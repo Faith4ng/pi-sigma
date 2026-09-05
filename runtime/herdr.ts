@@ -162,6 +162,20 @@ export class HerdrError extends Error {
   }
 }
 
+/**
+ * Did herdr say "that surface does not exist"?
+ * For teardown-shaped calls (close, release) a target that is already gone IS
+ * the desired end state, so not-found must be treated as success rather than a
+ * cleanup failure — the single source of that judgement lives here so the
+ * readers (`get`) and the closers can never drift apart.
+ */
+export function isHerdrNotFoundError(error: unknown): boolean {
+  const code = String((error as any)?.code ?? "");
+  if (code === "not_found" || code === "tab_not_found" || code === "pane_not_found" || code === "agent_not_found") return true;
+  if (code.endsWith("_not_found")) return true;
+  return /not found/i.test(String((error as any)?.message ?? ""));
+}
+
 // ──────────────────────────────────────────────────────────────── context ────
 
 export interface HerdrContext {
@@ -538,7 +552,10 @@ export class Herdr {
     this.requireAvailable();
     this.owned.assertTab(tabId);
     this.assertCloseableTab(tabId);
-    herdrCli(["tab", "close", tabId]);
+    closeTabCli(() => herdrCli(["tab", "close", tabId]));
+    // Not-found falls through as success on purpose (see isHerdrNotFoundError):
+    // the tab is already in the state closing it would produce, so the owned
+    // slot must still be released instead of leaking it on a thrown error.
     this.owned.releaseTab(tabId);
   }
 
@@ -546,7 +563,7 @@ export class Herdr {
     this.requireAvailable();
     this.owned.assertTab(tabId);
     this.assertCloseableTab(tabId);
-    await herdrCliAsync(["tab", "close", tabId]);
+    await closeTabCli(() => herdrCliAsync(["tab", "close", tabId]));
     this.owned.releaseTab(tabId);
   }
 
@@ -692,9 +709,7 @@ export class Herdr {
       const result = herdrCli(["agent", "get", target]);
       return (result?.agent as AgentInfo) ?? null;
     } catch (error: any) {
-      if (error?.code === "agent_not_found" || /not found/i.test(String(error?.message))) {
-        return null;
-      }
+      if (isHerdrNotFoundError(error)) return null;
       throw error;
     }
   }
@@ -705,7 +720,7 @@ export class Herdr {
       const result = await herdrCliAsync(["agent", "get", target]);
       return (result?.agent as AgentInfo) ?? null;
     } catch (error: any) {
-      if (error?.code === "agent_not_found" || /not found/i.test(String(error?.message))) return null;
+      if (isHerdrNotFoundError(error)) return null;
       throw error;
     }
   }
@@ -833,6 +848,22 @@ export class Herdr {
     const target = workspaceId ?? this.context.workspaceId;
     if (!target) return [];
     return herdrCli(["tab", "list", "--workspace", target])?.tabs ?? [];
+  }
+
+  /**
+   * The GLOBAL tab view: `tab list` WITHOUT `--workspace` (measured: the bare
+   * listing spans every workspace, while `listTabs()` answers for one only).
+   * The stale-claim sweep needs exactly this to decide "the tab really vanished
+   * from herdr" — never substitute the workspace-scoped list, or a live tab in
+   * another workspace loses its cross-process close fence (D20a). Note that a
+   * SUCCESSFUL-BUT-EMPTY answer is possible (restart / workspace adoption not
+   * finished), so callers must treat an empty list as unknown, not as "zero
+   * tabs exist". Mutation calls (`closeTab`, `renameTab`, …) keep their
+   * per-workspace semantics.
+   */
+  listAllTabs(): TabInfo[] {
+    this.requireAvailable();
+    return herdrCli(["tab", "list"])?.tabs ?? [];
   }
 
   /**
@@ -1257,6 +1288,22 @@ function assertTabNotForeignOwned(tabId: string): void {
   }
 }
 
+/** Run a `tab close` and swallow only the not-found verdict (idempotent close). */
+function closeTabCli(run: () => any): Promise<void> | void {
+  let result: any;
+  try {
+    result = run();
+  } catch (error) {
+    if (!isHerdrNotFoundError(error)) throw error;
+    return;
+  }
+  if (result && typeof result.then === "function") {
+    return result.then(undefined, (error: unknown) => {
+      if (!isHerdrNotFoundError(error)) throw error;
+    });
+  }
+}
+
 /**
  * Sanctioned way for a *different* process to close a tab it did not create —
  * a verify/probe script reclaiming a tab its own runner owns. The in-memory
@@ -1267,7 +1314,8 @@ function assertTabNotForeignOwned(tabId: string): void {
  */
 export function closeTabViaCli(tabId: string): void {
   assertTabNotForeignOwned(tabId);
-  herdrCli(["tab", "close", tabId]);
+  // Idempotent like Herdr.closeTab: a tab herdr no longer has is already closed.
+  closeTabCli(() => herdrCli(["tab", "close", tabId]));
 }
 
 export function toAgentName(...parts: string[]): string {

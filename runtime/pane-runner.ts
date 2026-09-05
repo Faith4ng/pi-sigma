@@ -33,7 +33,7 @@ import {
   toAgentName,
   toPaneLabel,
 } from "./herdr.ts";
-import { claimTab, classifyClaim, readTabClaim, releaseTabClaim } from "./tab-claims.ts";
+import { claimTab, classifyClaim, pruneTabClaims, readTabClaim, releaseTabClaim } from "./tab-claims.ts";
 import { decodeBlockedSignal, withWaitingMark } from "./blocked-policy.ts";
 import { reportSuppressed } from "./timer-guard.ts";
 import {
@@ -795,7 +795,8 @@ export function sweepDeadChildTabs(herdr: Herdr = new Herdr()): { closed: string
   for (const pane of herdr.snapshot().panes ?? []) {
     if (!rootPaneByTab.has(pane.tab_id)) rootPaneByTab.set(pane.tab_id, pane.pane_id);
   }
-  for (const tab of herdr.listTabs()) {
+  const tabs = herdr.listTabs();
+  for (const tab of tabs) {
     const label = tab.label ?? "";
     // Marks owned by sigma: σ running, ✓ finished (retention), ↺ reopened view.
     if (!/^[\u03c3\u2713\u21ba]/.test(label)) continue;
@@ -835,6 +836,25 @@ export function sweepDeadChildTabs(herdr: Herdr = new Herdr()): { closed: string
     } finally {
       herdr.owned.releaseTab(tab.tab_id);
     }
+  }
+  // Self-heal the vanished-tab claim leak (the wJ:t25 residue): stale/expired
+  // claims whose tab is gone are dropped; owned-live/mine are kept (D20a).
+  // The existence test must be the GLOBAL view (`listAllTabs`), not the
+  // workspace-scoped `listTabs()` above: "absent from my workspace" is not
+  // "absent from herdr", and pruning on that would delete the fence of a live
+  // tab in somebody else's workspace. An EMPTY global list is treated as
+  // UNKNOWN, not as a proven fact: `tab list` can answer successfully-but-empty
+  // while herdr restarts or finishes adopting workspaces, and a live session
+  // never truly has zero tabs — pruning on such a blip would erase the only
+  // do-not-touch evidence for tabs still on screen (the historical accident
+  // tab-claims.ts documents). So prune runs only on a successful NON-EMPTY
+  // global listing; a throw or an empty list defers garbage to the next sweep,
+  // which is the cheap side of the trade — a wrongly deleted fence is not.
+  try {
+    const globalTabs = herdr.listAllTabs();
+    if (globalTabs.length > 0) pruneTabClaims(new Set(globalTabs.map((tab) => tab.tab_id)));
+  } catch {
+    /* no trustworthy global view: nothing is proven absent, leave every claim alone */
   }
   return { closed, kept };
 }
