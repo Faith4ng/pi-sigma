@@ -203,11 +203,18 @@ function cleanup(harness: Harness): void {
   rmSync(harness.root, { recursive: true, force: true });
 }
 
-/** Drive the real `setInterval` supervision path without a caller poking `refreshStalled`. */
+/**
+ * Drive the real `setInterval` supervision path without a caller poking `refreshStalled`.
+ * The budget is COUNTED in 20ms polls, not compared against a `Date.now()` deadline:
+ * a wall-clock deadline can elapse in milliseconds of real time when the host
+ * corrects its clock (measured on WSL2: this test failed at 831ms against a 3000ms
+ * budget), while a counted budget can only ever stretch under load — the exact
+ * failure class this poll must survive.
+ */
 async function until(predicate: () => boolean, timeoutMs = 3_000): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
+  let polls = Math.ceil(timeoutMs / 20);
   while (!predicate()) {
-    if (Date.now() >= deadline) return false;
+    if (polls-- <= 0) return false;
     await new Promise((resolveWait) => setTimeout(resolveWait, 20));
   }
   return true;
@@ -642,7 +649,11 @@ test("a queued child is starved rather than stalled, and the budget is configura
  * dead code behind a green test suite.
  */
 test("the supervision tick raises the stall marker with no caller and disarms when the child settles", async () => {
-  const harness = createHarness({ stalledThresholdMs: 1_200, stalledTickMs: 50 });
+  // Budgets derive from these two constants rather than absolute wall-clock
+  // sleeps, so a loaded host delays the outcome but cannot fake a failure.
+  const THRESHOLD_MS = 1_200;
+  const TICK_MS = 50;
+  const harness = createHarness({ stalledThresholdMs: THRESHOLD_MS, stalledTickMs: TICK_MS });
   let pending: Promise<TaskResult | undefined> | undefined;
   try {
     const spawned = harness.manager.spawn(request(harness, "tick-driven stall"), {});
@@ -652,7 +663,9 @@ test("the supervision tick raises the stall marker with no caller and disarms wh
     const activityAt = Date.now();
     harness.progress(child, "child working", activityAt);
 
-    const raised = await until(() => task.stalled === true);
+    // The marker needs one full threshold plus ticks; twice the threshold in
+    // poll budget, and the poll itself is count-based (see `until`).
+    const raised = await until(() => task.stalled === true, 2 * THRESHOLD_MS);
     assert.ok(raised, "the interval must raise the marker on its own");
     assert.match(task.currentPhase ?? "", /^stalled: no activity for \d+s [(]idle threshold/);
     assert.equal(harness.reports.length, 1, "one report per episode, even across ticks");
@@ -661,8 +674,10 @@ test("the supervision tick raises the stall marker with no caller and disarms wh
     assert.equal(child.signal.aborted, false);
     assert.ok(Date.parse(task.stalledSinceAt ?? "") === activityAt);
     // Another quiet budget does not produce another report, and the silence
-    // count keeps growing on the board.
-    await new Promise((resolveWait) => setTimeout(resolveWait, 400));
+    // count keeps growing on the board. "Several ticks of quiet" is the
+    // invariant; expressing it as a tick multiple keeps it honest on a slow
+    // machine where a fixed ms sleep may cover only one tick.
+    await new Promise((resolveWait) => setTimeout(resolveWait, 8 * TICK_MS));
     assert.equal(harness.reports.length, 1);
     assert.ok((harness.manager.board().active[0]?.stalledForSeconds ?? 0) >= 0);
 
