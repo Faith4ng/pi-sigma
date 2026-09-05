@@ -140,6 +140,7 @@ supervisor 是终止信号——那等于"你刚答完话，任务就被判死"�
 |---|---|---|
 | `PI_SIGMA_PI_BIN` | `pi` | 孩子用哪个 pi 可执行文件 |
 | `PI_SIGMA_PANE_LAUNCH` | `run` | `run` = 直接跑本轮 prompt；`start`/`agent` = 起会话后再投递（与父链接、`resume` 不兼容） |
+| `PI_SIGMA_TMP_ROOT` | 未设（用系统 tmp） | 重定位整个 sigma 临时根（含 tab claim 台账）；也是测试隔离用的 seam |
 
 `PI_SIGMA_CHILD` / `PI_SIGMA_ROLE` / `PI_SIGMA_TASK_ID` / `PI_SIGMA_WORKSPACE_ROOT` /
 `PI_SIGMA_ALLOWED_*` / `PI_SIGMA_BLOCKED_READ_ROOTS` / `PI_SIGMA_SCRATCH_ROOT` 等是**父子之间的协议变量**，

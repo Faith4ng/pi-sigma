@@ -45,7 +45,8 @@
   它引用的上游 dist 快照已在 0.85.0 重验通过，见 §决策留档）
 - §P3：H4（`⏸` 该不该在 `/live` 里优先跳转——纯体验，需先拍设计）
 - §围栏的已知残余窗口：spawn→claim 落盘之间、台账在共享 `/tmp`（**礼仪而非访问控制**）、
-  `openSessionTab` 的 `|| process.cwd()` 兜底（`pane-runner.ts:738`，view-only 无写面），均为故意保留
+  `openSessionTab` 的 `|| process.cwd()` 兜底（`pane-runner.ts:738`，view-only 无写面）、全局清单非空但
+  不完整时 prune 可能误判消失（取舍），均为故意保留
 - 外部依赖一次：Exa 主腿未验（上次 librarian 冒烟只验到 DuckDuckGo 回退腿）
 
 **环境硬约束（违反就是浪费下一位的时间）**
@@ -207,6 +208,11 @@ symlink 误拦不放宽、只说清楚）：
   不是访问控制。
 - **`openSessionTab` 的 `|| process.cwd()` 兜底**（`runtime/pane-runner.ts:738`）不在同源化路径上：
   它取的是父进程 cwd（未必等于任何授权根）。view-only、无写面，暂留。
+- **全局清单「非空但不完整」时仍可能误判个别 tab 消失**：`listAllTabs()` 成功且非空才会跑 claim 清扫，
+  但 herdr 工作区收养进行到一半时清单可能暂时不全，个别 tab 被误判「已消失」而删掉其 stale/expired 登记。
+  这是**取舍不是遗漏**：爆炸半径已被「`mine`/`owned-live` 永不删」限住（prune 永远动不到活 parent 的围栏），
+  真消失 tab 的 stale claim 被删也无害（tab 已不存在、无人再需要它）；要根治需给 claim 文件加
+  workspace 字段，已判定**不做**。
 
 活孩子的 claim TTL 由 `childClaimTtlMs()`（`runtime/pane-runner.ts`）派生自本次 attempt 的墙钟预算
 （`wall + FINISHED_PANE_TTL_MS + 10min`）。早期是黑码 24h，恰好与墙钟上限（24h）齐平，满额长跑任务
@@ -229,8 +235,38 @@ no-op；snapshot/socket 抛错才是失败，且不置 `childTabsSwept`/`lastChi
 正常 TTL 与 quit 的 closeTab 失败都必须留痕但绝不能反抛：沿用 `reportSuppressed` 留 stderr 审计，同时走
 runner 已有 `onProgress` → TaskManager `currentPhase` 持久化通道，让 `/tasks`/`subagent_status` 真能看到。
 **只写 stderr 不算用户可见留痕**（与 role profile fallback 的既有决策一致）；留痕回调自身失败也只能再记
-suppressed audit，不能打断 timer 或宿主的 terminal restore。close 失败/退出时 herdr 不可用均保留 claim，供后续
-stale-owner sweep 重试。
+suppressed audit，不能打断 timer 或宿主的 terminal restore。**只有真实失败**（close 报错、退出时 herdr 不可用）
+才保留 claim、留给后续 stale-owner sweep 重试；「herdr 已不再拥有该 tab」按**成功**处理，claim 当场释放。
+
+这是 wJ:t25 bug 的修复：TTL 回收碰到已被外部关闭的 tab 时，`closeTab` 抛 `tab_not_found`，`closeLater`
+判为清理失败、报了一行 suppressed audit 并返回 false——于是 `releaseTabClaim` 被跳过，claim 台账泄漏；
+而 `sweepDeadChildTabs` 只遍历**仍存在**的 tab，这类泄漏**永远无法自愈**。现在 not-found 判定收拢在
+`isHerdrNotFoundError`（`runtime/herdr.ts`，与读取侧 `get`/`getAsync` 同一判据、不会漂移），
+`closeTab`/`closeTabAsync`/`closeTabViaCli` 共用同一条幂等路径：not-found 视作成功、不抛错，内存 owned
+槽照旧释放、持久 claim 由 `closeLater` 的成功分支当场释放；真实失败（`owned_by_other_parent`、
+`cli_failed` 等）仍抛、仍走上面的留痕通道。道理在于：对 close 这类 teardown 调用，目标状态本来就是
+「tab 不存在」，目标已消失就是想要的终态；把它判成失败只会污染台账、泄漏 claim、掩盖真实问题。
+
+已经泄漏的历史 claim 由 `sweepDeadChildTabs` 末尾新增的自愈清扫 `pruneTabClaims(existingTabIds)`
+（`runtime/tab-claims.ts`）回收：只删**两条同时成立**的登记——tab 经证明已消失，且 claim 分类为
+`stale`（owner pid 已死）或 `expired`；`mine`/`owned-live` **永不删**，那是活 parent 的保留窗（D20a），
+与 tab 是否还在无关。
+
+prune 的两条存在性判据，缺一不可，各对应一个真实踩过的坑：
+- **存在性只看全局视图** `Herdr.listAllTabs()`（不带 `--workspace` 的 `tab list`）。`listTabs()` 缺省用
+  `context.workspaceId` 拼 `--workspace`，只覆盖本工作区；拿它当全集会把「本工作区没有」误当
+  「herdr 没有」，从而删掉**别人工作区里活 tab** 的围栏登记。这是该段代码开发过程中真实返工发现的
+  缺陷，留档防止再犯。
+- **抛错或返回空清单都算「未知」，本轮一个 claim 都不删**。herdr 重启 / 工作区收养未完成期间，
+  `tab list` 可能「成功应答但清单为空」，而一个活着的 herdr 会话不可能真的零 tab；在这种瞬时态上
+  prune，等于把屏幕上仍在的 tab 唯一的「别乱动」证据抹掉——正是 `tab-claims.ts` 文件头记录的那类事故
+  （脚本按 σ 标记批量 `closeTabViaCli` 误杀别人家的孩子）。代价只是垃圾延后一轮清扫（60s 节流），
+  和「删掉活围栏」不对称地便宜。
+
+测试侧隔离：`tabClaimsDir()` 的默认基目录改为 `PI_SIGMA_TMP_ROOT || tmpdir()`，该变量把整个 sigma 临时根
+（含 claim 台账）重定位，同时是 per-test 隔离的 seam——原先有测试直接写真实 `/tmp/pi-sigma/tab-claims`
+（实测残留 `wA_tLiveClaim.json`、`wT_tFake.json`）；`scripts/verify-test-temp-clean.ts` 现在会差分真实
+台账目录的文件名集合，测后不得新增。
 
 ## herdr 线上事实（H5 实测，别再试探）
 
