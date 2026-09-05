@@ -30,7 +30,14 @@ import {
 } from "./path-policy.ts";
 import { openSessionPicker } from "./picker.ts";
 import { openLiveViewer } from "./live-viewer.ts";
-import { paneChildTabExists, runPaneChild, subagentDispatchBlocker } from "./pane-runner.ts";
+import {
+  closeRetainedChildTabsForSessionShutdown,
+  initializeChildTabReaping,
+  paneChildTabExists,
+  requestDeadChildTabSweep,
+  runPaneChild,
+  subagentDispatchBlocker,
+} from "./pane-runner.ts";
 import { BlockedWaitNotifier, SuppressedPushNotifier } from "./push-notify.ts";
 import { Herdr, detectContext } from "./herdr.ts";
 import { StateStore } from "./storage.ts";
@@ -188,6 +195,10 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
   // role extension plus an optional static provider bridge. This guard also
   // protects accidental direct loading.
   if (process.env.PI_SIGMA_CHILD === "1") return;
+
+  // Queue cleanup at extension registration rather than waiting for a future
+  // child dispatch. The request is deferred, unref'ed and failure-contained.
+  initializeChildTabReaping();
 
   installAutoName(pi);
 
@@ -723,6 +734,9 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       timeoutSeconds: Type.Optional(Type.Number({ minimum: 1, maximum: 86_400, description: "Wait limit for waitFor, default 1800 seconds" })),
     }),
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
+      // Job Board reads are a frequent, natural cleanup opportunity. This only
+      // queues work when the process-wide throttle has elapsed.
+      requestDeadChildTabSweep();
       const runtime = getRuntime(ctx);
       if (!runtime) {
         return {
@@ -900,6 +914,12 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", (event) => {
+    // Pi's own SIGTERM handler awaits this event before draining input and
+    // restoring the terminal. Never install a competing process signal handler;
+    // only a real quit drains retained tabs. Reload/new/resume/fork leave their
+    // live retention timers and revisit surfaces intact.
+    closeRetainedChildTabsForSessionShutdown(event.reason);
+
     // A session switch emits session_shutdown before the replacement session
     // starts. Keep the process-wide private hook installed across that
     // boundary; otherwise /resume silently falls back to native behavior

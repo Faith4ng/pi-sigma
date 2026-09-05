@@ -206,6 +206,26 @@ symlink 误拦不放宽、只说清楚）：
 （`wall + FINISHED_PANE_TTL_MS + 10min`）。早期是黑码 24h，恰好与墙钟上限（24h）齐平，满额长跑任务
 在后半段会失去保护。单测钉住“TTL 必大于墙钟 + 保留期”，且对 0/负/NaN 仍有正数兜底。
 
+完成 tab 的回收不再只靠父进程内 5 分钟 timer 和“下一次 spawn”：扩展注册即异步、静默扫一次，
+`subagent_status` 按 60 秒节流补扫；两者与 spawn fallback 共享**进程内**状态，新父进程仍会重新扫描。
+本进程 teardown 后进入保留期的 tab 另登记在内存集合，由宿主正规的
+`session_shutdown(reason: "quit")` 钩子同步尽力 close 并释放 claim；reload/new/resume/fork 与正在运行的
+孩子不动。退出回收只 closeTab、不 `/quit`：报告此时早已落盘，后者只会多一次最长 30s 的同步 herdr CLI。
+**不注册任何进程信号 handler**：pi 自己的 SIGTERM 路径要依次 await 扩展 shutdown、排空输入、恢复终端并
+以 0 退出，抢先 `process.exit` 会截断整条优雅关闭。没有 daemon/setInterval。SIGKILL、断电、宿主崩溃收不到
+shutdown，仍靠 claim TTL 过期后下一次扩展注册或 Job Board 读取按跨进程 claim 三态（owned-live/unclaimed
+保留，死 owner 回收）处理。
+
+清扫状态的成功判据是 `sweepDeadChildTabs()` **正常返回**：`herdr.available === false` 的空结果是完成的
+no-op；snapshot/socket 抛错才是失败，且不置 `childTabsSwept`/`lastChildTabSweepAt`，让第一次 spawn 仍可同步
+补扫。排队中只由 `childTabSweepPending` 去重，不能把“想扫”冒充“扫过”。
+
+正常 TTL 与 quit 的 closeTab 失败都必须留痕但绝不能反抛：沿用 `reportSuppressed` 留 stderr 审计，同时走
+runner 已有 `onProgress` → TaskManager `currentPhase` 持久化通道，让 `/tasks`/`subagent_status` 真能看到。
+**只写 stderr 不算用户可见留痕**（与 role profile fallback 的既有决策一致）；留痕回调自身失败也只能再记
+suppressed audit，不能打断 timer 或宿主的 terminal restore。close 失败/退出时 herdr 不可用均保留 claim，供后续
+stale-owner sweep 重试。
+
 ## herdr 线上事实（H5 实测，别再试探）
 
 四条均由 `npm run probe:blocked`（23/23）与 `scripts/spike-blocked*.ts` 实测得到。每一条都推翻过

@@ -53,9 +53,9 @@ import { DEFAULT_REUSE_CONFIG, MAX_ACTIVE_CHILDREN, MAX_ATTEMPTS, MAX_REVIVES } 
  * longest quiet period this project is known to produce and still call healthy
  * is roughly `READY_TIMEOUT_MS` (60s of waiting for a prompt) or a single
  * `npm run probe:pane` (~40-60s of one command). 180s sits above all of them
- * with margin, and far below the 600s default / 1800s maximum wall clock —
- * which is the failure this marker exists to surface early. Override with
- * `PI_SIGMA_STALLED_MS`.
+ * with margin, and far below the 1800s default wall clock (the spawn path has
+ * no schema maximum) — which is the failure this marker exists to surface
+ * early. Override with `PI_SIGMA_STALLED_MS`.
  */
 export const DEFAULT_STALLED_THRESHOLD_MS = 180_000;
 

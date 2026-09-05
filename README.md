@@ -33,6 +33,12 @@ npm test                    # 227 项单测 + typecheck，不调模型
 
 `resume` 有上限（3 次），且**沿用原任务的权限根**；`model` 可覆盖，用于"原 provider 挂了/配额耗尽"时换模型继续。
 
+完成后的 child tab 默认保留 5 分钟（`PI_SIGMA_TAB_TTL_MS=0` 仍表示立刻关闭）。宿主正常退出并发出
+`session_shutdown(reason: "quit")` 时会立即回收本进程已进入保留期的 tab；异常退出留下的孤儿会在扩展
+注册时扫描，并由 `subagent_status` 的 60 秒节流扫描继续兜底，不再依赖以后恰好派发新孩子。扫描只有正常
+返回才记为完成，抛错后第一次 spawn 仍会重试。reload/new/resume/fork 与正在运行的孩子不在退出回收范围内；
+若正常 TTL 或 quit 回收失败，原因会落进任务的 Job Board phase（同时留 stderr 审计行），而不是静默遗留 tab。
+
 ### 三种角色，工具边界写在档案里
 
 角色档案在 [`runtime/agents/`](./runtime/agents/)（`explorer.md` / `librarian.md` / `fixer.md`），

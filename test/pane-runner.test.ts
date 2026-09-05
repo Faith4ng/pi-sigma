@@ -16,14 +16,19 @@ import {
   childBrief,
   childClaimTtlMs,
   childExtensions,
+  CHILD_TAB_SWEEP_THROTTLE_MS,
+  closeRetainedChildTabsForSessionShutdown,
   focusChildTab,
+  initializeChildTabReaping,
   FINISHED_PANE_TTL_MS,
   herdrStateCandidates,
   herdrStateIntegration,
   lastSettledReport,
   paneRunTarget,
   releaseTranscriptOwner,
+  requestDeadChildTabSweep,
   sweepDeadChildTabs,
+  __test__,
 } from "../runtime/pane-runner.ts";
 import { tabClaimsDir } from "../runtime/tab-claims.ts";
 
@@ -344,6 +349,156 @@ test("a tab whose owner died is reclaimed", () => {
   const result = sweepDeadChildTabs(herdr);
   assert.deepEqual(closed, ["wA:tCorpse"]);
   assert.equal(result.closed.length, 1);
+});
+
+const runScheduledImmediately = (callback: () => void) => {
+  callback();
+  return { unref() {} } as never;
+};
+
+test("registration queues a child-tab sweep and an unavailable herdr is a safe no-op", () => {
+  __test__.resetChildTabReaping();
+  assert.doesNotThrow(() => {
+    assert.equal(requestDeadChildTabSweep({
+      schedule: runScheduledImmediately,
+      herdrFactory: () => ({ available: false }) as never,
+    }), true);
+    assert.equal(__test__.childTabsSwept(), true, "unavailable is a completed no-op, not a thrown sweep");
+  });
+  const mainSource = readFileSync(join(import.meta.dirname, "..", "runtime", "main.ts"), "utf8");
+  assert.match(mainSource, /initializeChildTabReaping\(\);/);
+  assert.match(mainSource, /closeRetainedChildTabsForSessionShutdown\(event\.reason\);/);
+  __test__.resetChildTabReaping();
+});
+
+test("a thrown registration sweep leaves the first-spawn fallback armed", () => {
+  __test__.resetChildTabReaping();
+  let registrationAttempts = 0;
+  requestDeadChildTabSweep({
+    schedule: runScheduledImmediately,
+    herdrFactory: () => ({
+      available: true,
+      snapshot: () => {
+        registrationAttempts += 1;
+        throw new Error("socket unavailable");
+      },
+    }) as never,
+  });
+  assert.equal(registrationAttempts, 1);
+  assert.equal(__test__.childTabsSwept(), false);
+
+  let spawnSweeps = 0;
+  __test__.sweepChildTabsBeforeSpawn({
+    available: true,
+    snapshot: () => ({ panes: [] }),
+    listTabs: () => {
+      spawnSweeps += 1;
+      return [];
+    },
+  } as never);
+  assert.equal(spawnSweeps, 1, "the first spawn retries after registration failed");
+  assert.equal(__test__.childTabsSwept(), true);
+  __test__.resetChildTabReaping();
+});
+
+test("opportunistic child-tab sweeps are throttled", () => {
+  __test__.resetChildTabReaping();
+  let sweeps = 0;
+  let now = 1_000;
+  const herdr = {
+    available: true,
+    snapshot: () => ({ panes: [] }),
+    listTabs: () => {
+      sweeps += 1;
+      return [];
+    },
+  } as never;
+  const options = {
+    nowMs: () => now,
+    throttleMs: CHILD_TAB_SWEEP_THROTTLE_MS,
+    schedule: runScheduledImmediately,
+    herdrFactory: () => herdr,
+  };
+  assert.equal(requestDeadChildTabSweep(options), true);
+  assert.equal(requestDeadChildTabSweep(options), false);
+  assert.equal(sweeps, 1);
+  now += CHILD_TAB_SWEEP_THROTTLE_MS;
+  assert.equal(requestDeadChildTabSweep(options), true);
+  assert.equal(sweeps, 2);
+  __test__.resetChildTabReaping();
+});
+
+test("session_shutdown quit closes retained tabs, while reload and running children are untouched", () => {
+  __test__.resetChildTabReaping();
+  const quit: string[] = [];
+  const closed: string[] = [];
+  const herdr = {
+    available: true,
+    quit: (target: string) => quit.push(target),
+    closeTab: (tabId: string) => closed.push(tabId),
+  } as never;
+  __test__.retainFinishedChildTab(herdr, "finished-agent", "wA:tFinished");
+  // This represents a claimed/running child: it has not passed teardown and is
+  // therefore deliberately absent from the retained-tab registry.
+  const runningTab = "wA:tRunning";
+  assert.equal(__test__.retainedChildTabCount(), 1);
+
+  closeRetainedChildTabsForSessionShutdown("reload");
+  assert.deepEqual(closed, [], "reload preserves the retention window");
+  assert.equal(__test__.retainedChildTabCount(), 1);
+
+  closeRetainedChildTabsForSessionShutdown("quit");
+  assert.deepEqual(quit, [], "shutdown close must not type /quit into an idle child");
+  assert.deepEqual(closed, ["wA:tFinished"]);
+  assert.equal(closed.includes(runningTab), false);
+  assert.equal(__test__.retainedChildTabCount(), 0);
+  closeRetainedChildTabsForSessionShutdown("quit");
+  assert.deepEqual(closed, ["wA:tFinished"], "the shutdown drain is idempotent");
+
+  const offlineCalls: string[] = [];
+  __test__.retainFinishedChildTab({
+    available: false,
+    quit: () => offlineCalls.push("quit"),
+    closeTab: () => offlineCalls.push("close"),
+  } as never, "offline-agent", "wA:tOffline");
+  closeRetainedChildTabsForSessionShutdown("quit");
+  assert.deepEqual(offlineCalls, [], "unavailable herdr is abandoned without blocking host shutdown");
+});
+
+test("cleanup failures reach the task progress channel without escaping", async () => {
+  const runnerSource = readFileSync(join(import.meta.dirname, "..", "runtime", "pane-runner.ts"), "utf8");
+  assert.match(runnerSource, /progress\("tab cleanup warning", message\)/, "production cleanup warning must reach TaskManager");
+  __test__.resetChildTabReaping();
+  const warnings: string[] = [];
+  const broken = {
+    available: true,
+    quit() {},
+    closeTab: () => {
+      throw new Error("close RPC failed");
+    },
+  } as never;
+
+  __test__.retainFinishedChildTab(broken, "finished-agent", "wA:tShutdownFail", (message) => warnings.push(message));
+  assert.doesNotThrow(() => closeRetainedChildTabsForSessionShutdown("quit"));
+  assert.match(warnings[0] ?? "", /host quit.*close RPC failed/);
+
+  const closed = await __test__.closeLater(broken, "finished-agent", "wA:tTtlFail", 0, (message) => warnings.push(message));
+  assert.equal(closed, false);
+  assert.match(warnings[1] ?? "", /retention TTL.*close RPC failed/);
+
+  await assert.doesNotReject(() => __test__.closeLater(broken, "finished-agent", "wA:tWarningFail", 0, () => {
+    throw new Error("progress persistence failed");
+  }));
+});
+
+test("initializing pi-sigma does not add a SIGTERM listener", () => {
+  __test__.resetChildTabReaping();
+  const before = process.listenerCount("SIGTERM");
+  initializeChildTabReaping();
+  assert.equal(process.listenerCount("SIGTERM"), before);
+  // The registration wiring itself is pinned above; this executable check
+  // catches any future signal listener hidden inside its initializer.
+  __test__.resetChildTabReaping();
 });
 
 // D21: the pi-native parent link was dropped on purpose. `session-lineage`'s

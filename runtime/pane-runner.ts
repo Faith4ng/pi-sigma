@@ -24,7 +24,6 @@ import {
   SUPPORTED_HERDR_PROTOCOL,
   type AgentInfo,
   Herdr,
-  HerdrError,
   HerdrSocket,
   HERDR_EVENT,
   decodeBlockedLabel,
@@ -36,6 +35,7 @@ import {
 } from "./herdr.ts";
 import { claimTab, classifyClaim, readTabClaim, releaseTabClaim } from "./tab-claims.ts";
 import { decodeBlockedSignal, withWaitingMark } from "./blocked-policy.ts";
+import { reportSuppressed } from "./timer-guard.ts";
 import {
   ROLE_TOOLS,
   type ChildFollowUpResult,
@@ -76,10 +76,13 @@ const INTERRUPT_SETTLE_MS = 15_000;
 // report, then reclaimed. Half of the original ten minutes: at the old default
 // a long session filled the tab strip with `✓` ghosts nobody still wanted, and
 // nothing in the flow needs them that long — the transcript and the report file
-// outlive the tab. `sweepDeadChildTabs()` also runs at every spawn, so an idle
-// backlog is cleared as soon as new work starts. Override with
+// outlive the tab. Orphans are swept at extension registration and on throttled
+// Job Board reads, while spawn keeps a once-per-parent fallback. Override with
 // PI_SIGMA_TAB_TTL_MS (0 closes finished tabs immediately after the report).
 export const FINISHED_PANE_TTL_MS = Number(process.env.PI_SIGMA_TAB_TTL_MS ?? 5 * 60_000);
+
+/** Minimum distance between opportunistic child-tab sweeps. */
+export const CHILD_TAB_SWEEP_THROTTLE_MS = 60_000;
 
 /** Slack on top of wall budget + retention before a child's claim lapses. */
 const CLAIM_GRACE_MS = 10 * 60_000;
@@ -837,6 +840,156 @@ export function sweepDeadChildTabs(herdr: Herdr = new Herdr()): { closed: string
 }
 
 let childTabsSwept = false;
+let lastChildTabSweepAt: number | undefined;
+let childTabSweepPending = false;
+
+type SweepRequestOptions = {
+  nowMs?: () => number;
+  throttleMs?: number;
+  schedule?: (callback: () => void) => ReturnType<typeof setTimeout>;
+  herdrFactory?: () => Herdr;
+};
+
+/**
+ * Queue a best-effort sweep without putting herdr I/O on the caller's path.
+ * The module state is process-local: registration, status reads and spawn share
+ * it, but a newly started parent gets a fresh first sweep.
+ */
+export function requestDeadChildTabSweep(options: SweepRequestOptions = {}): boolean {
+  const nowMs = options.nowMs ?? Date.now;
+  const now = nowMs();
+  const throttleMs = options.throttleMs ?? CHILD_TAB_SWEEP_THROTTLE_MS;
+  if (childTabSweepPending || (lastChildTabSweepAt !== undefined && now - lastChildTabSweepAt < throttleMs)) return false;
+  childTabSweepPending = true;
+  const schedule = options.schedule ?? ((callback) => setTimeout(callback, 0));
+  try {
+    const timer = schedule(() => {
+      childTabSweepPending = false;
+      try {
+        // `available === false` returns normally and counts as a successful
+        // no-op. Only an exception leaves spawn's synchronous fallback armed.
+        sweepDeadChildTabs((options.herdrFactory ?? (() => new Herdr()))());
+        childTabsSwept = true;
+        lastChildTabSweepAt = nowMs();
+      } catch {
+        childTabsSwept = false;
+        // Registration and Job Board reads must survive an absent herdr/socket.
+      }
+    });
+    timer.unref?.();
+    return true;
+  } catch {
+    childTabSweepPending = false;
+    childTabsSwept = false;
+    return false;
+  }
+}
+
+/** Run the spawn fallback once when registration did not get a chance to queue it. */
+function sweepChildTabsBeforeSpawn(herdr: Herdr): void {
+  if (childTabsSwept) return;
+  try {
+    sweepDeadChildTabs(herdr);
+    childTabsSwept = true;
+    lastChildTabSweepAt = Date.now();
+  } catch {
+    childTabsSwept = false;
+    /* spawning must report its own errors, not fail because cleanup did */
+  }
+}
+
+interface RetainedChildTab {
+  herdr: Herdr;
+  agentTarget: string;
+  tabId: string;
+  timer: ReturnType<typeof setTimeout>;
+  onCleanupWarning?: (message: string) => void;
+}
+
+const retainedChildTabs = new Map<string, RetainedChildTab>();
+
+function forgetRetainedChildTab(tabId: string): void {
+  const retained = retainedChildTabs.get(tabId);
+  if (!retained) return;
+  clearTimeout(retained.timer);
+  retainedChildTabs.delete(tabId);
+}
+
+function retainFinishedChildTab(
+  herdr: Herdr,
+  agentTarget: string,
+  tabId: string,
+  onCleanupWarning?: (message: string) => void,
+): void {
+  const retained = {} as RetainedChildTab;
+  const timer = setTimeout(() => {
+    if (retainedChildTabs.get(tabId) !== retained) return;
+    retainedChildTabs.delete(tabId);
+    void closeLater(herdr, agentTarget, tabId, 0, onCleanupWarning).then((closed) => {
+      if (closed) releaseTabClaim(tabId);
+    });
+  }, FINISHED_PANE_TTL_MS);
+  Object.assign(retained, { herdr, agentTarget, tabId, timer, onCleanupWarning });
+  forgetRetainedChildTab(tabId);
+  retainedChildTabs.set(tabId, retained);
+  timer.unref?.();
+}
+
+function reportTabCleanupFailure(
+  retained: Pick<RetainedChildTab, "tabId" | "onCleanupWarning">,
+  error: unknown,
+  phase: "retention TTL" | "host quit",
+): void {
+  const reason = error instanceof Error ? error.message : String(error);
+  const message = `Pi Sigma could not reclaim retained tab ${retained.tabId} during ${phase}: ${reason}. The tab was left claimed for a later sweep.`;
+  // Match the repository's suppressed-callback audit convention, but do not
+  // stop there: stderr is not visible in the TUI. The runner-provided callback
+  // also persists this through TaskManager's existing progress/currentPhase
+  // channel, which subagent_status and /tasks expose.
+  reportSuppressed(`retained tab cleanup (${retained.tabId})`, error);
+  try {
+    retained.onCleanupWarning?.(message);
+  } catch (reportError) {
+    reportSuppressed(`retained tab cleanup warning (${retained.tabId})`, reportError);
+  }
+}
+
+/**
+ * Synchronous/best-effort drain for the host's awaited session shutdown hook.
+ * Running children are absent. Unlike normal TTL expiry, this deliberately only
+ * closes the tab: a retained child is already idle with its report persisted,
+ * so `/quit` adds no durability and would add another potentially 30s blocking
+ * herdr CLI call to pi's graceful shutdown. If herdr is unavailable, preserve
+ * the claim for the next process's stale-owner sweep instead of making the tab
+ * permanently unclaimed.
+ */
+export function closeRetainedChildTabsOnExit(): void {
+  for (const retained of [...retainedChildTabs.values()]) {
+    forgetRetainedChildTab(retained.tabId);
+    try {
+      if (!retained.herdr.available) {
+        reportTabCleanupFailure(retained, new Error("herdr unavailable"), "host quit");
+        continue;
+      }
+      retained.herdr.closeTab(retained.tabId);
+      releaseTabClaim(retained.tabId);
+    } catch (error) {
+      reportTabCleanupFailure(retained, error, "host quit");
+      // The host must continue restoring its terminal; stale claim enables a
+      // later registration/Job Board sweep to retry this tab safely.
+    }
+  }
+}
+
+/** Only a real host quit ends this process; reload/new/resume/fork keep TTLs. */
+export function closeRetainedChildTabsForSessionShutdown(reason: string): void {
+  if (reason === "quit") closeRetainedChildTabsOnExit();
+}
+
+/** Registration entry point: herdr construction and I/O stay off this path. */
+export function initializeChildTabReaping(): void {
+  requestDeadChildTabSweep();
+}
 
 /**
  * Hand a transcript over to the run that is about to continue it (D17).
@@ -879,6 +1032,8 @@ export function releaseTranscriptOwner(
       // very transcript we are about to continue, i.e. a third prompt nobody
       // asked for. Closing the tab kills the process and writes nothing.
       herdr.closeTab(agent.tab_id);
+      forgetRetainedChildTab(agent.tab_id);
+      releaseTabClaim(agent.tab_id);
       closed.push(tabLabel || agent.tab_id);
     } catch {
       // Another process already took it; the resume can still continue the file.
@@ -914,10 +1069,7 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   const startedAt = new Date().toISOString();
   // Test-only substitution point (see `__testOnly`); null in every real run.
   const herdr = __testOnly.herdrFactory ? __testOnly.herdrFactory() : new Herdr();
-  if (!childTabsSwept) {
-    childTabsSwept = true;
-    sweepDeadChildTabs(herdr);
-  }
+  sweepChildTabsBeforeSpawn(herdr);
   const context = herdr.context;
   const sourceDir = import.meta.dirname ?? "";
   const agentDir = process.env.PI_CODING_AGENT_DIR || join(process.env.HOME ?? "/tmp", ".pi", "agent");
@@ -1008,11 +1160,10 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
       return;
     }
     claimTab(tabId!, { paneId: paneId!, label, ttlMs: FINISHED_PANE_TTL_MS + 60_000 });
-  const timer = setTimeout(() => {
-    void closeLater(herdr, agentTarget, tabId!, 0);
-    releaseTabClaim(tabId!);
-  }, FINISHED_PANE_TTL_MS);
-    timer.unref?.();
+    retainFinishedChildTab(herdr, agentTarget, tabId!, (message) => {
+      note(message);
+      progress("tab cleanup warning", message);
+    });
   };
 
   // With an injected herdr there is no real server to gate against; a production
@@ -1529,17 +1680,26 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   });
 }
 
-/** Quit the child agent and reclaim its tab after the retention window. */async function closeLater(herdr: Herdr, agentTarget: string, tabId: string, delayMs: number): Promise<void> {
+/** Quit the child agent and reclaim its tab after the retention window. */
+async function closeLater(
+  herdr: Herdr,
+  agentTarget: string,
+  tabId: string,
+  delayMs: number,
+  onCleanupWarning?: (message: string) => void,
+): Promise<boolean> {
   if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
   try {
     herdr.quit(agentTarget);
   } catch {
-    /* already gone */
+    /* already gone; closeTab below is the reclamation verdict */
   }
   try {
     herdr.closeTab(tabId);
-  } catch (error: any) {
-    if (!(error instanceof HerdrError)) throw error;
+    return true;
+  } catch (error) {
+    reportTabCleanupFailure({ tabId, onCleanupWarning }, error, "retention TTL");
+    return false;
   }
 }
 
@@ -1557,4 +1717,15 @@ export const __test__ = {
   paneRunTarget,
   releaseTranscriptOwner,
   sweepDeadChildTabs,
+  sweepChildTabsBeforeSpawn,
+  closeLater,
+  retainFinishedChildTab,
+  childTabsSwept: () => childTabsSwept,
+  retainedChildTabCount: () => retainedChildTabs.size,
+  resetChildTabReaping: () => {
+    closeRetainedChildTabsOnExit();
+    childTabsSwept = false;
+    lastChildTabSweepAt = undefined;
+    childTabSweepPending = false;
+  },
 };
