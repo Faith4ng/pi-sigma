@@ -18,9 +18,13 @@
 - 部署（细节见 §部署）：本仓库以 **pi path source 包**安装（`~/.pi/agent/settings.json` →
   `packages: ["../../Projects/pi-sigma"]`），入口 `runtime/main.ts`；pi 直接引用仓库目录、不复制。
   **含义：改 `runtime/` 立即是"新孩子"的代码，而"已加载的父会话"仍是旧模块——两者可以不同步**
-- 当前闸门（锚定到写下它们的提交，改动后请重跑而不是信数字）：`npm test` 230/230（path source 迁移 + 重命名 + 不可读档案告警后重跑）· typecheck 0 real / 0 expected ·
-  `probe:pane` 20/20（同源化后重跑过）· `probe:blocked` 23/23 · `probe:stalled` 7/7
-  （后两者本轮未重跑：未碰等待/停滞通路，沿用旧锚定值）
+- 当前闸门（锚定到 `98cf345` / tag `backup-20260905-98cf345`，改动后请重跑而不是信数字）：
+  `npm test` **237/237** · typecheck 0 real / 0 expected · `npm run verify:test-temp-clean` **0 泄漏**（新增闸门）·
+  `npm run verify:install` 4/4 ok · `probe:pane` **20/20**（39.9s 重跑；含 `env tab reclaimed` 与
+  `no leftover sigma tabs` 两项，前者钉保留期回收、后者钉孤儿 tab 清扫在真 herdr 下成立）。
+  `probe:blocked` 23/23 · `probe:stalled` 7/7 为**旧锚定值，已不可信**：孤儿 tab 回收把 cleanup warning
+  写进了 `TaskManager` 的 `onProgress`/`currentPhase` 通道（`task-manager.ts:1282-1305`），而 blocked
+  的 `observeBlocked` 与 stalled 的活动计时共用同一入口——下次动到这两条通路前必须先重跑。
 
 **接手后前三个动作**
 1. `/reload`——磁盘 HEAD 含 H5 子侧桥接、V13 `done` 宽限、librarian 收窄边界，**以及本轮的孩子
@@ -318,9 +322,11 @@ herdr 会在**孩子还在产出**时插一个 `done`（`npm run probe:blocked` 
   唯一告警是 `noteBuiltinFallback` 写 **stderr**（每 (dir, role) 一次），在 TUI pane 里没人看得见。
   修法：`profileFallbackNotice()`（`role-profile.ts`）区分“档案没配 pin”（静默）与“档案读不到”（必告），
   `main.ts` 把两条降级 notice 合并后进 `modelNotice` → 同时出现在派发结果与子报告尾部。
-- 未验证项：`probe:pane`（真开 pane 端到端）包化后未重跑；现有单测覆盖的是 `childExtensions()` 的 argv 形状而非真开 pane。
-  新 notice 的正向案例只有单测覆盖（端到端需一个故意弄坏档案的真实会话），负向案例（档案正常时不产生假告警）
-  由 `/reload` 后首次派发可观察到。
+- 已补验项（原先列在“未验证”，现在都有一手证据）：`probe:pane` 包化后已重跑 20/20（39.9s），
+  真开 pane 的通路不再只靠 `childExtensions()` 的 argv 形状单测；`profileFallbackNotice` 的**正向**
+  案例已端到端跑过（把 `runtime/agents/` 临时挪走，另起一个全新 `pi` 进程去派发子任务，
+  派发结果里确实带上了含具体路径的告警）；**负向**案例由 `/reload` 后多次派发证实（档案正常时
+  不产生假告警，且孩子回到 `omen-alpha`）。
 
 ## 备份（已离盘：远端 = 私有 GitHub 仓库）
 
