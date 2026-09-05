@@ -7,7 +7,7 @@ import { installAutoName } from "./auto-name.ts";
 import { createProviderBridge } from "./child/provider-bridge.ts";
 import { installSessionCompatibility, uninstallSessionCompatibility } from "./compatibility.ts";
 import { resolveChildModel, type ModelSource } from "./model-default.ts";
-import { loadRoleProfile } from "./role-profile.ts";
+import { loadRoleProfile, profileFallbackNotice } from "./role-profile.ts";
 import {
   RESULT_CUSTOM_TYPE,
   STALLED_CUSTOM_TYPE,
@@ -112,7 +112,10 @@ interface SpawnContext {
   model: string | undefined;
   /** Which tier produced `model` (explicit argument, role pin, or parent session). */
   modelSource: ModelSource;
-  /** Present only when a role profile pin was dropped; must be shown, not swallowed. */
+  /**
+   * Present when a role profile pin was dropped, or when the profile could not
+   * be read at all. Must be shown, not swallowed.
+   */
   modelNotice: string | undefined;
   providerBridge: ChildProviderBridge | undefined;
 }
@@ -148,20 +151,28 @@ async function resolveSpawnContext(ctx: ExtensionContext, params: SpawnParams): 
   // Read the profile here as well as in the manager: the model has to be decided
   // before the task record is built, and the pin is role configuration, so the
   // profile file stays the single source of truth (no cache, edit + respawn).
+  const profile = loadRoleProfile(params.role);
   const resolution = resolveChildModel({
     requested: params.model,
-    pinned: loadRoleProfile(params.role).model,
+    pinned: profile.model,
     parent: parentModel,
     isAvailable: (provider, modelId) => isModelAvailable(ctx, provider, modelId),
   });
   const model = resolution.model;
+  // Two independent degradations, both surfaced. The resolver only reports a pin
+  // it read and then dropped; a profile it never saw looks to it exactly like a
+  // role that declares no pin, so the unreadable case is reported here.
+  const notices = [
+    resolution.notice,
+    profileFallbackNotice(params.role, profile, model),
+  ].filter((notice): notice is string => !!notice);
   return {
     workspaceRoot,
     authorizedReadRoots,
     authorizedWriteRoots,
     model,
     modelSource: resolution.source,
-    modelNotice: resolution.notice,
+    modelNotice: notices.length > 0 ? notices.join("\n") : undefined,
     providerBridge: captureProviderBridge(ctx, model),
   };
 }
@@ -456,7 +467,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       "Use subagent_message for corrections to an active child instead of cancelling and redispatching it.",
       "Use subagent with resume only for a failed, cancelled, orphaned, or completed task whose preserved child session should continue; the same role must be passed.",
       "A resumed task keeps the model it was created with; when the failure was a provider or quota rejection, pass `model` together with resume to move the preserved session onto a working model.",
-      "Children start on the model pinned in `runtime/agents/<role>.md` unless you pass `model`; if a pin cannot be honoured the dispatch result says so and the child inherited the parent model instead.",
+      "Children start on the model pinned in `runtime/agents/<role>.md` unless you pass `model`; if a pin cannot be honoured the dispatch result says so and the child inherited the parent model instead. The dispatch result also says so when the profile file itself could not be read (a moved or re-linked runtime install), because then the role's tool scope and instructions revert to built-in defaults too.",
     ],
     executionMode: "parallel",
     parameters: Type.Object({

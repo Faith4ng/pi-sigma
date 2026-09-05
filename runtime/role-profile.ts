@@ -230,3 +230,34 @@ export function loadRoleProfileFrom(dir: string, role: SigmaRole): RoleProfile {
 export function loadRoleProfile(role: SigmaRole): RoleProfile {
   return loadRoleProfileFrom(ROLE_PROFILE_DIR, role);
 }
+
+/**
+ * Report a role profile that could not be read at all.
+ *
+ * A missing file is a *configuration loss*, not a configuration choice: the
+ * role's pinned model, tool allowlist, and instruction body all silently revert
+ * to the built-in defaults. `resolveChildModel` cannot report this itself — from
+ * its side, an absent pin is indistinguishable from a role that deliberately
+ * declares no pin — so the caller must ask here. The one-time stderr note is not
+ * enough: in a TUI pane that line is invisible to both the parent model and the
+ * user, and the symptom is only "the child ran a bit oddly".
+ *
+ * Returns `undefined` when the shipped profile was read (with or without a
+ * `model:` line), so a role that legitimately declares no pin stays quiet.
+ */
+export function profileFallbackNotice(
+  role: SigmaRole,
+  profile: RoleProfile,
+  runsOn: string | undefined,
+  dir: string = ROLE_PROFILE_DIR,
+): string | undefined {
+  if (profile.source === "file") return undefined;
+  const path = join(dir, `${role}.md`);
+  return (
+    `Pi Sigma could not read the role profile ${path}, so this child did NOT get the role's pinned model, `
+    + `tool allowlist, or instructions from it: it runs on ${runsOn ?? "pi's own default"} and built-in `
+    + `defaults instead. A moved or re-linked runtime install is the usual cause (profiles are always read `
+    + `next to the loaded runtime module). Restore the file and /reload, or pass \`model\` and an explicit `
+    + `tool scope.`
+  );
+}

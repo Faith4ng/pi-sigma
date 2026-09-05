@@ -5,7 +5,7 @@
 ## 交接（从这里开始）
 
 **一分钟对齐**
-- 仓库 `/home/oyxl/Projects/pi-sigma-enhancements` · 分支 `feat/phase-2-interaction-revive` ·
+- 仓库 `/home/oyxl/Projects/pi-sigma` · 分支 `feat/phase-2-interaction-revive` ·
   开工前先 `git status --short`（本文件自己就经常是脏的，“工作区干净”这种描述只对写下它的
   那一刻成立）
 - 领先量/备份量一律现算，别抄本文数字。**坑在本机踩过**：`origin/main..HEAD` 是“分支领先主干”，
@@ -15,10 +15,10 @@
   数出来翻倍属正常。
 - 一级备份 = 私有远端 `origin`（`https://github.com/Faith4ng/pi-sigma-enhancements`）：每个里程碑
   `git push origin --all && git push origin --tags`；`~/backups/*.bundle` 只是同盘双保险，不算离盘
-- 部署（细节见 §部署）：`~/.pi/agent/extensions/pi-sigma-runtime` → symlink 到本仓库 `runtime/`；
-  `~/.pi/agent/extensions/pi-sigma.ts` ← copy 自 `bootstrap/pi-sigma.ts`。
+- 部署（细节见 §部署）：本仓库以 **pi path source 包**安装（`~/.pi/agent/settings.json` →
+  `packages: ["../../Projects/pi-sigma"]`），入口 `runtime/main.ts`；pi 直接引用仓库目录、不复制。
   **含义：改 `runtime/` 立即是"新孩子"的代码，而"已加载的父会话"仍是旧模块——两者可以不同步**
-- 当前闸门（锚定到写下它们的提交，改动后请重跑而不是信数字）：`npm test` 216/216 · typecheck 0 real / 0 expected ·
+- 当前闸门（锚定到写下它们的提交，改动后请重跑而不是信数字）：`npm test` 230/230（path source 迁移 + 重命名 + 不可读档案告警后重跑）· typecheck 0 real / 0 expected ·
   `probe:pane` 20/20（同源化后重跑过）· `probe:blocked` 23/23 · `probe:stalled` 7/7
   （后两者本轮未重跑：未碰等待/停滞通路，沿用旧锚定值）
 
@@ -283,10 +283,24 @@ herdr 会在**孩子还在产出**时插一个 `done`（`npm run probe:blocked` 
 
 ## 部署
 
-- 决策已定（symlink 承认派）：`install:runtime`（`scripts/link-runtime.sh`）将 `runtime/` 以 **symlink**
-  接入 `~/.pi/agent/extensions/pi-sigma-runtime`，入口文件 `pi-sigma.ts` 则是仓库 `bootstrap/pi-sigma.ts` 的
-  **副本**（`cp` + `cmp` 校验，改入口必须改仓库源再跑安装）。日常改 `runtime/` → `/reload` 即生效；
-  移动/重命名仓库会断链，需在新位置重跑 `npm run install:runtime`。
+- 决策已改（path source 取代 symlink+copy）：`package.json` 声明 `pi.extensions: ["./runtime/main.ts"]`，
+  用 `pi install .`（`npm run install`）登记进 user settings 的 `packages`。pi 对 local source **只 `existsSync`
+  不复制**（`package-manager.js` `install()`），所以改代码 `/reload` 即生效，不再需要 symlink；
+  入口就是 `runtime/main.ts` 本身（default export 即扩展工厂），`bootstrap/` 转发层、`link-runtime.sh`、
+  `verify-runtime-link.sh` 均已退役。
+- 实测坑（已处理，但迁移同类扩展时必须记住）：pi 的资源去重是**按 canonical path**，rank 序为
+  project-settings > project-auto > user-settings > user-auto > package。旧 symlink+copy 产物留在
+  `~/.pi/agent/extensions/` 不会被当作重复去掉，而是与包入口**各自加载一次**，第二个因工具名冲突
+  报错拒载（实测：`Tool "subagent" conflicts with .../runtime/main.ts`）。`npm run verify:install` 即为此而写。
+- 实测坑（已修，但记因）：**仓库改名/搬迁后，已加载的父会话仍从旧路径读 `runtime/agents/<role>.md`**（`ROLE_PROFILE_DIR` = `import.meta.dirname/agents`），
+  读不到 → `builtinRoleProfile` 无 `model` 字段 → `resolveChildModel` 把“没 pin”当成合法配置，**不产 notice**，
+  孩子静默跑在父模型上（实测：3 次 omen-alpha → 改名后连续 2 次 qwen3.8-flash，唯一变量是 mv）。
+  唯一告警是 `noteBuiltinFallback` 写 **stderr**（每 (dir, role) 一次），在 TUI pane 里没人看得见。
+  修法：`profileFallbackNotice()`（`role-profile.ts`）区分“档案没配 pin”（静默）与“档案读不到”（必告），
+  `main.ts` 把两条降级 notice 合并后进 `modelNotice` → 同时出现在派发结果与子报告尾部。
+- 未验证项：`probe:pane`（真开 pane 端到端）包化后未重跑；现有单测覆盖的是 `childExtensions()` 的 argv 形状而非真开 pane。
+  新 notice 的正向案例只有单测覆盖（端到端需一个故意弄坏档案的真实会话），负向案例（档案正常时不产生假告警）
+  由 `/reload` 后首次派发可观察到。
 
 ## 备份（已离盘：远端 = 私有 GitHub 仓库）
 
@@ -297,7 +311,7 @@ herdr 会在**孩子还在产出**时插一个 `done`（`npm run probe:blocked` 
 每个里程碑后的一步（取代以前“刷 bundle”的习惯）：
 
 ```bash
-cd ~/Projects/pi-sigma-enhancements
+cd ~/Projects/pi-sigma
 git push origin --all && git push origin --tags      # 这一条就是备份，推完算完成
 ```
 
@@ -305,8 +319,8 @@ bundle 降为**双保险**（同一块盘上的时间点副本，防误推/防 f
 
 ```bash
 git tag -f backup-$(date +%Y%m%d)-<sha7> -m "backup: <一句话>"
-git bundle create ~/backups/pi-sigma-enhancements-$(date +%Y%m%d-%H%M%S).bundle --all
-git bundle verify ~/backups/pi-sigma-enhancements-*.bundle   # 未 verify 的备份等于没有备份
+git bundle create ~/backups/pi-sigma-$(date +%Y%m%d-%H%M%S).bundle --all
+git bundle verify ~/backups/pi-sigma-*.bundle   # 未 verify 的备份等于没有备份
 ```
 
 恢复：`git clone origin`（首选），或 `git clone <bundle> <dir>` / `git fetch <bundle> 'refs/*:refs/*'`。

@@ -4,7 +4,7 @@
  * sourced from the *same* profile object the manager resolved once per attempt.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -16,6 +16,7 @@ import {
   loadRoleProfile,
   loadRoleProfileFrom,
   parseRoleProfile,
+  profileFallbackNotice,
   type RoleProfile,
 } from "../runtime/role-profile.ts";
 import { splitModelRef } from "../runtime/model-default.ts";
@@ -131,8 +132,49 @@ test("the built-in fallback carries no model pin (a missing file keeps inheritin
   assert.equal(loadRoleProfileFrom(dir, "explorer").model, undefined, "missing file must not invent a default model");
 });
 
-// ────────────────────────────────────── `--tools` / guard same-source wiring ──
+// ─────────────────────────── unreadable profile is visible in the dispatch result ──
 
+test("a profile that declares no pin stays silent; a profile that could not be read does not", () => {
+  const fileNoPin: RoleProfile = { tools: ["read", "grep"], instructions: "body", source: "file" };
+  assert.equal(
+    profileFallbackNotice("explorer", fileNoPin, "acme/model"),
+    undefined,
+    "a role that deliberately declares no model must not be reported as degraded",
+  );
+
+  const missing = builtinRoleProfile("explorer");
+  const notice = profileFallbackNotice("explorer", missing, "qwen-token-plan-cn/qwen3.8-flash", "/nowhere/agents");
+  assert.ok(notice, "an unreadable profile must produce a notice, not a silent default");
+  // The notice has to be actionable: which file, which role, what the child is
+  // actually running on, and the fact that tools/instructions degraded too.
+  assert.match(notice, /\/nowhere\/agents\/explorer\.md/);
+  assert.match(notice, /pinned model, tool allowlist, or instructions/);
+  assert.match(notice, /qwen-token-plan-cn\/qwen3\.8-flash/);
+});
+
+test("a child with no resolved model is still named honestly in the notice", () => {
+  const notice = profileFallbackNotice("librarian", builtinRoleProfile("librarian"), undefined);
+  assert.ok(notice);
+  assert.match(notice, /pi's own default/);
+  assert.match(notice, /librarian\.md/);
+});
+
+test("main.ts composes both degradation notices instead of only the resolver's", () => {
+  // Precedent for a source-level assertion: test/probe-stalled.test.ts reads its
+  // subject. The wiring is the fix here, and it is not reachable as an import.
+  const source = readFileSync(new URL("../runtime/main.ts", import.meta.url), "utf8");
+  assert.match(source, /profileFallbackNotice\(params\.role, profile, model\)/);
+  assert.match(
+    source,
+    /modelNotice: notices\.length > 0 \? notices\.join\("\\n"\) : undefined/,
+    "a dropped pin and an unreadable profile must both reach the dispatch result",
+  );
+  // The tool description must tell the parent model this is reported, or the
+  // parent has no reason to look for it.
+  assert.match(source, /could not be read[^\n]*runtime install/);
+});
+
+// ────────────────────────────────────── `--tools` / guard same-source wiring ──
 test("--tools, PI_SIGMA_ALLOWED_TOOLS and options.profile are one boundary, not three", () => {
   const profile: RoleProfile = { tools: ["read", "grep", "ls"], instructions: "custom body", source: "file" };
 
