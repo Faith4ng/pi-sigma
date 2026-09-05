@@ -994,6 +994,12 @@ export function closeRetainedChildTabsOnExit(): void {
       retained.herdr.closeTab(retained.tabId);
       releaseTabClaim(retained.tabId);
     } catch (error) {
+      if ((error as { code?: string })?.code === "tab_not_found") {
+        // Already gone: the reclamation goal is met; release the claim so it
+        // cannot strand forever (listTabs sweeps never see vanished tabs).
+        releaseTabClaim(retained.tabId);
+        continue;
+      }
       reportTabCleanupFailure(retained, error, "host quit");
       // The host must continue restoring its terminal; stale claim enables a
       // later registration/Job Board sweep to retry this tab safely.
@@ -1718,6 +1724,13 @@ async function closeLater(
     herdr.closeTab(tabId);
     return true;
   } catch (error) {
+    if ((error as { code?: string })?.code === "tab_not_found") {
+      // The tab is already gone (closed by the user or reclaimed by an
+      // earlier sweep). Reclamation's purpose is served: report success so
+      // the caller releases the claim; a listTabs-based sweep can never see
+      // a tab that no longer exists, so leaving it claimed would strand it.
+      return true;
+    }
     reportTabCleanupFailure({ tabId, onCleanupWarning }, error, "retention TTL");
     return false;
   }
