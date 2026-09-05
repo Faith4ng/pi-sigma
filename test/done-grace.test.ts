@@ -14,11 +14,10 @@
  * window and the post-loop fallback block are production code.
  */
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { test } from "node:test";
+import { tempDir, test } from "./temp-dir.ts";
 import { runPaneChild, __testOnly, createDoneWindow, doneGraceMs, doneVerdict, DEFAULT_DONE_GRACE_MS } from "../runtime/pane-runner.ts";
 import type { ChildRunOptions, ProgressUpdate } from "../runtime/types.ts";
 
@@ -143,7 +142,7 @@ async function drive(steps: Step[], env: Record<string, string> = {}): Promise<{
   phases: string[];
   fake: Fake;
 }> {
-  const sessionDir = mkdtempSync(join(tmpdir(), "sigma-done-grace-"));
+  const sessionDir = tempDir("sigma-done-grace-");
   mkdirSync(sessionDir, { recursive: true });
   const sessionId = randomUUID();
   const taskId = randomUUID();

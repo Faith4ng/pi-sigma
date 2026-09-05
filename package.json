@@ -17,6 +17,7 @@
     "probe:herdr:plumb": "node scripts/probe-herdr.ts --no-prompt",
     "install": "pi install .",
     "verify:install": "bash scripts/check-install.sh",
+    "verify:test-temp-clean": "node scripts/verify-test-temp-clean.ts",
     "typecheck": "bash scripts/typecheck.sh",
     "link-pi-types": "bash scripts/link-pi-types.sh",
     "verify:pane:resume": "node scripts/verify-pane-resume.ts",

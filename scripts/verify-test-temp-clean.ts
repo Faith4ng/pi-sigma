@@ -1,0 +1,60 @@
+/**
+ * Regression guard for test-owned temporary directories: run the suite and fail
+ * if it leaves any new directory behind in the OS temp root.
+ *
+ * Detection is a name-set difference, deliberately NOT a prefix allow-list. An
+ * allow-list lets the thing under test decide what gets watched, so a fixture
+ * that forgets to clean up stays invisible exactly when it is a new leak. The
+ * first version of this check used a list of 18 prefixes mined from
+ * `mkdtempSync` call sites, and it missed `sigma-herdr-test`: that fixture
+ * builds a *fixed* path with `join(tmpdir(), ...)`, so no list derived from
+ * `mkdtempSync` could ever have covered it.
+ *
+ * The loose pattern below is safe because this script never deletes anything.
+ * Deletion stays the tests' own `t.after()` job (see test/temp-dir.ts), so
+ * being over-broad here can only produce a false alarm to investigate, never
+ * data loss. Contrast with the deletion paths, where a broad `/tmp/pi-sigma*`
+ * glob is forbidden.
+ *
+ * The live runtime root `/tmp/pi-sigma` (state / tab-claims / task scratch) is
+ * excluded twice over: it pre-exists every run so it can never appear in the
+ * difference, and its name does not match the pattern, which requires a
+ * trailing separator.
+ */
+import { readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+
+/** Any temp directory that looks like it belongs to a pi-sigma test. */
+const TEST_TEMP_NAME = /^(pi[-_]sigma|sigma)[-_]/;
+
+function snapshotTestTempDirectories(): Set<string> {
+  return new Set(readdirSync(tmpdir(), { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && TEST_TEMP_NAME.test(entry.name))
+    .map((entry) => entry.name));
+}
+
+const before = snapshotTestTempDirectories();
+console.log(`node: ${process.version}`);
+console.log(`test temp directories before npm test: ${before.size}`);
+const run = spawnSync("npm", ["test"], {
+  cwd: process.cwd(),
+  encoding: "utf8",
+  stdio: "inherit",
+  timeout: 120_000,
+});
+const after = snapshotTestTempDirectories();
+const leaked = [...after].filter((name) => !before.has(name)).sort();
+console.log(`test temp directories after npm test: ${after.size}`);
+console.log(`new test temp directories leaked: ${leaked.length}`);
+if (leaked.length > 0) console.log(leaked.join("\n"));
+
+if (run.error) {
+  console.error(`npm test could not complete: ${run.error.message}`);
+  process.exit(1);
+}
+if (run.status !== 0) process.exit(run.status ?? 1);
+if (leaked.length > 0 && !process.argv.includes("--allow-leaks")) {
+  console.error("leak detected: each test root must be removed by test/temp-dir.ts's after hook");
+  process.exit(1);
+}

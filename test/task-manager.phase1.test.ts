@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import test from "node:test";
+import { tempDir, test } from "./temp-dir.ts";
 import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
 import { TaskManager } from "../runtime/task-manager.ts";
 import type {
@@ -64,7 +63,7 @@ interface Harness {
 }
 
 function createHarness(): Harness {
-  const root = mkdtempSync(join(tmpdir(), "pi-sigma-phase1-test-"));
+  const root = tempDir("pi-sigma-phase1-test-");
   const workspace = join(root, "workspace");
   const extraRoot = join(root, "extra");
   const sessionDir = join(root, "sessions");

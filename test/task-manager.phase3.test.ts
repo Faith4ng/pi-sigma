@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import test from "node:test";
+import { tempDir, test } from "./temp-dir.ts";
 import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
 import { TaskManager } from "../runtime/task-manager.ts";
 import type {
@@ -63,7 +62,7 @@ interface Harness {
 }
 
 function createHarness(): Harness {
-  const root = mkdtempSync(join(tmpdir(), "pi-sigma-phase3-test-"));
+  const root = tempDir("pi-sigma-phase3-test-");
   const workspace = join(root, "workspace");
   const sessionDir = join(root, "sessions");
   mkdirSync(workspace, { recursive: true });
@@ -472,7 +471,7 @@ test("cancel-based revive keeps the revive envelope kind", async () => {
 });
 
 test("reuse eligibility respects window, per-role cap, and revive budget", () => {
-  const root = mkdtempSync(join(tmpdir(), "pi-sigma-phase3-reuse-"));
+  const root = tempDir("pi-sigma-phase3-reuse-");
   const workspace = join(root, "workspace");
   const sessionDir = join(root, "sessions");
   mkdirSync(workspace, { recursive: true });

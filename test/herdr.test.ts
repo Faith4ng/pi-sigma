@@ -8,9 +8,8 @@
  */
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { tempDir, test } from "./temp-dir.ts";
 import { releaseTabClaim, tabClaimsDir } from "../runtime/tab-claims.ts";
 import {
   HERDR_EVENT,
@@ -32,8 +31,7 @@ import {
 
 /** Point HERDR_BIN_PATH at a stub so exit/empty semantics are testable. */
 function withStub(name: string, body: string): string {
-  const dir = join(tmpdir(), "sigma-herdr-test");
-  mkdirSync(dir, { recursive: true });
+  const dir = tempDir("sigma-herdr-test-");
   const path = join(dir, `${name}.sh`);
   writeFileSync(path, `#!/bin/sh\n${body}\n`, "utf8");
   chmodSync(path, 0o755);
@@ -308,14 +306,12 @@ function foreignTabClaim(tabId: string, pid = 1): void {
 
 /** Stub bin that records whether the close command was ever reached. */
 function closingStub(marker: string): void {
-  mkdirSync(tmpdir(), { recursive: true });
   process.env.HERDR_BIN_PATH = withStub("close-fence", `touch '${marker}'\nexit 0`);
 }
 
 test("closeTab refuses a tab a live foreign parent owns, without reaching the CLI", () => {
   const previous = process.env.HERDR_BIN_PATH;
-  const dir = join(tmpdir(), "sigma-herdr-test");
-  mkdirSync(dir, { recursive: true });
+  const dir = tempDir("sigma-herdr-test-");
   const marker = join(dir, "close-foreign-marker");
   rmSync(marker, { force: true });
   closingStub(marker);
@@ -339,8 +335,7 @@ test("closeTab refuses a tab a live foreign parent owns, without reaching the CL
 
 test("closeTab still closes an unclaimed tab (leftovers and sweeps keep working)", async () => {
   const previous = process.env.HERDR_BIN_PATH;
-  const dir = join(tmpdir(), "sigma-herdr-test");
-  mkdirSync(dir, { recursive: true });
+  const dir = tempDir("sigma-herdr-test-");
   const marker = join(dir, "close-unclaimed-marker");
   rmSync(marker, { force: true });
   closingStub(marker);
@@ -359,8 +354,7 @@ test("closeTab still closes an unclaimed tab (leftovers and sweeps keep working)
 
 test("closeTab still closes a tab this process owns (mine wins over the fence)", () => {
   const previous = process.env.HERDR_BIN_PATH;
-  const dir = join(tmpdir(), "sigma-herdr-test");
-  mkdirSync(dir, { recursive: true });
+  const dir = tempDir("sigma-herdr-test-");
   const marker = join(dir, "close-mine-marker");
   rmSync(marker, { force: true });
   closingStub(marker);
@@ -379,8 +373,7 @@ test("closeTab still closes a tab this process owns (mine wins over the fence)",
 
 test("closeTabViaCli obeys the same fence as closeTab (no raw-CLI bypass)", () => {
   const previous = process.env.HERDR_BIN_PATH;
-  const dir = join(tmpdir(), "sigma-herdr-test");
-  mkdirSync(dir, { recursive: true });
+  const dir = tempDir("sigma-herdr-test-");
   const marker = join(dir, "cli-close-marker");
   rmSync(marker, { force: true });
   closingStub(marker);

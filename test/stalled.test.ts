@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import test from "node:test";
+import { tempDir, test } from "./temp-dir.ts";
 import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
 import {
   DEFAULT_STALLED_THRESHOLD_MS,
@@ -101,7 +100,7 @@ function createHarness(
     runChild?: (options: ChildRunOptions, control: ChildControl) => Promise<ChildRunResult>;
   } = {},
 ): Harness {
-  const root = mkdtempSync(join(tmpdir(), "pi-sigma-stalled-test-"));
+  const root = tempDir("pi-sigma-stalled-test-");
   const workspace = join(root, "workspace");
   const sessionDir = join(root, "sessions");
   mkdirSync(workspace, { recursive: true });
@@ -692,7 +691,7 @@ test("the supervision tick raises the stall marker with no caller and disarms wh
  * child would be reported healthy forever.
  */
 test("a reloaded manager supervises a live child it did not start", async () => {
-  const root = mkdtempSync(join(tmpdir(), "pi-sigma-stalled-reload-"));
+  const root = tempDir("pi-sigma-stalled-reload-");
   const workspace = join(root, "workspace");
   const sessionDir = join(root, "sessions");
   mkdirSync(workspace, { recursive: true });

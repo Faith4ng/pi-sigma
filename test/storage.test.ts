@@ -3,10 +3,9 @@
  * they carry failure kinds the (removed) rpc backend used to produce.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import test from "node:test";
+import { tempDir, test } from "./temp-dir.ts";
 import { StateStore } from "../runtime/storage.ts";
 import { SIGMA_VERSION, type TaskRecord } from "../runtime/types.ts";
 
@@ -31,7 +30,7 @@ function ledgerTask(root: string, taskId: string, attempts: Array<Record<string,
 }
 
 test("a legacy idle_timeout failure kind is mapped to wall_timeout on load", () => {
-  const root = mkdtempSync(join(tmpdir(), "pi-sigma-storage-legacy-"));
+  const root = tempDir("pi-sigma-storage-legacy-");
   const store = new StateStore(root);
   const task = ledgerTask(root, "legacy-idle", [
     { attemptId: "a1", sessionId: "s1", status: "failed", failureKind: "idle_timeout", exitCode: 124, retryable: false },
@@ -56,7 +55,7 @@ test("a legacy idle_timeout failure kind is mapped to wall_timeout on load", () 
 });
 
 test("unknown failure kinds are dropped without crashing the load", () => {
-  const root = mkdtempSync(join(tmpdir(), "pi-sigma-storage-unknown-"));
+  const root = tempDir("pi-sigma-storage-unknown-");
   const store = new StateStore(root);
   mkdirSync(store.dir, { recursive: true });
   const state = {
@@ -77,7 +76,7 @@ test("unknown failure kinds are dropped without crashing the load", () => {
 });
 
 test("a ledger with no legacy kinds round-trips unchanged", () => {
-  const root = mkdtempSync(join(tmpdir(), "pi-sigma-storage-clean-"));
+  const root = tempDir("pi-sigma-storage-clean-");
   const store = new StateStore(root);
   const task = ledgerTask(root, "clean", [
     { attemptId: "a1", sessionId: "s1", status: "failed", failureKind: "wall_timeout", exitCode: 124, retryable: false },

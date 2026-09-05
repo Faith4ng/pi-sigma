@@ -18,10 +18,9 @@
  * process cwd) while the pane process starts in `workspaceRoot`.
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import test from "node:test";
+import { tempDir, test } from "./temp-dir.ts";
 import { removeTaskScratchRoot, resolveAccessRoot } from "../runtime/path-policy.ts";
 import { writeChildSessionHeader } from "../runtime/pane-runner.ts";
 import { TaskManager } from "../runtime/task-manager.ts";
@@ -85,7 +84,7 @@ interface Triangle {
 }
 
 function createTriangle(): Triangle {
-  const root = mkdtempSync(join(tmpdir(), "pi-sigma-cwd-test-"));
+  const root = tempDir("pi-sigma-cwd-test-");
   const parentCwd = join(root, "parent");
   const workspace = join(root, "child-ws");
   const sessionDir = join(root, "sessions");

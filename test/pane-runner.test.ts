@@ -6,11 +6,10 @@
  */
 import assert from "node:assert/strict";
 import type { ChildRunOptions } from "../runtime/types.ts";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { buildBlockedLabel, decodeBlockedSignal } from "../runtime/blocked-policy.ts";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { tempDir, test } from "./temp-dir.ts";
 import {
   buildPaneChildArgs,
   childBrief,
@@ -142,7 +141,7 @@ test("a fresh child names a new session, a resumed child continues the file (D16
 
 test("the pre-written child header is deterministic and carries the parent link", async () => {
   const { writeChildSessionHeader } = await import("../runtime/pane-runner.ts");
-  const dir = mkdtempSync(join(tmpdir(), "sigma-hdr-"));
+  const dir = tempDir("sigma-hdr-");
   const now = new Date("2026-09-02T21:52:32.926Z");
   const first = writeChildSessionHeader({
     sessionDir: dir,
@@ -171,7 +170,7 @@ test("the herdr state reporter is probed across the plausible agent dirs", () =>
   const saved = process.env.PI_CODING_AGENT_DIR;
   delete process.env.PI_CODING_AGENT_DIR;
   try {
-    const root = mkdtempSync(join(tmpdir(), "sigma-state-probe-"));
+    const root = tempDir("sigma-state-probe-");
     const agentDir = join(root, "agent");
     mkdirSync(join(agentDir, "extensions"), { recursive: true });
     const installed = join(agentDir, "extensions", "herdr-agent-state.ts");

@@ -8,10 +8,9 @@
  * sub-agents — had no regression cover at all.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import test from "node:test";
+import { tempDir, test } from "./temp-dir.ts";
 import { assertPathAllowed, canonicalExistingAncestor } from "../runtime/path-policy.ts";
 import registerAccessGuard, { guardToolPath, workspaceCoherenceWarning } from "../runtime/child/access-guard.ts";
 import { childEnv } from "../runtime/pane-runner.ts";
@@ -27,7 +26,7 @@ interface Fixture {
 }
 
 function createFixture(): Fixture {
-  const root = mkdtempSync(join(tmpdir(), "pi-sigma-guard-test-"));
+  const root = tempDir("pi-sigma-guard-test-");
   const workspace = join(root, "workspace");
   const secretDir = join(root, "outside-target");
   mkdirSync(workspace, { recursive: true });

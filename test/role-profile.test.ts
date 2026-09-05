@@ -4,10 +4,9 @@
  * sourced from the *same* profile object the manager resolved once per attempt.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { tempDir, test } from "./temp-dir.ts";
 import { CHILD_DISCIPLINE, ROLE_INSTRUCTIONS, makeChildPrompt, makeRevivePrompt } from "../runtime/child-prompt.ts";
 import { buildPaneChildArgs, childEnv, childToolBoundary } from "../runtime/pane-runner.ts";
 import {
@@ -81,7 +80,7 @@ test("a corrupt profile is refused with the role name and the reason (every shap
 });
 
 test("an unknown tool in a file profile is rejected at load, not silently dropped", () => {
-  const dir = mkdtempSync(join(tmpdir(), "sigma-profile-unknown-"));
+  const dir = tempDir("sigma-profile-unknown-");
   writeFileSync(join(dir, "fixer.md"), "---\ntools: read, sudo\n---\nbody\n", "utf8");
   assert.throws(() => loadRoleProfileFrom(dir, "fixer"), /role "fixer" declares unknown tool "sudo"/);
 });
@@ -89,7 +88,7 @@ test("an unknown tool in a file profile is rejected at load, not silently droppe
 // ────────────────────────────────────────────────── missing-file fallback ─────
 
 test("a missing profile file falls back to the built-ins with a one-time stderr note", () => {
-  const dir = mkdtempSync(join(tmpdir(), "sigma-profile-missing-"));
+  const dir = tempDir("sigma-profile-missing-");
   const stderr: string[] = [];
   const original = process.stderr.write.bind(process.stderr);
   process.stderr.write = ((chunk: any) => {
@@ -127,7 +126,7 @@ test("the shipped runtime/agents profiles equal the built-in fallback (drift gua
 });
 
 test("the built-in fallback carries no model pin (a missing file keeps inheriting the parent)", () => {
-  const dir = mkdtempSync(join(tmpdir(), "sigma-profile-nopin-"));
+  const dir = tempDir("sigma-profile-nopin-");
   assert.equal(builtinRoleProfile("explorer").model, undefined);
   assert.equal(loadRoleProfileFrom(dir, "explorer").model, undefined, "missing file must not invent a default model");
 });

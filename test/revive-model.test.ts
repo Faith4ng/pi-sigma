@@ -8,10 +8,9 @@
  * `main.ts`, so only the manager side of the fix is covered here.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import test from "node:test";
+import { tempDir, test } from "./temp-dir.ts";
 import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
 import { TaskManager, looksLikeProviderQuotaError } from "../runtime/task-manager.ts";
 import type {
@@ -91,7 +90,7 @@ interface HarnessOptions {
 }
 
 function createHarness(options: HarnessOptions = {}): Harness {
-  const root = mkdtempSync(join(tmpdir(), "pi-sigma-revive-model-"));
+  const root = tempDir("pi-sigma-revive-model-");
   const workspace = join(root, "workspace");
   const sessionDir = join(root, "sessions");
   mkdirSync(workspace, { recursive: true });
