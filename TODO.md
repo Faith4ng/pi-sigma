@@ -18,13 +18,15 @@
 - 部署（细节见 §部署）：本仓库以 **pi path source 包**安装（`~/.pi/agent/settings.json` →
   `packages: ["../../Projects/pi-sigma"]`），入口 `runtime/main.ts`；pi 直接引用仓库目录、不复制。
   **含义：改 `runtime/` 立即是"新孩子"的代码，而"已加载的父会话"仍是旧模块——两者可以不同步**
-- 当前闸门（锚定到 `98cf345` / tag `backup-20260905-98cf345`，改动后请重跑而不是信数字）：
+- 当前闸门（锚定到 `485d62f`，改动后请重跑而不是信数字）：
   `npm test` **237/237** · typecheck 0 real / 0 expected · `npm run verify:test-temp-clean` **0 泄漏**（新增闸门）·
   `npm run verify:install` 4/4 ok · `probe:pane` **20/20**（39.9s 重跑；含 `env tab reclaimed` 与
   `no leftover sigma tabs` 两项，前者钉保留期回收、后者钉孤儿 tab 清扫在真 herdr 下成立）。
-  `probe:blocked` 23/23 · `probe:stalled` 7/7 为**旧锚定值，已不可信**：孤儿 tab 回收把 cleanup warning
-  写进了 `TaskManager` 的 `onProgress`/`currentPhase` 通道（`task-manager.ts:1282-1305`），而 blocked
-  的 `observeBlocked` 与 stalled 的活动计时共用同一入口——下次动到这两条通路前必须先重跑。
+  `probe:stalled` **7/7**（63.5s）· `probe:blocked` **23/23**（134.6s）——两者本轮已重跑：它们与 tab
+  回收共用 `onProgress`/`currentPhase` 入口（`task-manager.ts:1282-1305`），所以旧锚定值一度在本行
+  被标为不可信，现在用实测重新锁定。两项取证：stalled 在 24s 置位、孩子**未被杀**并在 62s 自行
+  完成；blocked 期间 herdr 抢跑了两次 `done`（`statuses=["idle","working","done"]`）而任务仍存活到
+  131s——这正是 `PI_SIGMA_DONE_GRACE_MS` 存在的理由，又一条现场证据。
 
 **接手后前三个动作**
 1. `/reload`——磁盘 HEAD 含 H5 子侧桥接、V13 `done` 宽限、librarian 收窄边界，**以及本轮的孩子
