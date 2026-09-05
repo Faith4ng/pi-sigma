@@ -4,17 +4,18 @@
 你能看、能插话、能续跑；结果以折叠卡回到父会话；孩子卡在"等真人"时会主动提醒你。
 
 - 待办、实测约束、已知风险：[TODO.md](./TODO.md)（**设计文档已删**，一切以代码与 TODO 为准）
-- Runtime 源码：[`runtime/`](./runtime/) ｜ 入口源码：[`bootstrap/pi-sigma.ts`](./bootstrap/pi-sigma.ts)
-- 生效位置：`~/.pi/agent/extensions/pi-sigma-runtime`（指向本仓库 `runtime/` 的 symlink）
+- Runtime 源码：[`runtime/`](./runtime/) ｜ 扩展入口：[`runtime/main.ts`](./runtime/main.ts)（default export 即扩展工厂）
+- 生效位置：以 **path source 包**登记在 `~/.pi/agent/settings.json` 的 `packages`（`../../Projects/pi-sigma`）
 
 ## 30 秒上手
 
 ```bash
-npm run install:runtime     # 把 runtime/ 以 symlink 接入 ~/.pi/agent/extensions
-npm test                    # 207 项单测 + typecheck，不调模型
+npm run install             # = pi install . 把本仓库登记进 settings.json 的 packages
+npm run verify:install      # 校验登记生效且无旧部署残留
+npm test                    # 227 项单测 + typecheck，不调模型
 ```
 
-然后在当前 pi 会话里执行 `/reload`（改 `runtime/` 只需 `/reload`；改入口要重跑安装）。
+然后在当前 pi 会话里执行 `/reload`（改 `runtime/` 任何文件都只需 `/reload`，入口也在其中）。
 验证它真的活着：`npm run probe:pane`（**会真调模型**，约 1 分钟，20 项检查）。
 
 ## 你会用到的工具与命令
@@ -141,14 +142,19 @@ supervisor 是终止信号——那等于"你刚答完话，任务就被判死"�
 
 ## 部署形态（有意为之，别踩）
 
-`npm run install:runtime` 把本仓库 `runtime/` 以 **symlink** 接入
-`~/.pi/agent/extensions/pi-sigma-runtime`；入口 `pi-sigma.ts` 是 `bootstrap/pi-sigma.ts` 的**副本**
-（`cp` + `cmp` 校验）。因此：
+本仓库是一个 **pi package**（`package.json` 的 `pi.extensions` 声明入口为 `./runtime/main.ts`），
+通过 `pi install .` 以**本地路径**登记进 user settings。pi 对 path source **直接引用磁盘目录、不复制、
+不代装依赖、`pi update` 自动跳过**，因此：
 
-- 改 `runtime/` → `/reload` 即生效
-- 改入口 → 必须改仓库源并重跑安装
-- **移动或重命名本仓库会断链** → 在新位置重跑 `npm run install:runtime`
-- 安装器不删已有 runtime；若目标不是正确的 symlink，会先移到 `/tmp` 备份
+- 改 `runtime/`（含入口）→ `/reload` 即生效，无需重跑安装
+- **移动或重命名本仓库** → 重跑 `npm run install`（settings 里存的是相对 `~/.pi/agent` 的路径）
+- `~/.pi/agent/extensions/` 下**不应**再有 `pi-sigma.ts` 或 `pi-sigma-runtime`：pi 按 canonical path
+  去重，散文件副本与包入口是两个不同路径，会**双载并因工具名冲突报错**（实测过）。
+  `npm run verify:install` 就是钉这一条
+- 依赖自理：本扩展运行时只 import `node:*` 与 pi 自带的 `@earendil-works/*`，无第三方依赖
+
+> 旧部署（runtime symlink + bootstrap copy）已于本次迁移退役：`scripts/link-runtime.sh`、
+> `scripts/verify-runtime-link.sh`、`bootstrap/pi-sigma.ts` 均不再需要。
 
 ## 验证
 
@@ -156,7 +162,7 @@ supervisor 是终止信号——那等于"你刚答完话，任务就被判死"�
 
 ```bash
 npm test                          # typecheck + 单测
-npm run verify:runtime            # 部署链路校验（symlink / 入口一致性）
+npm run verify:install            # 安装态校验（packages 登记 + 入口存在 + 无旧残留）
 ```
 
 调真模型、真开 pane（会花用量，逐条按需跑）：

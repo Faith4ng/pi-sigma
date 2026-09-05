@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { capOutput, isWorkspaceScript, validateExecRequest } from "../runtime/child/exec-policy.ts";
 
-const cwd = "/home/oyxl/Projects/pi-sigma-enhancements";
+const cwd = "/home/oyxl/Projects/pi-sigma";
 const ctx = { cwd };
 const allow = (...command: string[]) => {
   const decision = validateExecRequest(command, ctx);

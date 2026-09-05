@@ -1,7 +1,12 @@
 {
-  "name": "pi-sigma-enhancements",
+  "name": "pi-sigma",
   "private": true,
   "type": "module",
+  "pi": {
+    "extensions": [
+      "./runtime/main.ts"
+    ]
+  },
   "scripts": {
     "test": "bash scripts/typecheck.sh && node --test --test-concurrency=1 test/*.test.ts",
     "probe:herdr": "node scripts/probe-herdr.ts",
@@ -10,8 +15,8 @@
     "probe:agent-state": "node scripts/probe-agent-state.ts",
     "probe:blocked": "node scripts/probe-blocked.ts",
     "probe:herdr:plumb": "node scripts/probe-herdr.ts --no-prompt",
-    "install:runtime": "bash scripts/link-runtime.sh",
-    "verify:runtime": "bash scripts/verify-runtime-link.sh",
+    "install": "pi install .",
+    "verify:install": "bash scripts/check-install.sh",
     "typecheck": "bash scripts/typecheck.sh",
     "link-pi-types": "bash scripts/link-pi-types.sh",
     "verify:pane:resume": "node scripts/verify-pane-resume.ts",
