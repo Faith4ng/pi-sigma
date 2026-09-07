@@ -12,7 +12,7 @@
 ```bash
 npm run install             # = pi install . 把本仓库登记进 settings.json 的 packages
 npm run verify:install      # 校验登记生效且无旧部署残留
-npm test                    # 227 项单测 + typecheck，不调模型
+npm test                    # 255 项单测 + typecheck，不调模型
 ```
 
 然后在当前 pi 会话里执行 `/reload`（改 `runtime/` 任何文件都只需 `/reload`，入口也在其中）。
@@ -56,8 +56,8 @@ profile 只能从这个集合里挑（`KNOWN_TOOLS`，`runtime/role-profile.ts:6
 
 #### 孩子的默认模型：`model:` 钉住
 
-frontmatter 还可以写一个可选的 `model:`，表示**这个角色的默认模型**（三个档案当前都钉在
-`opencode-go/omen-alpha`，即 Omen Alpha）。派发时的优先级：
+frontmatter 还可以写一个可选的 `model:`，表示**这个角色的默认模型**（当前 `explorer`/`librarian` 钉在
+`opencode-go/omen-alpha`，`fixer` 钉在 `openai-codex/gpt-5.6-sol`——只读任务用轻模型、改代码用强模型）。派发时的优先级：
 
 ```
 显式 model 参数  >  角色档案 model:  >  继承父会话模型
@@ -182,6 +182,12 @@ npm run probe:agent-state         # 孩子状态上报（herdr lamp）
 npm run verify:pane:resume        # resume 续跑同一 transcript，恰好一次投递
 npm run verify:pane:manager       # TaskManager 驱动 pane：duplicate guard、lamp、父子链接
 ```
+
+## 代码仓库与备份
+
+私有远端：[`Faith4ng/pi-sigma`](https://github.com/Faith4ng/pi-sigma)（GitHub，**private**；仓库与本地目录同名）。
+每个里程碑 `git push origin --all && git push origin --tags`；更细的备份口径、远端/本地对照方法见
+TODO.md「备份」节，**未推送量的正确算法以那里为准**（对着各自远端的对应分支算，别拿 main 当基准）。
 
 ## 借鉴来源
 

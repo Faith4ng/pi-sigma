@@ -13,7 +13,7 @@
   （`git rev-list --count origin/feat/phase-2-interaction-revive..HEAD`）——差点把 44 当成
   “44 笔没备份”，实际只有 2。tag 同理：`git ls-remote --tags` 对 annotated tag 每个出两行，
   数出来翻倍属正常。
-- 一级备份 = 私有远端 `origin`（`https://github.com/Faith4ng/pi-sigma-enhancements`）：每个里程碑
+- 一级备份 = 私有远端 `origin`（`https://github.com/Faith4ng/pi-sigma`）：每个里程碑
   `git push origin --all && git push origin --tags`；`~/backups/*.bundle` 只是同盘双保险，不算离盘
 - 部署（细节见 §部署）：本仓库以 **pi path source 包**安装（`~/.pi/agent/settings.json` →
   `packages: ["../../Projects/pi-sigma"]`），入口 `runtime/main.ts`；pi 直接引用仓库目录、不复制。
@@ -368,7 +368,7 @@ herdr 会在**孩子还在产出**时插一个 `done`（`npm run probe:blocked` 
 
 ## 备份（已离盘：远端 = 私有 GitHub 仓库）
 
-`origin = https://github.com/Faith4ng/pi-sigma-enhancements`（**private**）。已用真克隆验收：
+`origin = https://github.com/Faith4ng/pi-sigma`（**private**）。已用真克隆验收：
 `git clone` 后 `origin/main..origin/feat/phase-2-interaction-revive` = 37 commit、tip 与本地一致、
 `git fsck` 无错、远端副本里 `runtime/child/blocked-bridge.ts` 等 H5 新文件存在、5 个 tag 到位。
 
