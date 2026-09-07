@@ -26,6 +26,7 @@ import {
   resolveAuthorizedRoots,
   resolveDefaultAccessRoot,
   resolveWorkspaceRoot,
+  safeTempRoot,
   WorkspacePolicyError,
 } from "./path-policy.ts";
 import { openSessionPicker } from "./picker.ts";
@@ -969,16 +970,26 @@ async function authorizeChildPaths(
   accessKind: "read" | "read/write",
 ): Promise<string[]> {
   // `/tmp` remains an automatic read root for compatibility, but it is no
-  // longer an automatic write root. A fixer requesting a path below `/tmp`
-  // therefore still needs visible authorization.
+  // longer an automatic write root. A fixer's transient files belong in its
+  // per-task scratch directory (auto-created under /tmp/pi-sigma/), and any
+  // other location below /tmp must be granted as a *concrete subdirectory*.
+  // A bare top-level request is therefore refused up front with actionable
+  // guidance, rather than offered a confirm dialog whose grant would then
+  // fail in `resolveAuthorizedRoots`.
   const automaticRoots = accessKind === "read/write" ? [workspaceRoot] : automaticReadRoots(workspaceRoot);
   const home = canonicalExistingAncestor(homedir());
+  const temp = safeTempRoot();
   for (const raw of requestedPaths) {
     const target = canonicalExistingAncestor(resolve(ctx.cwd, raw));
     if (target === home) {
       throw new WorkspacePolicyError(`${accessKind} directly to ~ is forbidden: ${raw}`);
     }
     if (automaticRoots.some((root) => isWithin(root, target))) continue;
+    if (accessKind === "read/write" && target === temp) {
+      throw new WorkspacePolicyError(
+        `${accessKind} directly to the system temp top level is not granted: ${raw}; grant a concrete subdirectory under it (e.g. ${resolve(temp, "<name>")}/) instead — the task's automatic per-task scratch (${resolve(temp, "pi-sigma", "<taskId>")}/) is the writable temp location`,
+      );
+    }
     if (!ctx.hasUI) throw new WorkspacePolicyError(`visible authorization is required for child ${accessKind} path: ${raw}`);
     const granted = await ctx.ui.confirm(
       "Authorize Pi Sigma child path?",

@@ -93,7 +93,7 @@ export function makeChildPrompt(
     ? `\nPrivate task scratch root:\n- ${scratchRoot}\nOther Pi Sigma task scratch roots are not readable.`
     : "";
   const safety = role === "fixer"
-    ? `\nAuthorized write roots:\n${allowedWriteRoots.map((root) => `- ${root}`).join("\n") || "- none (all writes will be blocked)"}`
+    ? `\nAuthorized write roots:\n${allowedWriteRoots.map((root) => `- ${root}`).join("\n") || "- none (all writes will be blocked)"}\nThe system temp top level (e.g. /tmp/notes.txt) is NOT writable; write transient files under your private scratch root listed above, or ask the parent to authorize a concrete subdirectory under /tmp.`
     : "";
   return [
     readSafety.trimStart(),

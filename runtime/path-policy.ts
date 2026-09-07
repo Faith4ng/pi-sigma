@@ -184,7 +184,9 @@ function resolveAdditionalRoots(
       throw new WorkspacePolicyError(`${action} directly to ~ is forbidden, even when explicitly authorized: ${raw}`);
     }
     if (action === "writing" && canonical === safeTempRoot()) {
-      throw new WorkspacePolicyError(`writing directly to the system temp root is forbidden; use a per-task scratch root: ${raw}`);
+      throw new WorkspacePolicyError(
+        `writing directly to the system temp root (${safeTempRoot()}) is forbidden; grant a concrete subdirectory under it (e.g. ${join(safeTempRoot(), "<name>")}/) or use the task's automatic private scratch root: ${raw}`,
+      );
     }
     roots.push(canonical);
   }

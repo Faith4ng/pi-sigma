@@ -250,3 +250,75 @@ test("the coherence check never throws out of a diagnostic, and stays conservati
     cleanup(f);
   }
 });
+
+// ─────────────────────────────────── temp write guidance (path-policy "A") ──
+
+test("a write aimed at the system temp top level is blocked with actionable scratch guidance", () => {
+  const f = createFixture();
+  try {
+    const scratch = join(f.root, "scratch");
+    // The target does not exist yet and nothing is written: the guard only
+    // returns a verdict; canonicalization walks up to the existing /tmp.
+    const blocked = guardToolPath(
+      "write",
+      { path: "/tmp/pi-sigma-guard-top-level-notes.txt" },
+      f.workspace,
+      [f.workspace],
+      "write",
+      undefined,
+      scratch,
+    );
+    assert.equal(blocked?.block, true);
+    assert.match(blocked!.reason, /Pi Sigma blocked write/);
+    assert.match(blocked!.reason, /system temp top level/);
+    // The recovery half: where transient files may actually go.
+    assert.match(blocked!.reason, /private scratch directory/);
+    assert.match(blocked!.reason, new RegExp(scratch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.match(blocked!.reason, /concrete subdirectory/);
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("a write under the granted scratch root is allowed even inside the temp root", () => {
+  const f = createFixture();
+  try {
+    const scratch = join(f.root, "scratch");
+    // Authorized write roots are the workspace plus the task scratch; a path
+    // below the scratch root is exactly what the guidance points at.
+    const verdict = guardToolPath(
+      "write",
+      { path: join(scratch, "notes.txt") },
+      f.workspace,
+      [f.workspace, scratch],
+      "write",
+      undefined,
+      scratch,
+    );
+    assert.equal(verdict, undefined);
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("a write into another task's private scratch namespace names the boundary", () => {
+  const f = createFixture();
+  try {
+    const scratch = join(f.root, "scratch");
+    const sibling = join(dirname(scratch), "other-task", "notes.txt");
+    const blocked = guardToolPath(
+      "write",
+      { path: sibling },
+      f.workspace,
+      [f.workspace, scratch],
+      "write",
+      undefined,
+      scratch,
+    );
+    assert.equal(blocked?.block, true);
+    assert.match(blocked!.reason, /another task's private scratch directory is not writable/);
+    assert.match(blocked!.reason, /system temp top level/);
+  } finally {
+    cleanup(f);
+  }
+});

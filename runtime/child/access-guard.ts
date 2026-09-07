@@ -132,10 +132,49 @@ export function guardToolPath(
     }
     return undefined;
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
+    let reason = error instanceof Error ? error.message : String(error);
+    if (action === "write") {
+      reason = appendTempWriteGuidance(reason, rawPath, cwd, scratchRoot);
+    }
     notify?.(reason, "warning");
     return { block: true, reason: `Pi Sigma blocked ${toolName}: ${reason}` };
   }
+}
+
+/**
+ * A blocked *write* whose target lives under the system temp root gets an
+ * actionable note instead of a bare `matched root: none`. The temp top level
+ * is deliberately not an automatic write root; a child that aimed at `/tmp`
+ * needs to know where transient files may actually go before it can recover
+ * on its own (this is what "A" of the /tmp write-root decision shipped).
+ *
+ * Pure message shaping: verdicts come from `assertPathAllowed` and are never
+ * changed here.
+ */
+export function appendTempWriteGuidance(
+  reason: string,
+  rawPath: string,
+  cwd: string,
+  scratchRoot: string | undefined,
+): string {
+  let target: string;
+  let temp: string;
+  try {
+    target = canonicalExistingAncestor(resolve(cwd, rawPath));
+    temp = safeTempRoot();
+  } catch {
+    return reason;
+  }
+  if (!isWithin(temp, target)) return reason;
+  const notes: string[] = [];
+  if (scratchRoot && isWithin(dirname(scratchRoot), target) && !isWithin(scratchRoot, target)) {
+    notes.push("another task's private scratch directory is not writable");
+  }
+  notes.push(scratchRoot
+    ? `the system temp top level (${temp}) is not directly writable; transient files belong in this task's private scratch directory ${scratchRoot}`
+    : `the system temp top level (${temp}) is not directly writable; transient files need a scratch root granted by the parent session`);
+  notes.push("any other location under the temp root must be granted as a concrete subdirectory (e.g. /tmp/<name>/) via the parent's authorizedPaths");
+  return `${reason}; ${notes.join("; ")}`;
 }
 
 function inspectHardLink(pathValue: string): { inode: string; device: string; linkCount: number } | undefined {
