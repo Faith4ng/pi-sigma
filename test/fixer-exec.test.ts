@@ -30,15 +30,23 @@ test("verification verbs the fixer actually needs are allowed", () => {
   assert.deepEqual([...allow("herdr", "tab", "list", "--workspace", "wA")], ["herdr", "tab", "list", "--workspace", "wA"]);
   assert.deepEqual([...allow("herdr", "pane", "read", "--pane", "wA:p1")], ["herdr", "pane", "read", "--pane", "wA:p1"]);
   assert.deepEqual([...allow("herdr", "tab", "close", "wA:t9")], ["herdr", "tab", "close", "wA:t9"]);
+  // P1 widening (2026-09): workspace-defined scripts and pure-read queries.
+  assert.deepEqual([...allow("npm", "run", "build")], ["npm", "run", "build"]);
+  assert.deepEqual([...allow("node", "src/gen.ts")], ["node", "src/gen.ts"]);
+  assert.deepEqual([...allow("git", "diff", "--check")], ["git", "diff", "--check"]);
+  assert.deepEqual([...allow("git", "diff", "--cached", "--stat")], ["git", "diff", "--cached", "--stat"]);
+  assert.deepEqual([...allow("pkg-config", "--modversion", "qt6")], ["pkg-config", "--modversion", "qt6"]);
+  assert.deepEqual([...allow("shellcheck", "scripts/x.sh")], ["shellcheck", "scripts/x.sh"]);
 });
 
-test("package installation and arbitrary scripts are denied", () => {
+test("package installation stays denied; npm run needs a real script name", () => {
   assert.match(deny(["npm", "install", "left-pad"]), /not allowed/);
-  assert.match(deny(["npm", "run", "prepare"]), /test\/probe:.*verify:/s);
+  assert.match(deny(["npm", "run"]), /needs a script name/);
+  assert.match(deny(["npm", "run", "--foo"]), /script name/);
   assert.match(deny(["npm", "--prefix", "/etc", "test"]), /global flags/);
   assert.match(deny(["node", "-e", "process.exit(1)"]), /shell in disguise/);
   assert.match(deny(["node", "/etc/passwd.ts"]), /only run scripts under/);
-  assert.match(deny(["node", "scripts/../runtime/main.ts"]), /only run scripts under/);
+  assert.match(deny(["node", "scripts/../../../outside/x.ts"]), /only run scripts under/);
   assert.match(deny(["node", "notes.txt"]), /\.ts\/\.js/);
 });
 
@@ -98,12 +106,16 @@ test("idle-run is transparent to the policy, not a hole in it", () => {
   assert.equal(validateExecRequest(["/tmp/../home/oyxl/Tools/scripts/idle-run", "60", "--", "npm", "test"], ctx).ok, true);
 });
 
-test("scripts must live under the workspace scripts root", () => {
+test("node scripts may live anywhere inside the workspace, never outside it", () => {
   assert.equal(isWorkspaceScript("scripts/x.ts", cwd), true);
   assert.equal(isWorkspaceScript(`${cwd}/scripts/nested/x.ts`, cwd), true);
-  assert.equal(isWorkspaceScript(`${cwd}/scripts/../runtime/main.ts`, cwd), false);
+  assert.equal(isWorkspaceScript("src/x.ts", cwd), true); // P1: no more scripts/-only rule
+  assert.equal(isWorkspaceScript(`${cwd}/tools/build.ts`, cwd), true);
+  // `..` is fine while it stays inside the workspace…
+  assert.equal(isWorkspaceScript(`${cwd}/scripts/../runtime/main.ts`, cwd), true);
+  // …and refused the moment it resolves outside.
+  assert.equal(isWorkspaceScript(`${cwd}/scripts/../../../outside/x.ts`, cwd), false);
   assert.equal(isWorkspaceScript("/tmp/elsewhere/x.ts", cwd), false);
-  assert.equal(isWorkspaceScript("src/x.ts", cwd), false);
 });
 
 test("output is capped with the tail preserved (that is where errors live)", () => {

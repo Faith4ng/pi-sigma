@@ -12,6 +12,14 @@
  * The policy below is therefore about *which program* runs and *with which
  * subcommand/flags*, which is where the real authority lies.
  *
+ * The scope rule that keeps the allowlist honest (P1 widening, 2026-09): a
+ * fixer's *write* root is the whole workspace, so executable scope may match —
+ * any script the workspace itself defines (`package.json`, `tools/`, …) is
+ * inside the tree a fixer can already edit, and pure-read system queries
+ * (git check flags, `pkg-config`, `shellcheck`) have no write side effect at
+ * all. What stays excluded is anything that moves state outside that tree:
+ * git writes, installs, arbitrary interpreters.
+ *
  * Deliberate exclusions, each for a measured reason:
  *   - `git` write operations: a child must never move the repository state the
  *     parent is reasoning about (commits stay a human decision).
@@ -32,11 +40,18 @@ export interface ExecDecision {
 }
 
 export interface ExecPolicyContext {
-  /** The child's workspace; `node` scripts must live under `<cwd>/scripts`. */
+  /** The child's workspace — the write root; any script inside it may run. */
   readonly cwd: string;
 }
 
-const ALLOWED_PROGRAMS = new Set(["npm", "node", "git", "herdr"]);
+/**
+ * Programs a fixer may invoke. The original D19 verbs are `npm`/`node`/`git`/
+ * `herdr`; `pkg-config` and `shellcheck` joined as pure-read query/lint tools
+ * (no write side effects) after measured demand from C++/script repos (P1
+ * widening, 2026-09). A program added here still needs a `case` below — the
+ * `default` branch denies loudly instead of guessing.
+ */
+const ALLOWED_PROGRAMS = new Set(["npm", "node", "git", "pkg-config", "shellcheck", "herdr"]);
 
 /** Flags that turn a read-only git invocation into an arbitrary writer. */
 const GIT_FORBIDDEN_FLAGS = new Set([
@@ -65,6 +80,7 @@ const GIT_READ_ONLY_SUBCOMMANDS = new Set([
   "shortlog",
 ]);
 
+/** Read-only display/check flags allowed on top of the read-only subcommands. */
 const GIT_SAFE_FLAGS = new Set([
   "--short",
   "--porcelain",
@@ -77,10 +93,16 @@ const GIT_SAFE_FLAGS = new Set([
   "-1",
   "--patch",
   "--unified=3",
+  // Check/plumbing view flags (P1 widening, 2026-09): still purely read-only.
+  // `--unified` (bare) is here so `--unified=<n>` survives the `=` split below.
+  "--check",
+  "--cached",
+  "--exit-code",
+  "--ignored",
+  "--numstat",
+  "--summary",
+  "--unified",
 ]);
-
-/** `npm test` / `npm run probe:pane` only — never an arbitrary lifecycle hook. */
-const NPM_SCRIPT_PATTERN = /^(test|probe:.+|verify:.+)$/;
 
 /** herdr reads and child-tab cleanup; never focus, never a nested agent. */
 const HERDR_READ_ONLY = new Set([
@@ -116,13 +138,21 @@ function hasFlag(args: readonly string[]): boolean {
   return args.some((arg) => arg.startsWith("-"));
 }
 
-/** `node` may only run a script that lives in `<cwd>/scripts`. */
+/**
+ * `node` may run any script *inside the workspace* — the old `<cwd>/scripts`
+ * rule was a naming convention, not a boundary, and it stranded repos whose
+ * helpers live at the root or under `tools/`. What actually bounds execution
+ * is the write root: a fixer can edit any workspace file, so it may execute
+ * any workspace script (executable scope ≤ writable scope, P1 widening). The
+ * comparison stays on the *resolved* path, so `..` cannot dress an outside
+ * file up as local.
+ */
 export function isWorkspaceScript(scriptPath: string, cwd: string): boolean {
   // Always resolve: an *absolute* path with `..` segments otherwise slips past
-  // the prefix test (`<cwd>/scripts/../runtime/main.ts` starts with `<cwd>/scripts/`).
+  // the prefix test (`<cwd>/scripts/../../outside.ts` starts with `<cwd>/`).
   const absolute = resolve(isAbsolute(scriptPath) ? scriptPath : resolve(cwd, scriptPath));
-  // Compare resolved paths so `../` tricks cannot escape the scripts root.
-  return absolute === resolve(cwd, "scripts") || absolute.startsWith(resolve(cwd, "scripts") + sep);
+  const root = resolve(cwd);
+  return absolute === root || absolute.startsWith(root + sep);
 }
 
 function checkNpm(args: readonly string[]): ExecDecision {
@@ -135,10 +165,14 @@ function checkNpm(args: readonly string[]): ExecDecision {
     return allow(["npm", "test", ...rest]);
   }
   if (verb === "run") {
+    // Any script name declared in package.json is fine: the manifest lives in
+    // the workspace a fixer may already edit, so running its scripts adds no
+    // authority (P1 widening; `npm run` does not trigger lifecycle hooks).
+    // Still no flags in the script-name position — `npm run --flag` would be
+    // ambiguous npm parsing, and a missing name is a shape error, not a run.
     const script = rest[0];
-    if (!script || !NPM_SCRIPT_PATTERN.test(script)) {
-      return deny(`npm run only accepts test/probe:*/verify:* scripts, got "${script ?? ""}"`, "npm");
-    }
+    if (!script) return deny("npm run needs a script name from package.json", "npm");
+    if (script.startsWith("-")) return deny(`npm run expects a script name, not "${script}"`, "npm");
     if (rest.length > 1 && rest[1] !== "--") return deny("npm run accepts only `-- <args>`", "npm");
     return allow(["npm", "run", script, ...rest.slice(1)]);
   }
@@ -169,7 +203,7 @@ function checkNode(args: readonly string[], cwd: string): ExecDecision {
   const script = args[0];
   if (!/\.(ts|mts|cts|js|mjs|cjs)$/.test(script)) return deny("node scripts must be .ts/.js", "node");
   if (!isWorkspaceScript(script, cwd)) {
-    return deny(`node may only run scripts under ${cwd}/scripts`, "node");
+    return deny(`node may only run scripts under the workspace (${resolve(cwd)})`, "node");
   }
   if (FORBIDDEN_ARG_PATTERN.test(script)) return deny("nul byte in argument", "node");
   return allow(["node", script, ...args.slice(1)]);
@@ -259,7 +293,7 @@ export function validateExecRequest(
   if (isIdleRun(program)) return checkIdleRun(args, context);
   if (!ALLOWED_PROGRAMS.has(program)) {
     return deny(
-      `"${program}" is not allowed. Allowed: npm (test/probe/verify scripts), node (scripts/*.ts), git (read-only), herdr (read + child-tab cleanup).`,
+      `"${program}" is not allowed. Allowed: npm (test | run any package.json script), node (workspace .ts/.js), git (read-only), pkg-config/shellcheck (read-only), herdr (read + child-tab cleanup).`,
       program,
     );
   }
@@ -272,6 +306,12 @@ export function validateExecRequest(
       return checkNode(args, context.cwd);
     case "herdr":
       return checkHerdr(args);
+    case "pkg-config":
+    case "shellcheck":
+      // Pure-read query/lint tools: no write side effect, and argv is already
+      // bounded by the shared checks (≤32 args, no NUL, no shell). Nothing
+      // further to police — a pkg-config query cannot move state.
+      return allow(command);
     default:
       return deny("unreachable program", program);
   }

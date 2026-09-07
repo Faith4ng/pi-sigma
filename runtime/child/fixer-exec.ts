@@ -22,7 +22,7 @@ const parameters = Type.Object({
     minItems: 1,
     maxItems: 32,
     description:
-      'argv array, never a shell string. Allowed programs: ["npm","test"], ["npm","run",<probe:*|verify:*>], ["node","scripts/<file>.ts"], read-only git (status/diff/log/show/…), herdr reads (tab list, pane read, agent list, …) and ["herdr","tab","close",<id>]',
+      'argv array, never a shell string. Allowed programs: ["npm","test"], ["npm","run",<any package.json script>], ["node",<workspace .ts/.js, no flags>], read-only git (status/diff/log/show/… incl. --check/--cached), ["pkg-config",…] and ["shellcheck",…] (read-only), herdr reads (tab list, pane read, agent list, …) and ["herdr","tab","close",<id>]',
   }),
   timeoutSeconds: Type.Optional(Type.Number({ description: `Wall limit, default ${DEFAULT_TIMEOUT_SECONDS}s, max ${MAX_TIMEOUT_SECONDS}s` })),
 });
