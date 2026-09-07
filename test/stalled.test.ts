@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tempDir, test } from "./temp-dir.ts";
 import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
 import {
+  DEFAULT_FIXER_STALLED_THRESHOLD_MS,
   DEFAULT_STALLED_THRESHOLD_MS,
   STALLED_THRESHOLD_MS,
   TaskManager,
@@ -11,12 +12,14 @@ import {
   stalledForSeconds,
   stalledPhase,
   stalledThresholdMs,
+  stalledThresholdMsFor,
 } from "../runtime/task-manager.ts";
 import { TASK_STATUSES } from "../runtime/types.ts";
 import type {
   ChildRunOptions,
   ChildRunResult,
   PersistedState,
+  SigmaRole,
   TaskRecord,
   TaskResult,
 } from "../runtime/types.ts";
@@ -96,6 +99,8 @@ function createHarness(
   options: {
     stalledThresholdMs?: number;
     stalledTickMs?: number;
+    /** When set, do NOT inject a manager-level budget — exercise the per-role default. */
+    useRoleBudget?: boolean;
     isChildAlive?: (task: TaskRecord) => boolean | undefined;
     runChild?: (options: ChildRunOptions, control: ChildControl) => Promise<ChildRunResult>;
   } = {},
@@ -159,7 +164,8 @@ function createHarness(
       store: store as never,
       // The production budget unless a test asks for something else; the number
       // itself and its env override are pinned in their own test below.
-      stalledThresholdMs: options.stalledThresholdMs ?? DEFAULT_STALLED_THRESHOLD_MS,
+      // `useRoleBudget` drops the injection so the per-role default is what runs.
+      stalledThresholdMs: options.useRoleBudget ? undefined : (options.stalledThresholdMs ?? DEFAULT_STALLED_THRESHOLD_MS),
       stalledTickMs: options.stalledTickMs,
       isChildAlive: options.isChildAlive,
       runChild: (childOptions) => runChild(childOptions, control),
@@ -182,9 +188,9 @@ function createHarness(
   return harness;
 }
 
-function request(harness: Harness, task = "Check whether the stalled marker holds up") {
+function request(harness: Harness, task = "Check whether the stalled marker holds up", role: SigmaRole = "explorer") {
   return {
-    role: "explorer" as const,
+    role,
     task,
     workspaceRoot: harness.workspace,
     authorizedPaths: [],
@@ -784,5 +790,54 @@ test("a reloaded manager supervises a live child it did not start", async () => 
     assert.equal(manager.board(Date.now() + 5_000).active.filter((entry) => entry.stalled).length, 2);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("fixer has its own 5m stall budget, independent of the global one", () => {
+  assert.equal(DEFAULT_FIXER_STALLED_THRESHOLD_MS, 300_000);
+  assert.equal(stalledThresholdMsFor("fixer", {}), 300_000);
+  assert.equal(stalledThresholdMsFor("explorer", {}), DEFAULT_STALLED_THRESHOLD_MS);
+  assert.equal(stalledThresholdMsFor("librarian", { PI_SIGMA_STALLED_MS: "45000" }), 45_000);
+  assert.equal(stalledThresholdMsFor("fixer", { PI_SIGMA_STALLED_MS_FIXER: "45000" }), 45_000);
+  // The global env must not silently shrink (or grow) the fixer budget.
+  assert.equal(stalledThresholdMsFor("fixer", { PI_SIGMA_STALLED_MS: "45000" }), 300_000);
+  assert.equal(stalledThresholdMsFor("fixer", { PI_SIGMA_STALLED_MS_FIXER: "0" }), 300_000);
+  assert.equal(stalledThresholdMsFor("fixer", { PI_SIGMA_STALLED_MS_FIXER: "soon" }), 300_000);
+});
+
+test("a fixer child is stalled against its own budget when the manager does not inject one", async () => {
+  const saved = {
+    fixer: process.env.PI_SIGMA_STALLED_MS_FIXER,
+    global: process.env.PI_SIGMA_STALLED_MS,
+  };
+  process.env.PI_SIGMA_STALLED_MS_FIXER = "2000";
+  delete process.env.PI_SIGMA_STALLED_MS;
+  let harness: ReturnType<typeof createHarness> | undefined;
+  try {
+    harness = createHarness({ useRoleBudget: true });
+    const spawned = harness.manager.spawn(request(harness, "fixer budget check", "fixer"), {});
+    const child = await harness.entered();
+    child.onStarted?.(process.pid, undefined);
+    const task = harness.manager.get(spawned.task.taskId)!;
+    const activityAt = Date.now();
+    harness.progress(child, "child working", activityAt);
+    // Under the fixer budget (1.5s of a 2s override): still a working child.
+    harness.manager.refreshStalled(activityAt + 1_500);
+    assert.equal(task.stalled, false, "quiet but under the fixer budget");
+    // Past it: marker raised with the fixer threshold recorded.
+    const stalledAt = activityAt + 2_500;
+    harness.manager.refreshStalled(stalledAt);
+    assert.equal(task.stalled, true);
+    assert.equal(task.stalledThresholdSeconds, 2);
+    assert.equal(task.stalledSinceAt, new Date(activityAt).toISOString());
+    assert.match(task.currentPhase ?? "", /no activity for 3s \(idle threshold 2s/);
+    assert.deepEqual(harness.reports, [{ taskId: task.taskId, idleSeconds: 3, thresholdSeconds: 2 }]);
+  } finally {
+    if (saved.fixer === undefined) delete process.env.PI_SIGMA_STALLED_MS_FIXER;
+    else process.env.PI_SIGMA_STALLED_MS_FIXER = saved.fixer;
+    if (saved.global === undefined) delete process.env.PI_SIGMA_STALLED_MS;
+    else process.env.PI_SIGMA_STALLED_MS = saved.global;
+    harness?.finishChild();
+    if (harness) cleanup(harness);
   }
 });

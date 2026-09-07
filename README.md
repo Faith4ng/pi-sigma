@@ -121,7 +121,8 @@ supervisor 是终止信号——那等于"你刚答完话，任务就被判死"�
 |---|---|---|
 | `PI_SIGMA_CARD_LINES` | `5`（限 1-20） | 折叠结果卡显示几行报告；展开态（ctrl+o）始终给完整报告 |
 | `PI_SIGMA_DONE_GRACE_MS` | `30000` | herdr 在孩子还在产出时插 `done` 的宽限期；`0` 退回旧行为（当场判 `missing_report`） |
-| `PI_SIGMA_STALLED_MS` | `180000` | 多久无活动算 stalled（**只报不杀**） |
+| `PI_SIGMA_STALLED_MS` | `180000` | 非 fixer 角色多久无活动算 stalled（**只报不杀**） |
+| `PI_SIGMA_STALLED_MS_FIXER` | `300000` | fixer 单独的无活动阈值：它的合法静默含长 `run` 与多文件编辑空档，默认 5 分钟（实测 09e92d3a 静默 3m03s 仍健康完成） |
 | `PI_SIGMA_STALLED_TICK_MS` | `5000` | stalled 巡检节拍 |
 | `PI_SIGMA_STALLED_PUSH` | 开 | `=0` 完全关闭 stalled 推送（标记仍留在板上） |
 | `PI_SIGMA_STALLED_PUSH_LIMIT` | `2` | 同一次 silence 最多推送几次 |

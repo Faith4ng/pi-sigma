@@ -56,8 +56,21 @@ import { DEFAULT_REUSE_CONFIG, MAX_ACTIVE_CHILDREN, MAX_ATTEMPTS, MAX_REVIVES } 
  * with margin, and far below the 1800s default wall clock (the spawn path has
  * no schema maximum) — which is the failure this marker exists to surface
  * early. Override with `PI_SIGMA_STALLED_MS`.
+ *
+ * Fixer gets its own longer budget below: a fixer's legitimate quiet period
+ * also covers one long `run` verification and multi-file edit silences, and
+ * 3m produced a measured false positive (09e92d3a sat 3m03s quiet and still
+ * completed healthy).
  */
 export const DEFAULT_STALLED_THRESHOLD_MS = 180_000;
+
+/**
+ * F1 role budget for fixer: see the note above the 3m constant. A fixer task
+ * must be quiet for 5m before it is reported stalled — still far below the
+ * 1800s default wall clock, so the early-warning property survives.
+ * Override with `PI_SIGMA_STALLED_MS_FIXER`.
+ */
+export const DEFAULT_FIXER_STALLED_THRESHOLD_MS = 300_000;
 
 /** Parse a positive-milliseconds env override, falling back on garbage. */
 function positiveMs(value: string | undefined, fallback: number): number {
@@ -69,6 +82,19 @@ function positiveMs(value: string | undefined, fallback: number): number {
 /** The configured budget, resolved against `env` (exported so the rule itself is testable). */
 export function stalledThresholdMs(env: NodeJS.ProcessEnv = process.env): number {
   return positiveMs(env.PI_SIGMA_STALLED_MS, DEFAULT_STALLED_THRESHOLD_MS);
+}
+
+/**
+ * The no-activity budget for one role. Fixer defaults to 5m
+ * (`PI_SIGMA_STALLED_MS_FIXER`, independent of the global env — a global
+ * override must not silently shrink a budget tuned for fixer's longer
+ * legitimate silences); every other role keeps the global 3m
+ * (`PI_SIGMA_STALLED_MS`).
+ */
+export function stalledThresholdMsFor(role: SigmaRole, env: NodeJS.ProcessEnv = process.env): number {
+  return role === "fixer"
+    ? positiveMs(env.PI_SIGMA_STALLED_MS_FIXER, DEFAULT_FIXER_STALLED_THRESHOLD_MS)
+    : stalledThresholdMs(env);
 }
 
 export const STALLED_THRESHOLD_MS = stalledThresholdMs();
@@ -99,8 +125,10 @@ interface TaskManagerOptions {
   reuse?: ReuseConfig;
   /**
    * F1: no-activity budget (ms) after which a live child is reported stalled.
-   * Defaults to `STALLED_THRESHOLD_MS` (env `PI_SIGMA_STALLED_MS`). Injectable
-   * so the regression test does not have to sleep for three real minutes.
+   * Defaults to the per-role budget (`stalledThresholdMsFor`: fixer 5m, every
+   * other role 3m, each with its own env override). Injectable so the
+   * regression test does not have to sleep for three real minutes — when
+   * injected it wins for every role.
    */
   stalledThresholdMs?: number;
   /**
@@ -397,7 +425,7 @@ export class TaskManager {
    * the data structure instead of a separate counter.
    */
   private observeActivity(task: TaskRecord, now: number): boolean {
-    const thresholdMs = this.stalledBudgetMs();
+    const thresholdMs = this.stalledBudgetMs(task.role);
     const idleMs = now - this.activityAnchorMs(task, now, thresholdMs);
 
     if (idleMs < thresholdMs) {
@@ -475,9 +503,14 @@ export class TaskManager {
     task.phaseBeforeStall = undefined;
   }
 
-  /** The budget in force for this manager (injected in tests, env otherwise). */
-  private stalledBudgetMs(): number {
-    return this.options.stalledThresholdMs ?? STALLED_THRESHOLD_MS;
+  /**
+   * The no-activity budget for one role. An injected `stalledThresholdMs`
+   * (tests) wins for every role; otherwise the per-role default applies —
+   * fixer gets the longer budget because its legitimate silence includes long
+   * `run` commands and multi-file edit gaps.
+   */
+  private stalledBudgetMs(role: SigmaRole): number {
+    return this.options.stalledThresholdMs ?? stalledThresholdMsFor(role);
   }
 
   /**
