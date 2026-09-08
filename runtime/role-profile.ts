@@ -10,7 +10,7 @@
  *   tools:
  *     - read
  *     - grep
- *   model: opencode-go/omen-alpha
+ *   model: opencode-go/deepseek-v4-flash:high
  *   ---
  *
  *   You are Pi Sigma's <role> role.
@@ -22,8 +22,9 @@
  * pin, not a guarantee: `model-default.ts` validates it against the parent
  * registry at every dispatch and falls back to the parent session model when it
  * cannot be honoured. An explicit `model` on the tool call always wins over it.
- * The value must be fully qualified (`provider/id`) because model ids are not
- * unique across providers here.
+ * The value must be fully qualified (`provider/id[:thinking]`) because model
+ * ids are not unique across providers here. The optional suffix is one of
+ * `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.
  *
  * Failure policy (deliberate asymmetry):
  *  - file **missing** → fall back to the built-in tables (`ROLE_TOOLS` /
@@ -54,8 +55,8 @@ export interface RoleProfile {
   /** Role instruction body; replaces the built-in `ROLE_INSTRUCTIONS` entry. */
   instructions: string;
   /**
-   * Optional default child model (`provider/id`) for this role. Absent on the
-   * built-in fallback profile: a missing file must reproduce the pre-H3
+   * Optional default child model (`provider/id[:thinking]`) for this role.
+   * Absent on the built-in fallback profile: a missing file must reproduce the pre-H3
    * behaviour exactly, which is "inherit the parent session model".
    */
   model?: string;
@@ -112,7 +113,7 @@ export function parseRoleProfile(
   // Two keys are supported, `tools` (required) and `model` (optional).
   //   tools: read, grep            (inline, comma-separated)
   //   tools:                       (block list, one `- name` per line)
-  //   model: opencode-go/omen-alpha
+  //   model: opencode-go/deepseek-v4-flash:high
   const tools: string[] = [];
   let model: string | undefined;
   let sawTools = false;
@@ -135,7 +136,7 @@ export function parseRoleProfile(
       }
       if (!splitModelRef(trimmed)) {
         throw new Error(
-          `${origin}: "model" for role "${role}" must be a fully qualified "provider/model" reference, got ${JSON.stringify(trimmed)}`,
+          `${origin}: "model" for role "${role}" must be a fully qualified "provider/model[:thinking]" reference (for example, "opencode-go/deepseek-v4-flash:high"), got ${JSON.stringify(trimmed)}`,
         );
       }
       model = trimmed;

@@ -56,6 +56,9 @@ test("an optional fully qualified model pin parses, and its absence stays undefi
   const slashed = parseRoleProfile("explorer", "---\ntools: read\nmodel: proxy/v1/deepseek\n---\nbody\n", "test:slashed");
   assert.equal(slashed.model, "proxy/v1/deepseek");
 
+  const suffixed = parseRoleProfile("explorer", "---\ntools: read\nmodel: opencode-go/deepseek-v4-flash:high\n---\nbody\n", "test:suffix");
+  assert.equal(suffixed.model, "opencode-go/deepseek-v4-flash:high");
+
   // No pin => "inherit the parent session model", the pre-change behaviour.
   assert.equal(parseRoleProfile("explorer", "---\ntools: read\n---\nbody\n", "test:no-model").model, undefined);
 });
@@ -65,7 +68,8 @@ test("a corrupt profile is refused with the role name and the reason (every shap
     ["no opening frontmatter", "tools: read\n\nbody", /role profile for "explorer" must open with a "---"/],
     ["unclosed frontmatter", "---\ntools: read\n\nbody", /frontmatter for role "explorer" is never closed/],
     ["unknown key", "---\ntheme: dark\ntools: read\n---\nbody", /unknown frontmatter key "theme" for role "explorer"/],
-    ["model without provider", "---\ntools: read\nmodel: sonnet\n---\nbody", /"model" for role "explorer" must be a fully qualified "provider\/model" reference/],
+    ["model without provider", "---\ntools: read\nmodel: sonnet\n---\nbody", /"model" for role "explorer" must be a fully qualified "provider\/model\[:thinking\]" reference/],
+    ["suffixed model without provider", "---\ntools: read\nmodel: deepseek-v4-flash:high\n---\nbody", /fully qualified "provider\/model\[:thinking\]" reference/],
     ["empty model", "---\ntools: read\nmodel:\n---\nbody", /"model" for role "explorer" is empty/],
     ["duplicate model", "---\ntools: read\nmodel: a/b\nmodel: c/d\n---\nbody", /duplicate "model" key for role "explorer"/],
     ["missing tools", "---\n---\nbody", /has no "tools" key/],

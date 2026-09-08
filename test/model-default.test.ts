@@ -4,9 +4,13 @@
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { resolveChildModel, splitModelRef } from "../runtime/model-default.ts";
+import { resolveChildModel, splitModelRef, splitThinkingSuffix } from "../runtime/model-default.ts";
 
-const AVAILABLE = new Set(["opencode-go/omen-alpha", "qwen-token-plan-cn/qwen3.8-flash"]);
+const AVAILABLE = new Set([
+  "opencode-go/omen-alpha",
+  "opencode-go/deepseek-v4-flash",
+  "qwen-token-plan-cn/qwen3.8-flash",
+]);
 const isAvailable = (provider: string, modelId: string) => AVAILABLE.has(`${provider}/${modelId}`);
 const PARENT = "qwen-token-plan-cn/qwen3.8-flash";
 
@@ -19,6 +23,73 @@ test("splitModelRef takes only the first segment as the provider and rejects bar
   for (const bad of ["omen-alpha", "", "   ", "opencode-go/", "opencode-go/", "a b/c", "opencode-go/omen alpha"]) {
     assert.equal(splitModelRef(bad), undefined, `${JSON.stringify(bad)} must not be accepted as a pin`);
   }
+});
+
+test("splitThinkingSuffix recognizes only pi's known thinking levels", () => {
+  for (const level of ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const) {
+    assert.deepEqual(splitThinkingSuffix(`opencode-go/model:${level}`), {
+      base: "opencode-go/model",
+      thinking: level,
+    });
+  }
+  assert.deepEqual(splitThinkingSuffix("opencode-go/model:latest"), { base: "opencode-go/model:latest" });
+  assert.deepEqual(splitThinkingSuffix("opencode-go/model"), { base: "opencode-go/model" });
+  assert.deepEqual(splitThinkingSuffix("opencode-go/model:"), { base: "opencode-go/model:" });
+  assert.deepEqual(splitThinkingSuffix("opencode-go/model:high:extra"), { base: "opencode-go/model:high:extra" });
+  // Deliberate collision trade-off: only pi's seven known suffixes are structural.
+  assert.deepEqual(splitThinkingSuffix("provider/model-id:max"), { base: "provider/model-id", thinking: "max" });
+});
+
+test("a suffixed pin probes its base and forwards the full pi model pattern", () => {
+  const resolved = resolveChildModel({ pinned: "opencode-go/deepseek-v4-flash:high", parent: PARENT, isAvailable });
+  assert.equal(resolved.model, "opencode-go/deepseek-v4-flash:high");
+  assert.equal(resolved.source, "profile");
+  assert.equal(resolved.notice, undefined);
+});
+
+test("a suffixed unavailable pin names the base in its notice", () => {
+  const resolved = resolveChildModel({ pinned: "opencode-go/nope-model:high", parent: PARENT, isAvailable });
+  assert.equal(resolved.model, PARENT);
+  assert.equal(resolved.source, "parent");
+  assert.match(resolved.notice ?? "", /provider "opencode-go" model "nope-model" is not available/);
+  assert.match(resolved.notice ?? "", /Fix the \"model:\" line/);
+});
+
+test("an invalid thinking suffix stays part of the probed model id", () => {
+  const probes: string[] = [];
+  const resolved = resolveChildModel({
+    pinned: "opencode-go/omen-alpha:bogus",
+    parent: PARENT,
+    isAvailable: (provider, modelId) => {
+      probes.push(`${provider}/${modelId}`);
+      return false;
+    },
+  });
+  assert.deepEqual(probes, ["opencode-go/omen-alpha:bogus"]);
+  assert.equal(resolved.model, PARENT);
+  assert.equal(resolved.source, "parent");
+});
+
+test("a bare suffixed id is still not a fully qualified pin", () => {
+  const resolved = resolveChildModel({ pinned: "omen-alpha:high", parent: PARENT, isAvailable });
+  assert.equal(resolved.model, PARENT);
+  assert.equal(resolved.source, "parent");
+  assert.match(resolved.notice ?? "", /fully qualified/);
+});
+
+test("a suffixed model id may contain additional slashes", () => {
+  const probes: string[] = [];
+  const resolved = resolveChildModel({
+    pinned: "proxy/v1/deepseek:low",
+    parent: PARENT,
+    isAvailable: (provider, modelId) => {
+      probes.push(`${provider}/${modelId}`);
+      return provider === "proxy" && modelId === "v1/deepseek";
+    },
+  });
+  assert.deepEqual(probes, ["proxy/v1/deepseek"]);
+  assert.equal(resolved.model, "proxy/v1/deepseek:low");
+  assert.equal(resolved.source, "profile");
 });
 
 // ───────────────────────────────────────────────────────────────── tiers ───────

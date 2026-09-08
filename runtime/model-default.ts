@@ -10,9 +10,10 @@
  *      freshly added provider, a custom id, a `resume` carrying a session onto a
  *      working model), so gating it here would break the P1 revive contract.
  *   2. `pinned` — the role profile's `model:` frontmatter (`role-profile.ts`),
- *      i.e. "this role's default". Validated against the parent's registry:
- *      existence **and** resolved auth both have to hold. A pin that cannot be
- *      honoured is dropped in favour of the parent model, loudly (see `notice`).
+ *      i.e. "this role's default", optionally with `:<thinking>` appended.
+ *      Its base model is validated against the parent's registry: existence
+ *      **and** resolved auth both have to hold. A pin that cannot be honoured is
+ *      dropped in favour of the parent model, loudly (see `notice`).
  *   3. `parent` — the parent session's own `provider/id` (today's behaviour).
  *
  * Why validation happens here rather than after launch: `pi` does not fail on an
@@ -32,7 +33,7 @@ export type ModelSource = "requested" | "profile" | "parent" | "none";
 export interface ChildModelInput {
   /** Explicit `model` argument from the tool call. */
   requested?: string;
-  /** Role profile `model:` pin, already parsed into `provider/id` form. */
+  /** Role profile `model:` pin, parsed as `provider/id` or `provider/id:<thinking>`. */
   pinned?: string;
   /** Parent session model as `provider/id`. */
   parent?: string;
@@ -55,6 +56,23 @@ export interface ChildModelResolution {
    * explains what the child is actually running on and how to change it.
    */
   notice?: string;
+}
+
+export type ThinkingEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+const THINKING_EFFORTS: ReadonlySet<string> = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+/**
+ * Split the thinking suffix understood by `pi --model` from a model reference.
+ * Only pi's seven known levels are structural: a genuine model id ending in one
+ * of them necessarily collides, while every other colon suffix remains part of
+ * the id so pi's own strict mode can reject it.
+ */
+export function splitThinkingSuffix(ref: string): { base: string; thinking?: ThinkingEffort } {
+  const colon = ref.lastIndexOf(":");
+  const suffix = colon >= 0 ? ref.slice(colon + 1) : "";
+  if (!THINKING_EFFORTS.has(suffix)) return { base: ref };
+  return { base: ref.slice(0, colon), thinking: suffix as ThinkingEffort };
 }
 
 /**
@@ -98,9 +116,12 @@ export function resolveChildModel(input: ChildModelInput): ChildModelResolution 
     return parent ? { model: parent, source: "parent" } : { source: "none" };
   }
 
-  const parts = splitModelRef(pinned);
+  // The full pin is forwarded verbatim to `pi --model`; only its base is a
+  // registry key. Pi's strict model parsing remains the authority on bad suffixes.
+  const { base } = splitThinkingSuffix(pinned);
+  const parts = splitModelRef(base);
   const reason = !parts
-    ? `it is not a fully qualified "provider/model" reference`
+    ? `it is not a fully qualified "provider/model[:thinking]" reference`
     : !probeAvailable(input.isAvailable, parts.provider, parts.modelId)
       ? `provider "${parts.provider}" model "${parts.modelId}" is not available (unknown id, or no resolved credentials)`
       : undefined;
