@@ -74,7 +74,7 @@ frontmatter 还可以写一个可选的 `model:`，表示**这个角色的默认
 - 每次派发都重读档案、无缓存：**改这一行 + 下次派发即生效，不用 `/reload`**（新增 `model:` 这个键本身
   属于代码改动，需要 `/reload`）。
 
-### 文件边界的两条硬规则（踩过再来读）
+### 文件边界的硬规则（踩过再来读）
 
 1. **孩子的相对路径以它自己的 `workspaceRoot` 为基准**，不是父会话目录，也不是 pane 起在哪。pi 把
    transcript header 的 `cwd` 当作孩子的 `ctx.cwd`，全部内置文件工具按它解析相对路径；而受限的 `run`
@@ -84,6 +84,10 @@ frontmatter 还可以写一个可选的 `model:`，表示**这个角色的默认
 2. **根内的 symlink 会被判越界**：授权比较走 canonical（会跟随 symlink），所以 `node_modules/...`
    这类指向仓库外的 symlink 目录读不到。拒绝报文现在会直接给出 realpath 并提示用 `authorizedPaths`
    显式授权它——**不放宽默认判定是刻意选择**，放宽等于允许 symlink 把请求带出围栏。
+3. **敏感文件与不可写区域优先于授权根**：孩子不得读写 `.env*`、private key、credentials/secrets、
+   database/log、`.ssh` 等敏感路径；目录 `grep` 必须给 narrowing `glob`，`grep`/`find` 的 catch-all 或
+   sensitive pattern 会被拒。任何 `.git` metadata 与 `~/miniconda3`（可由 `PI_SIGMA_WRITE_DENY_ROOTS`
+   扩展）永久不可写，`authorizedPaths` 不能覆盖这些禁令。
 
 ### 并发与重试上限（`runtime/types.ts:2-4`）
 

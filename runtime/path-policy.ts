@@ -3,6 +3,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const SIGMA_SCRATCH_TTL_MS = 60 * 60 * 1000;
+export const WRITE_DENY_ROOTS = [canonicalExistingAncestor(join(homedir(), "miniconda3"))] as const;
 
 export class WorkspacePolicyError extends Error {
   constructor(message: string) {
@@ -101,6 +102,7 @@ export function resolveAccessRoot(root: string, cwd: string, label = "workspaceR
   if (resolved === home) {
     throw new WorkspacePolicyError(`${label} resolves to ~; Pi Sigma refuses to grant child access to the home directory`);
   }
+  assertNotPermanentWritePath(resolved, root);
   return resolved;
 }
 
@@ -188,6 +190,10 @@ function resolveAdditionalRoots(
         `writing directly to the system temp root (${safeTempRoot()}) is forbidden; grant a concrete subdirectory under it (e.g. ${join(safeTempRoot(), "<name>")}/) or use the task's automatic private scratch root: ${raw}`,
       );
     }
+    if (action === "writing") {
+      assertGitMetadataImmutable(canonical, raw);
+      assertNotPermanentWritePath(canonical, raw);
+    }
     roots.push(canonical);
   }
   return [...new Set(roots)];
@@ -220,6 +226,11 @@ export function assertPathAllowed(
     throw new WorkspacePolicyError(
       `${action} blocked before resolution: requested ${requestedPath}; resolves to <rejected>; matched root: none; authorized roots: ${formatRoots(allowedRoots)}; ${detail}`,
     );
+  }
+
+  if (action === "write") {
+    assertGitMetadataImmutable(resolved, requestedPath);
+    assertNotPermanentWritePath(resolved, requestedPath);
   }
 
   const matchedRoot = allowedRoots.find((root) => isWithin(root, resolved));
@@ -262,6 +273,46 @@ function symlinkOutboundHint(targetPath: string, resolved: string, allowedRoots:
 
 function formatRoots(roots: readonly string[]): string {
   return roots.length > 0 ? roots.join(", ") : "none";
+}
+
+function hasPathSegment(pathValue: string, wanted: string): boolean {
+  return resolve(pathValue).split(sep).some((segment) => segment === wanted);
+}
+
+function assertGitMetadataImmutable(resolved: string, requestedPath: string): void {
+  if (hasPathSegment(resolved, ".git")) {
+    throw new WorkspacePolicyError(`write blocked: requested ${requestedPath}; resolves to ${resolved}; Git metadata is immutable for Pi Sigma children`);
+  }
+}
+
+function writeDenyRoots(): string[] {
+  const roots = [...WRITE_DENY_ROOTS];
+  const raw = process.env.PI_SIGMA_WRITE_DENY_ROOTS?.trim();
+  if (!raw) return roots;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new WorkspacePolicyError(`PI_SIGMA_WRITE_DENY_ROOTS is invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!Array.isArray(parsed)) throw new WorkspacePolicyError("PI_SIGMA_WRITE_DENY_ROOTS must be a JSON array of paths");
+  for (const item of parsed) {
+    if (typeof item !== "string" || !item.trim()) {
+      throw new WorkspacePolicyError("PI_SIGMA_WRITE_DENY_ROOTS must contain only non-empty string paths");
+    }
+    const canonical = canonicalExistingAncestor(item);
+    if (!roots.includes(canonical)) roots.push(canonical);
+  }
+  return roots;
+}
+
+function assertNotPermanentWritePath(resolved: string, requestedPath: string): void {
+  for (const denyRoot of writeDenyRoots()) {
+    if (isWithin(denyRoot, resolved)) {
+      throw new WorkspacePolicyError(`write blocked: requested ${requestedPath}; resolves to ${resolved}; ${denyRoot} is permanently read-only for Pi Sigma children`);
+    }
+  }
 }
 
 export function ensureDirectoryWithoutSymlinks(pathValue: string): void {

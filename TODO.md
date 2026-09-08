@@ -67,6 +67,19 @@
 
 ## 决策留档（已闭环，只留理由，不是待办）
 
+孩子文件边界 hardening（scope A）已闭环：`runtime/child/access-guard.ts` 对路径的任一 segment
+case-insensitive 拒绝 `.env`、`.env.*`、`*.pem`、`*.key`、`credentials*`、`secrets*`、
+`*.sqlite`、`*.sqlite3`、`*.db`、`*.log`、`id_rsa`、`id_dsa`、`id_ecdsa`、`id_ed25519` 与 `.ssh`，
+读写同禁；既有 regular file 的 read 另只 sniff 前 256 bytes 且 private-key header 必须从 first line
+开头命中。坚持 first-line-only 是为避免报告/文档把 key marker 当作 prose 引用时误杀——
+`doc/pi-agent-constraints-hardening-report.md` 就含这类 marker，必须仍可读。递归搜索保留原有 pattern
+路径逃逸检查，并要求目录 `grep` 提供 narrowing `glob`；`grep`/`find` 的 catch-all（去掉
+`* ? / . { } [ ] ! ,` 后为空）或能选中上述敏感名的 pattern 一律拒。代价是过去方便的 unglobbed
+recursive grep 不再可用，孩子必须传如 `*.ts` 的 glob 或搜索 specific file；这是防止 pi 内建 `rg --hidden`
+遍历敏感文件的刻意 usability trade-off。`runtime/path-policy.ts` 同时规定任何 `.git` segment 永久不可写，
+`~/miniconda3` 及 `PI_SIGMA_WRITE_DENY_ROOTS` 扩展根永久 read-only；write assertion、authorized write root
+与 workspace resolution 三处同判，显式授权不能覆盖禁令。
+
 审计基线：V2 主干（pane 后端、3 工具面、push 交付、stalled 只报不杀、pane resume）与 E1-E8 全部已实现；
 P0 stale-ctx 崩溃已修（`8787834`）；tab 身份已统一到 taskId（`c39669e`）；P1 两条已收口（stalled 判定加活体门 isChildAlive，pane 查 tab）；
 P2 两条已收口：推送被抑制（session 切换）时经 `runtime/push-notify.ts` 发一次性 herdr 桌面通知指向

@@ -1,5 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { lstatSync, statSync } from "node:fs";
+import { closeSync, lstatSync, openSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { ROLE_TOOLS } from "../types.ts";
@@ -116,12 +116,15 @@ export function guardToolPath(
   try {
     assertSafeSearchPattern(toolName, input);
     const resolved = assertPathAllowed(resolve(cwd, rawPath), allowedRoots, action, rawPath);
+    assertNotSensitivePath(resolved, rawPath);
     if (action === "read") {
       assertProtectedReadPath(toolName, resolved, blockedReadRoots, rawPath);
       if (scratchRoot) {
         assertPrivateScratchRead(toolName, resolved, scratchRoot, rawPath);
         if (RECURSIVE_READ_TOOLS.has(toolName)) assertRecursiveReadDoesNotTraverseScratch(toolName, resolved, scratchRoot, rawPath);
       }
+      assertNoPrivateKeyHeader(resolved, rawPath);
+      assertNarrowRecursiveSearch(toolName, input, resolved);
     }
     const hardLink = action === "read" ? inspectHardLink(resolved) : undefined;
     if (hardLink) {
@@ -228,6 +231,153 @@ function assertSafeSearchPattern(toolName: string, input: Record<string, unknown
   if (typeof value !== "string") throw new WorkspacePolicyError(`${toolName} blocked: ${field} must be a string`);
   if (isAbsolute(value) || value.trimStart().startsWith("~") || value.split(/[\\/]+/).includes("..")) {
     throw new WorkspacePolicyError(`${toolName} blocked: ${field} must not contain an absolute or parent-directory path`);
+  }
+}
+
+const SENSITIVE_SEGMENT_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
+  [".env", /^\.env$/i],
+  [".env.*", /^\.env\..*$/i],
+  ["*.pem", /^.*\.pem$/i],
+  ["*.key", /^.*\.key$/i],
+  ["credentials*", /^credentials.*$/i],
+  ["secrets*", /^secrets.*$/i],
+  ["*.sqlite", /^.*\.sqlite$/i],
+  ["*.sqlite3", /^.*\.sqlite3$/i],
+  ["*.db", /^.*\.db$/i],
+  ["*.log", /^.*\.log$/i],
+  ["id_rsa", /^id_rsa$/i],
+  ["id_dsa", /^id_dsa$/i],
+  ["id_ecdsa", /^id_ecdsa$/i],
+  ["id_ed25519", /^id_ed25519$/i],
+  [".ssh", /^\.ssh$/i],
+];
+
+function sensitiveSegmentMatch(segment: string): string | undefined {
+  return SENSITIVE_SEGMENT_PATTERNS.find(([, matcher]) => matcher.test(segment))?.[0];
+}
+
+function assertNotSensitivePath(resolved: string, rawPath: string): void {
+  for (const segment of resolve(resolved).split(/[\\/]+/)) {
+    const matched = sensitiveSegmentMatch(segment);
+    if (matched) {
+      throw new WorkspacePolicyError(`requested ${rawPath}; resolves to ${resolved}; protected sensitive path (${matched})`);
+    }
+  }
+}
+
+function assertNoPrivateKeyHeader(resolved: string, rawPath: string): void {
+  let stat;
+  try {
+    stat = statSync(resolved);
+  } catch {
+    return;
+  }
+  if (!stat.isFile()) return;
+
+  const buffer = Buffer.alloc(256);
+  let firstLine: string;
+  let fd: number | undefined;
+  try {
+    fd = openSync(resolved, "r");
+    const bytesRead = readSync(fd, buffer, 0, buffer.length, 0);
+    firstLine = buffer.subarray(0, bytesRead).toString("utf8").split(/\r?\n/, 1)[0] ?? "";
+  } catch {
+    // Inspection must never change the verdict: a file this process cannot open
+    // is a file the read tool cannot return either, so the policy stays silent.
+    return;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Closing a handle we already failed to use must not mask the verdict.
+      }
+    }
+  }
+  if (/^-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(firstLine)) {
+    throw new WorkspacePolicyError(`requested ${rawPath}; resolves to ${resolved}; protected sensitive path (SSH private-key header)`);
+  }
+}
+
+function isCatchAllSearchPattern(value: string): boolean {
+  return value.replace(/[*?/\.{}\[\]!,]/g, "").length === 0;
+}
+
+function globSegmentRegex(glob: string): RegExp {
+  let source = "";
+  for (let index = 0; index < glob.length; index += 1) {
+    const char = glob[index]!;
+    if (char === "*") source += ".*";
+    else if (char === "?") source += ".";
+    else if (char === "[") {
+      const end = glob.indexOf("]", index + 1);
+      if (end < 0) source += "\\[";
+      else {
+        const body = glob.slice(index + 1, end);
+        source += `[${body.startsWith("!") ? `^${body.slice(1)}` : body}]`;
+        index = end;
+      }
+    } else source += char.replace(/[.+^${}()|\\]/g, "\\$&");
+  }
+  return new RegExp(`^${source}$`, "i");
+}
+
+function expandSimpleBraces(value: string): string[] {
+  const match = /\{([^{}]+)\}/.exec(value);
+  if (!match || match.index === undefined) return [value];
+  return match[1]!.split(",").flatMap((choice) => expandSimpleBraces(
+    value.slice(0, match.index) + choice + value.slice(match.index + match[0].length),
+  ));
+}
+
+function concreteGlobWitness(glob: string): string {
+  return glob
+    .replace(/\[!?([^\]])[^\]]*\]/g, "$1")
+    .replace(/\*/g, "x")
+    .replace(/\?/g, "x");
+}
+
+function searchPatternCouldSelectSensitive(value: string): string | undefined {
+  const candidates = [
+    ".env", ".env.local", "x.pem", "x.key", "credentials", "credentials.json", "secrets", "secrets.json",
+    "x.sqlite", "x.sqlite3", "x.db", "x.log", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".ssh",
+  ];
+  for (const segment of value.split(/[\\/]+/)) {
+    for (const alternative of expandSimpleBraces(segment)) {
+      let matcher: RegExp;
+      try {
+        matcher = globSegmentRegex(alternative);
+      } catch {
+        continue;
+      }
+      const candidate = [...candidates, concreteGlobWitness(alternative)].find((name) => matcher.test(name) && sensitiveSegmentMatch(name));
+      if (candidate) return sensitiveSegmentMatch(candidate);
+    }
+  }
+  return undefined;
+}
+
+function assertNarrowRecursiveSearch(toolName: string, input: Record<string, unknown>, resolved: string): void {
+  if (!RECURSIVE_READ_TOOLS.has(toolName)) return;
+  const field = toolName === "grep" ? "glob" : "pattern";
+  const supplied = typeof input[field] === "string" ? input[field] as string : undefined;
+  let directory = false;
+  try {
+    directory = statSync(resolved).isDirectory();
+  } catch {
+    // A missing target cannot currently traverse a tree; tool execution may report it.
+  }
+  if (toolName === "grep" && directory && supplied === undefined) {
+    throw new WorkspacePolicyError('recursive search without a narrowing glob would read protected files; pass glob (e.g. "*.ts") or search a specific file');
+  }
+  if (supplied !== undefined && isCatchAllSearchPattern(supplied)) {
+    throw new WorkspacePolicyError(`recursive search catch-all ${field} would read protected files; pass a narrowing ${field} (e.g. "*.ts") or search a specific file`);
+  }
+  if (supplied !== undefined) {
+    const matched = searchPatternCouldSelectSensitive(supplied);
+    if (matched) {
+      throw new WorkspacePolicyError(`recursive search ${field} can select protected sensitive paths (${matched}); pass a narrowing ${field} that excludes protected files`);
+    }
   }
 }
 

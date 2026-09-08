@@ -8,10 +8,16 @@
  * sub-agents — had no regression cover at all.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { tempDir, test } from "./temp-dir.ts";
-import { assertPathAllowed, canonicalExistingAncestor } from "../runtime/path-policy.ts";
+import {
+  assertPathAllowed,
+  canonicalExistingAncestor,
+  resolveAuthorizedRoots,
+  resolveWorkspaceRoot,
+} from "../runtime/path-policy.ts";
 import registerAccessGuard, { guardToolPath, workspaceCoherenceWarning } from "../runtime/child/access-guard.ts";
 import { childEnv } from "../runtime/pane-runner.ts";
 
@@ -319,6 +325,237 @@ test("a write into another task's private scratch namespace names the boundary",
     assert.match(blocked!.reason, /another task's private scratch directory is not writable/);
     assert.match(blocked!.reason, /system temp top level/);
   } finally {
+    cleanup(f);
+  }
+});
+
+// ─────────────────────────────────────────────── sensitive child paths ──
+
+test("every sensitive segment pattern is blocked case-insensitively for read and write", () => {
+  const f = createFixture();
+  const cases: Array<[string, string]> = [
+    [".ENV", ".env"], [".env.local", ".env.*"], ["server.PEM", "*.pem"], ["server.KEY", "*.key"],
+    ["Credentials.json", "credentials*"], ["Secrets-v2", "secrets*"], ["data.SQLITE", "*.sqlite"],
+    ["data.SQLITE3", "*.sqlite3"], ["data.DB", "*.db"], ["debug.LOG", "*.log"], ["ID_RSA", "id_rsa"],
+    ["ID_DSA", "id_dsa"], ["ID_ECDSA", "id_ecdsa"], ["ID_ED25519", "id_ed25519"], [".SSH/config", ".ssh"],
+  ];
+  try {
+    for (const [relativePath, pattern] of cases) {
+      const absolute = join(f.workspace, relativePath);
+      mkdirSync(dirname(absolute), { recursive: true });
+      writeFileSync(absolute, "safe fixture\n", "utf8");
+      for (const [tool, action] of [["read", "read"], ["write", "write"]] as const) {
+        const blocked = guardToolPath(tool, { path: relativePath }, f.workspace, [f.workspace], action);
+        assert.equal(blocked?.block, true, `${tool} should block ${relativePath}`);
+        assert.match(blocked!.reason, new RegExp(`protected sensitive path \\(${pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\)`));
+        assert.doesNotMatch(blocked!.reason, /safe fixture/);
+      }
+    }
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("sensitive matching covers nested credentials and .env segments", () => {
+  const f = createFixture();
+  try {
+    for (const relativePath of ["credentials/token.txt", "src/.env.local/value.txt"]) {
+      const blocked = guardToolPath("read", { path: relativePath }, f.workspace, [f.workspace], "read");
+      assert.equal(blocked?.block, true);
+      assert.match(blocked!.reason, /protected sensitive path/);
+    }
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("private-key sniff is first-line-only: a prose marker later in a file is allowed", () => {
+  const f = createFixture();
+  try {
+    writeFileSync(join(f.workspace, "report.txt"), "Documentation only\n-----BEGIN OPENSSH PRIVATE KEY-----\n", "utf8");
+    assert.equal(guardToolPath("read", { path: "report.txt" }, f.workspace, [f.workspace], "read"), undefined);
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("private-key sniff blocks a file starting with an OPENSSH private-key header", () => {
+  const f = createFixture();
+  try {
+    writeFileSync(join(f.workspace, "key-material.txt"), "-----BEGIN OPENSSH PRIVATE KEY-----\nsecret\n", "utf8");
+    const blocked = guardToolPath("read", { path: "key-material.txt" }, f.workspace, [f.workspace], "read");
+    assert.equal(blocked?.block, true);
+    assert.match(blocked!.reason, /protected sensitive path \(SSH private-key header\)/);
+    assert.doesNotMatch(blocked!.reason, /secret\n/);
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("a file this process cannot inspect is not turned into a policy block", (t) => {
+  if (process.getuid?.() === 0) {
+    t.skip("running as root: mode 000 stays readable");
+    return;
+  }
+  const f = createFixture();
+  const target = join(f.workspace, "unreadable.txt");
+  try {
+    writeFileSync(target, "-----BEGIN OPENSSH PRIVATE KEY-----\nnot inspectable\n", "utf8");
+    chmodSync(target, 0o000);
+    // Fail open on inspection only: the read tool itself still reports EACCES.
+    assert.equal(guardToolPath("read", { path: "unreadable.txt" }, f.workspace, [f.workspace], "read"), undefined);
+  } finally {
+    try {
+      chmodSync(target, 0o600);
+    } catch {
+      // The fixture may already be gone; cleanup below is authoritative.
+    }
+    cleanup(f);
+  }
+});
+
+test("directory grep without a narrowing glob is blocked with an actionable fix", () => {
+  const f = createFixture();
+  try {
+    const blocked = guardToolPath("grep", { path: ".", pattern: "needle" }, f.workspace, [f.workspace], "read");
+    assert.equal(blocked?.block, true);
+    assert.match(blocked!.reason, /pass glob \(e\.g\. "\*\.ts"\) or search a specific file/);
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("catch-all grep globs and find patterns are blocked", () => {
+  const f = createFixture();
+  try {
+    for (const [tool, field, value] of [["grep", "glob", "**/*"], ["find", "pattern", "*.*"]] as const) {
+      const blocked = guardToolPath(tool, { path: ".", [field]: value }, f.workspace, [f.workspace], "read");
+      assert.equal(blocked?.block, true);
+      assert.match(blocked!.reason, /recursive search catch-all/);
+    }
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("sensitive grep globs and find patterns are blocked", () => {
+  const f = createFixture();
+  try {
+    for (const [tool, field, value] of [["grep", "glob", "*.log"], ["grep", "glob", ".env*"], ["find", "pattern", "secrets*"]] as const) {
+      const blocked = guardToolPath(tool, { path: ".", [field]: value }, f.workspace, [f.workspace], "read");
+      assert.equal(blocked?.block, true);
+      assert.match(blocked!.reason, /can select protected sensitive paths/);
+    }
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("a narrow TypeScript glob over a directory is allowed", () => {
+  const f = createFixture();
+  try {
+    assert.equal(guardToolPath("grep", { path: ".", pattern: "needle", glob: "*.ts" }, f.workspace, [f.workspace], "read"), undefined);
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("grep of a single non-sensitive file is allowed without a glob", () => {
+  const f = createFixture();
+  try {
+    writeFileSync(join(f.workspace, "source.ts"), "const needle = true;\n", "utf8");
+    assert.equal(guardToolPath("grep", { path: "source.ts", pattern: "needle" }, f.workspace, [f.workspace], "read"), undefined);
+  } finally {
+    cleanup(f);
+  }
+});
+
+// ───────────────────────────────────────────── immutable write regions ──
+
+test("writes to Git metadata files and refs are blocked", () => {
+  const f = createFixture();
+  try {
+    for (const relativePath of ["repo/.git/index", "repo/.git/config", "repo/.git/refs/heads/main"]) {
+      assert.throws(
+        () => assertPathAllowed(join(f.workspace, relativePath), [f.workspace], "write", relativePath),
+        /Git metadata is immutable for Pi Sigma children/,
+      );
+    }
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("an authorized write root inside .git is refused", () => {
+  const f = createFixture();
+  try {
+    assert.throws(
+      () => resolveAuthorizedRoots(f.workspace, f.workspace, [join(f.workspace, ".git")]),
+      /Git metadata is immutable for Pi Sigma children/,
+    );
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("ordinary git-named source writes and Git metadata reads remain allowed", () => {
+  const f = createFixture();
+  try {
+    assert.equal(assertPathAllowed(join(f.workspace, "repo/src/gitignore.ts"), [f.workspace], "write"), join(f.workspace, "repo/src/gitignore.ts"));
+    assert.equal(assertPathAllowed(join(f.workspace, "repo/.git/config"), [f.workspace], "read"), join(f.workspace, "repo/.git/config"));
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("the default miniconda3 tree is permanently read-only and its sibling is allowed", () => {
+  const denyRoot = join(homedir(), "miniconda3");
+  const denied = join(denyRoot, "pkgs/example.txt");
+  const sibling = join(homedir(), "miniconda3-backup/x");
+  assert.throws(
+    () => assertPathAllowed(denied, [denyRoot], "write", denied),
+    /miniconda3 is permanently read-only for Pi Sigma children/,
+  );
+  assert.throws(
+    () => resolveAuthorizedRoots(process.cwd(), process.cwd(), [join(denyRoot, "pkgs")]),
+    /miniconda3 is permanently read-only for Pi Sigma children/,
+  );
+  assert.equal(assertPathAllowed(sibling, [join(homedir(), "miniconda3-backup")], "write", sibling), sibling);
+});
+
+test("a workspaceRoot inside miniconda3 is refused before child dispatch", () => {
+  const denyRoot = join(homedir(), "miniconda3");
+  assert.throws(() => resolveWorkspaceRoot(denyRoot, "/"), /permanently read-only for Pi Sigma children/);
+});
+
+test("PI_SIGMA_WRITE_DENY_ROOTS extends the permanent write denylist", () => {
+  const f = createFixture();
+  const previous = process.env.PI_SIGMA_WRITE_DENY_ROOTS;
+  try {
+    process.env.PI_SIGMA_WRITE_DENY_ROOTS = JSON.stringify([f.secretDir]);
+    assert.throws(
+      () => assertPathAllowed(join(f.secretDir, "new.txt"), [f.secretDir], "write", "new.txt"),
+      /permanently read-only for Pi Sigma children/,
+    );
+  } finally {
+    if (previous === undefined) delete process.env.PI_SIGMA_WRITE_DENY_ROOTS;
+    else process.env.PI_SIGMA_WRITE_DENY_ROOTS = previous;
+    cleanup(f);
+  }
+});
+
+test("malformed PI_SIGMA_WRITE_DENY_ROOTS throws WorkspacePolicyError", () => {
+  const f = createFixture();
+  const previous = process.env.PI_SIGMA_WRITE_DENY_ROOTS;
+  try {
+    process.env.PI_SIGMA_WRITE_DENY_ROOTS = "not-json";
+    assert.throws(
+      () => assertPathAllowed(join(f.workspace, "x.txt"), [f.workspace], "write"),
+      (error: Error) => error.name === "WorkspacePolicyError" && /invalid JSON/.test(error.message),
+    );
+  } finally {
+    if (previous === undefined) delete process.env.PI_SIGMA_WRITE_DENY_ROOTS;
+    else process.env.PI_SIGMA_WRITE_DENY_ROOTS = previous;
     cleanup(f);
   }
 });
