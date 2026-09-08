@@ -1,7 +1,9 @@
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
+import { decodeHtml, toReadableText } from "./readable-text.ts";
 
 const MAX_FETCH_BYTES = 2 * 1024 * 1024;
 const MAX_RETURN_CHARS = 300_000;
@@ -84,6 +86,18 @@ function makeSearchTool(name: string, label: string, description: string) {
     label,
     description,
     parameters: searchParameters,
+    // Read-style card: folded shows only the call line, expanded shows the result.
+    renderCall(args, theme) {
+      return new Text(`${theme.fg("toolTitle", theme.bold(name))} ${theme.fg("accent", JSON.stringify(args.query))}`, 0, 0);
+    },
+    renderResult(result, { expanded }, theme, context) {
+      if (!expanded && !context.isError) return new Text("", 0, 0);
+      const text = result.content
+        .filter((part) => part.type === "text")
+        .map((part) => part.text ?? "")
+        .join("\n");
+      return new Text(`\n${theme.fg("toolOutput", text)}`, 0, 0);
+    },
     async execute(_toolCallId, params, signal) {
       const limit = Math.max(1, Math.min(10, Math.floor(params.limit ?? 5)));
       try {
@@ -121,6 +135,18 @@ function makeFetchTool(name: string, label: string, description: string) {
     label,
     description,
     parameters: fetchParameters,
+    // Read-style card: folded shows only the call line, expanded shows the result.
+    renderCall(args, theme) {
+      return new Text(`${theme.fg("toolTitle", theme.bold(name))} ${theme.fg("accent", args.url)}`, 0, 0);
+    },
+    renderResult(result, { expanded }, theme, context) {
+      if (!expanded && !context.isError) return new Text("", 0, 0);
+      const text = result.content
+        .filter((part) => part.type === "text")
+        .map((part) => part.text ?? "")
+        .join("\n");
+      return new Text(`\n${theme.fg("toolOutput", text)}`, 0, 0);
+    },
     async execute(_toolCallId, params, signal) {
       try {
         const fetched = await fetchSafeUrl(params.url, signal);
@@ -697,16 +723,6 @@ function cleanHtml(raw: string): string {
   return decodeHtml(raw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim());
 }
 
-function decodeHtml(raw: string): string {
-  return raw
-    .replace(/&amp;/g, "&")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&#(\d+);/g, (_, value) => String.fromCodePoint(Number(value)));
-}
-
 function formatSearchResult(result: SearchResult): string {
   return [
     result.title,
@@ -727,14 +743,3 @@ function searchConfidence(query: string, results: readonly SearchResult[]): "nor
   return relevant >= Math.max(1, Math.ceil(results.length / 3)) ? "normal" : "low";
 }
 
-function toReadableText(raw: string): string {
-  return decodeHtml(
-    raw
-      .replace(/<script[\s\S]*?<\/script>/gi, " ")
-      .replace(/<style[\s\S]*?<\/style>/gi, " ")
-      .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ")
-      .replace(/<[^>]+>/g, " ")
-      .replace(/\s+/g, " ")
-      .trim(),
-  );
-}

@@ -94,6 +94,15 @@ H2 结果卡已落地：`runtime/report-card.ts` 为纯数据模块（不 import
 `sigma_result`/`sigma_stalled` 注册同一渲染器；折叠=一行头 + `PI_SIGMA_CARD_LINES` 行报告（默认 5，限定 1-20），
 ctrl+o 展开**完整**报告（展开态不再重复折叠行，折叠是展开的前缀）；`content`/`details` 契约未动，
 渲染异常一律回落纯 `Text(content)`。常驻 widget（`ctx.ui.setWidget`）明确不做。
+librarian 网页工具卡片已对齐 `read` 风格：`web_search`/`web_fetch` 的 `renderCall` 显示调用行
+（`web_search "query"` / `web_fetch <url>`），`renderResult` 折叠且非错误时返回空 `Text`、展开才渲染全文
+（`runtime/child/librarian-tools.ts`，`test/librarian-tool-card.test.ts` 3 条）。触发缺陷：旧 `toReadableText()`
+把整页/紧凑 JSON 的空白压成一整行，而 pi 的折叠回退按**逻辑行**截断（`FALLBACK_PREVIEW_LINES = 10`），
+单行永远截不掉，卡片会把最多 300KB 正文全铺出来（实测单行 6.3KB → 70 行且无 "more lines" 提示）。
+修复顺带把该函数拆成 `runtime/child/readable-text.ts`（纯模块、无 pi import）：保留块级标签换行、
+行内空白折叠、超长行按 160 字符硬换行，这条修的是给**模型**的正文可读性（`test/readable-text.test.ts` 9 条）。
+主 pi 扩展 `~/.pi/agent/extensions/websearch.ts` 的 `websearch`/`webfetch` 同步为同一套渲染逻辑；两套工具是
+并行实现（孩子走 `--no-extensions` + `-e librarian-tools.ts`，不加载主扩展），无法字面继承，只保证逐字一致。
 P1 已清空：除上述两条，`resume` 忽略 `model` 覆盖也已收口——`ReviveRequest.model` 由 `revive()` 在非空且与
 `task.model` 不同时覆盖并 `persist`（未传即沿用旧模型，行为逐字不变），`main.ts` 透传 `params.model` 且
 providerBridge 按**生效模型**捕获；provider/配额类错误（`looksLikeProviderQuotaError`，不新增失败类别）在
