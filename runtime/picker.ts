@@ -52,10 +52,11 @@ export class SigmaSessionPicker implements Component, Focusable {
   private visible: VisibleRow[] = [];
   private selectedIndex = 0;
   private collapsed = new Set<string>();
+  private collapseDefaultsInitialized = false;
   private searchCollapsed = new Set<string>();
   private activeSearchQuery = "";
   private pendingDeleteGroup: SessionRow[] | undefined;
-  private scope: "all" | "current" = "all";
+  private scope: "all" | "current" = "current";
   private sortMode: "threaded" | "recent" = "threaded";
   private namedOnly = false;
   private showPath = false;
@@ -189,6 +190,10 @@ export class SigmaSessionPicker implements Component, Focusable {
       if (mutationVersion !== this.mutationVersion) return;
       this.forest = forest;
       this.loading = false;
+      if (!this.collapseDefaultsInitialized) {
+        this.collapsed = new Set(this.forest.rows.filter((row) => row.children.length > 0).map((row) => row.resolvedPath));
+        this.collapseDefaultsInitialized = true;
+      }
       for (const path of [...this.collapsed]) {
         if (!this.forest.rows.some((row) => row.resolvedPath === path)) this.collapsed.delete(path);
       }
@@ -226,7 +231,7 @@ export class SigmaSessionPicker implements Component, Focusable {
       this.activeSearchQuery = "";
       this.searchCollapsed.clear();
       const filtered = filterByCwd(this.forest, this.options.cwd);
-      rows = this.sortMode === "recent" ? filtered.slice().sort(sortModified) : flattenForest({ roots: filtered, rows: filtered }, this.collapsed);
+      rows = this.sortMode === "recent" ? filtered.slice().sort(sortModified) : flattenScopedForest(this.forest, filtered, this.collapsed);
       tree = this.sortMode === "threaded";
     } else if (this.sortMode === "recent") {
       this.activeSearchQuery = "";
@@ -486,6 +491,33 @@ function filterByCwd(forest: SessionForest, cwd: string): SessionRow[] {
   // here, because a sigma child's header cwd is its own workspaceRoot, which
   // for a fixer is not the parent cwd. See `isRowVisibleInCurrentScope`.
   return forest.rows.filter((row) => isRowVisibleInCurrentScope(row, cwd));
+}
+
+function flattenScopedForest(forest: SessionForest, rows: readonly SessionRow[], collapsed: ReadonlySet<string>): SessionRow[] {
+  const included = new Set(rows.map((row) => row.resolvedPath));
+  const byPath = new Map(forest.rows.map((row) => [row.resolvedPath, row]));
+  for (const row of rows) {
+    const visited = new Set<string>();
+    let parentPath = row.parentPath;
+    while (parentPath && !visited.has(parentPath)) {
+      const parent = byPath.get(parentPath);
+      if (!parent) break;
+      included.add(parent.resolvedPath);
+      visited.add(parentPath);
+      parentPath = parent.parentPath;
+    }
+  }
+
+  const result: SessionRow[] = [];
+  const visit = (row: SessionRow) => {
+    if (!included.has(row.resolvedPath)) return;
+    result.push(row);
+    if (!collapsed.has(row.resolvedPath)) {
+      for (const child of row.children) visit(child);
+    }
+  };
+  for (const root of forest.roots) visit(root);
+  return result;
 }
 
 function applySearchCollapse(rows: readonly SessionRow[], collapsed: ReadonlySet<string>): SessionRow[] {
