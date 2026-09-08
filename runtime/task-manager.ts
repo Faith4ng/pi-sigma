@@ -854,10 +854,12 @@ export class TaskManager {
       : stoppedReasonRaw;
     const revivedAt = new Date().toISOString();
     const nextReviveCount = (task.reviveCount ?? 0) + 1;
-    const previousScratchRoot = task.scratchRoot;
-    const revivedScratchRoot = createTaskScratchRoot(
-      `${task.taskId}-revive-${nextReviveCount}-${randomUUID().slice(0, 8)}`,
-    );
+    // A resumed pi session keeps the filesystem authorization it received on
+    // its first launch. Keep its per-task scratch root stable too: the runner
+    // writes a large revive envelope there, and rotating to a sibling
+    // `<taskId>-revive-*` directory strands that brief outside the preserved
+    // session's roots. This remains one private directory for this task only.
+    const revivedScratchRoot = createTaskScratchRoot(task.taskId);
     const pendingRevive: PendingRevive = {
       sourceAttemptId: sourceAttempt.attemptId,
       sessionId,
@@ -918,13 +920,6 @@ export class TaskManager {
       onUpdate: reviveOptions.onUpdate,
     });
     this.persist(task);
-    if (previousScratchRoot && previousScratchRoot !== revivedScratchRoot) {
-      try {
-        removeTaskScratchRoot(previousScratchRoot);
-      } catch {
-        // Stale scratch cleanup is best effort; the new root is already persisted.
-      }
-    }
     this.queue.push(task.taskId);
 
     const result = new Promise<TaskResult>((resolveResult) => {

@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tempDir, test } from "./temp-dir.ts";
-import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
+import { createTaskScratchRoot, removeTaskScratchRoot } from "../runtime/path-policy.ts";
+import { guardToolPath } from "../runtime/child/access-guard.ts";
+import { envelopePath } from "../runtime/pane-runner.ts";
 import { TaskManager } from "../runtime/task-manager.ts";
 import type {
   ChildRunOptions,
@@ -120,6 +122,102 @@ function cleanup(harness: Harness): void {
   }
   rmSync(harness.root, { recursive: true, force: true });
 }
+
+test("a revived session keeps its owning scratch root so its brief stays readable", async () => {
+  const harness = createHarness();
+  const runs: ChildRunOptions[] = [];
+  const runChild = async (options: ChildRunOptions): Promise<ChildRunResult> => {
+    runs.push(options);
+    const sessionPath = join(options.sessionDir, `${options.sessionId}.jsonl`);
+    writeFileSync(sessionPath, "{}\n", "utf8");
+    const now = new Date().toISOString();
+    return {
+      sessionId: options.sessionId,
+      sessionPath,
+      report: `complete report ${runs.length}`,
+      stderr: "",
+      exitCode: 0,
+      cancelled: false,
+      infraFailure: false,
+      retryable: false,
+      promptAccepted: true,
+      startedAt: now,
+      finishedAt: now,
+    };
+  };
+  harness.manager = new TaskManager({
+    parentSessionPath: harness.parentSessionPath,
+    parentCwd: harness.workspace,
+    sessionDir: harness.sessionDir,
+    store: harness.store as never,
+    runChild,
+  });
+
+  try {
+    const first = await harness.manager.submit(request(harness), new AbortController().signal);
+    await harness.manager.revive(
+      { taskId: first.task.taskId, message: "Read the updated brief and continue" },
+      new AbortController().signal,
+    );
+
+    assert.equal(runs.length, 2);
+    const originalScratch = runs[0].scratchRoot!;
+    const reviveBrief = envelopePath(runs[1]);
+    assert.equal(runs[1].scratchRoot, originalScratch, "revive must retain the owning task's authorized scratch root");
+
+    const preservedSessionRoots = [harness.workspace, originalScratch];
+    assert.equal(
+      guardToolPath("read", { path: reviveBrief }, harness.workspace, preservedSessionRoots, "read", undefined, originalScratch),
+      undefined,
+      "the preserved child session must be able to read its revive brief",
+    );
+    assert.equal(
+      guardToolPath("read", { path: join(harness.root, "unrelated-tmp.md") }, harness.workspace, preservedSessionRoots, "read", undefined, originalScratch)?.block,
+      true,
+      "an unrelated temporary path must remain blocked",
+    );
+    assert.equal(
+      guardToolPath("read", { path: join(harness.root, "outside-workspace.md") }, harness.workspace, [harness.workspace], "read")?.block,
+      true,
+      "a path outside the workspace must remain blocked",
+    );
+
+    const persistedTask = harness.store.list().find((task) => task.taskId === first.task.taskId)!;
+    const legacyScratchRoot = `${createTaskScratchRoot(first.task.taskId)}-revive-1-deadbeef`;
+    harness.store.seed({
+      ...persistedTask,
+      scratchRoot: legacyScratchRoot,
+      readRoots: [...(persistedTask.readRoots?.filter((root) => root !== originalScratch) ?? []), legacyScratchRoot],
+    });
+    harness.manager = new TaskManager({
+      parentSessionPath: harness.parentSessionPath,
+      parentCwd: harness.workspace,
+      sessionDir: harness.sessionDir,
+      store: harness.store as never,
+      runChild,
+    });
+
+    await harness.manager.revive(
+      { taskId: first.task.taskId, message: "Resume a task persisted by the legacy rotating revive code" },
+      new AbortController().signal,
+    );
+
+    assert.equal(runs.length, 3);
+    assert.equal(
+      runs[2].scratchRoot,
+      createTaskScratchRoot(first.task.taskId),
+      "a legacy rotated persisted root must heal to the session's stable scratch root",
+    );
+    const legacyReviveBrief = envelopePath(runs[2]);
+    assert.equal(
+      guardToolPath("read", { path: legacyReviveBrief }, harness.workspace, preservedSessionRoots, "read", undefined, originalScratch),
+      undefined,
+      "the preserved child session must be able to read a legacy task's revive brief",
+    );
+  } finally {
+    cleanup(harness);
+  }
+});
 
 test("spawn returns immediately and collect waits for the terminal report", async () => {
   const harness = createHarness();
