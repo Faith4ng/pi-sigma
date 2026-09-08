@@ -1,6 +1,9 @@
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { spawn } from "node:child_process";
+import { chmodSync, mkdtempSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { ensureDirectoryWithoutSymlinks, safeTempRoot, WorkspacePolicyError } from "../path-policy.ts";
 import { capOutput, validateExecRequest } from "./exec-policy.ts";
 
 /**
@@ -16,6 +19,141 @@ import { capOutput, validateExecRequest } from "./exec-policy.ts";
 const DEFAULT_TIMEOUT_SECONDS = 300;
 const MAX_TIMEOUT_SECONDS = 1800;
 const KILL_GRACE_MS = 5_000;
+const RUN_ENV_PASSTHROUGH = new Set(["PATH", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "TZ", "CI"]);
+const CREDENTIAL_ENV_NAME = /KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|COOKIE|AUTH/i;
+let resolvedRunHome: string | undefined;
+
+/** Resolve and create the private HOME once; no command sees the operator's HOME. */
+export function runHome(): string {
+  if (!resolvedRunHome) {
+    const scratchRoot = process.env.PI_SIGMA_SCRATCH_ROOT?.trim();
+    resolvedRunHome = scratchRoot
+      ? resolve(scratchRoot, "run-home")
+      : mkdtempSync(join(safeTempRoot(), "pi-sigma-run-home-"));
+  }
+  // Re-check on every spawn: a long-lived pi process can outlive task cleanup.
+  ensureDirectoryWithoutSymlinks(resolvedRunHome);
+  ensureDirectoryWithoutSymlinks(join(resolvedRunHome, ".npm"));
+  for (const directory of [resolvedRunHome, join(resolvedRunHome, ".npm")]) chmodSync(directory, 0o700);
+  return resolvedRunHome;
+}
+
+/**
+ * The private TMPDIR, a *sibling* of the private HOME rather than `$HOME/tmp`.
+ *
+ * `safeTempRoot()` refuses a temp root nested inside `homedir()`, so putting
+ * TMPDIR under the scratch HOME made this repository's own suite unable to run
+ * from the hardened `run` (measured: `system temp directory resolves inside ~`).
+ * A sibling keeps both invariants: temp stays inside task scratch, and temp is
+ * not inside the child's home.
+ */
+export function runTmp(home = runHome()): string {
+  const tmp = `${home}-tmp`;
+  ensureDirectoryWithoutSymlinks(tmp);
+  chmodSync(tmp, 0o700);
+  return tmp;
+}
+
+/** Build a fail-closed child environment from the parent at spawn time. */
+export function buildRunEnvironment(home = runHome()): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (value !== undefined && (RUN_ENV_PASSTHROUGH.has(name) || name.startsWith("LC_"))) env[name] = value;
+  }
+
+  const rawAllow = process.env.PI_SIGMA_RUN_ENV_ALLOW?.trim();
+  if (rawAllow) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawAllow);
+    } catch (error) {
+      throw new WorkspacePolicyError(`PI_SIGMA_RUN_ENV_ALLOW is invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!Array.isArray(parsed)) throw new WorkspacePolicyError("PI_SIGMA_RUN_ENV_ALLOW must be a JSON array of variable names");
+    for (const item of parsed) {
+      if (typeof item !== "string" || !item.trim()) {
+        throw new WorkspacePolicyError("PI_SIGMA_RUN_ENV_ALLOW must contain only non-empty string variable names");
+      }
+      if (CREDENTIAL_ENV_NAME.test(item)) {
+        throw new WorkspacePolicyError(`PI_SIGMA_RUN_ENV_ALLOW refuses credential-like variable name: ${item}`);
+      }
+      if (process.env[item] === undefined) {
+        throw new WorkspacePolicyError(`PI_SIGMA_RUN_ENV_ALLOW variable is not present in the parent environment: ${item}`);
+      }
+      env[item] = process.env[item];
+    }
+  }
+
+  return {
+    ...env,
+    HOME: home,
+    TMPDIR: runTmp(home),
+    npm_config_cache: join(home, ".npm"),
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_TERMINAL_PROMPT: "0",
+    npm_config_update_notifier: "false",
+  };
+}
+
+export interface TrackedProcess {
+  pid: number;
+  startTime: string;
+}
+
+/** Read field 22 from procfs stat without being confused by spaces/parens in comm. */
+export function readProcessStartTime(pid: number): string | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const commEnd = stat.lastIndexOf(")");
+    if (commEnd < 0) return undefined;
+    // The suffix starts at field 3 (`state`), so field 22 is suffix index 19.
+    return stat.slice(commEnd + 1).trim().split(/\s+/)[19] || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Signal only a process whose pid and kernel start time still match. */
+export function reapTracked(
+  snapshot: Iterable<TrackedProcess>,
+  signal: NodeJS.Signals,
+  deps: {
+    readStartTime?: (pid: number) => string | undefined;
+    kill?: (pid: number, signal: NodeJS.Signals) => void;
+  } = {},
+): void {
+  const readStartTime = deps.readStartTime ?? readProcessStartTime;
+  const kill = deps.kill ?? process.kill.bind(process);
+  for (const tracked of snapshot) {
+    try {
+      if (readStartTime(tracked.pid) !== tracked.startTime) continue;
+      kill(tracked.pid, signal);
+    } catch {
+      /* gone, inaccessible, or already reaped */
+    }
+  }
+}
+
+/** Linux-only supplement for descendants that deliberately call setsid(). */
+function descendantPids(rootPid: number): number[] {
+  const found: number[] = [];
+  const pending = [rootPid];
+  for (let parent = pending.shift(); parent !== undefined; parent = pending.shift()) {
+    try {
+      const children = readFileSync(`/proc/${parent}/task/${parent}/children`, "utf8")
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean)
+        .map(Number);
+      found.push(...children);
+      pending.push(...children);
+    } catch {
+      // Non-Linux hosts and processes racing with traversal simply use pgid.
+    }
+  }
+  return found;
+}
 
 const parameters = Type.Object({
   command: Type.Array(Type.String({ minLength: 1 }), {
@@ -52,7 +190,7 @@ interface ExecDetails {
   spawnError?: string;
 }
 
-const runTool = defineTool({
+export const runTool = defineTool({
   name: "run",
   label: "Run Verification Command",
   description:
@@ -81,6 +219,16 @@ const runTool = defineTool({
       Math.max(1, Math.floor(params.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS)),
     );
     const [program, ...args] = decision.argv as [string, ...string[]];
+    let childEnv: NodeJS.ProcessEnv;
+    try {
+      childEnv = buildRunEnvironment();
+    } catch (error) {
+      if (!(error instanceof WorkspacePolicyError)) throw error;
+      return {
+        content: [{ type: "text", text: `Pi Sigma blocked this command: ${error.message}` }],
+        details: { status: "blocked", reason: error.message, requested: params.command },
+      };
+    }
     const startedAt = Date.now();
 
     const outcome = await new Promise<{
@@ -92,35 +240,66 @@ const runTool = defineTool({
       aborted: boolean;
       spawnError?: string;
     }>((resolvePromise) => {
-      const child = spawn(program, args, { cwd: context.cwd, shell: false, env: process.env });
+      const child = spawn(program, args, {
+        cwd: context.cwd,
+        shell: false,
+        detached: true,
+        env: childEnv,
+      });
       let stdout = "";
       let stderr = "";
       let timedOut = false;
       let aborted = false;
       let settled = false;
+      const knownDescendants = new Map<number, TrackedProcess>();
+      const descendantTracker = setInterval(() => {
+        if (!child.pid) return;
+        for (const pid of descendantPids(child.pid)) {
+          if (knownDescendants.has(pid)) continue;
+          const startTime = readProcessStartTime(pid);
+          if (startTime) knownDescendants.set(pid, { pid, startTime });
+        }
+      }, 50);
+      descendantTracker.unref();
+
+      const killGroup = (killSignal: NodeJS.Signals) => {
+        let groupKilled = false;
+        if (child.pid) {
+          try {
+            process.kill(-child.pid, killSignal);
+            groupKilled = true;
+          } catch {
+            // ESRCH and all other failures fall back to the direct child.
+          }
+        }
+        if (!groupKilled) {
+          try {
+            child.kill(killSignal);
+          } catch {
+            /* already gone */
+          }
+        }
+        // A descendant can create a new session and escape the inherited pgid.
+        // Match procfs start time before every signal so PID reuse cannot target
+        // an unrelated process that appeared after the descendant exited.
+        reapTracked(knownDescendants.values(), killSignal);
+      };
+
+      const reapGroup = () => {
+        killGroup("SIGTERM");
+        setTimeout(() => killGroup("SIGKILL"), KILL_GRACE_MS).unref();
+      };
 
       const settle = (code: number | null, sig: NodeJS.Signals | null, spawnError?: string) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        clearInterval(descendantTracker);
         signal?.removeEventListener("abort", onAbort);
         resolvePromise({ code, signal: sig, stdout, stderr, timedOut, aborted, spawnError });
       };
 
-      const escalate = () => {
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          /* already gone */
-        }
-        setTimeout(() => {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            /* already gone */
-          }
-        }, KILL_GRACE_MS).unref();
-      };
+      const escalate = () => reapGroup();
 
       const timer = setTimeout(() => {
         timedOut = true;
@@ -143,7 +322,13 @@ const runTool = defineTool({
         stderr += chunk.toString();
       });
       child.on("error", (error) => settle(null, null, error.message));
-      child.on("close", (code, sig) => settle(code, sig));
+      child.on("close", (code, sig) => {
+        // A pgid survives its leader. Reap immediately so a script cannot leave
+        // background work behind; PID reuse is possible in theory, but this kill
+        // happens synchronously with close and therefore minimizes that window.
+        reapGroup();
+        settle(code, sig);
+      });
     });
 
     const durationMs = Date.now() - startedAt;

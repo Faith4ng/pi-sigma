@@ -67,6 +67,18 @@
 
 ## 决策留档（已闭环，只留理由，不是待办）
 
+fixer `run` hardening 已闭环：`runtime/child/fixer-exec.ts` 以独立 process group spawn，timeout/abort/normal
+close 都按 `SIGTERM → 5s → SIGKILL` 回收 group；pgid 在 leader 退出后仍存在，所以 close 时立即 reap（PID
+reuse 仅有理论窗口），Linux 另 best-effort 跟踪并杀掉主动 `setsid()` 的 descendants。环境改为 fail-closed
+allowlist，只继承 `PATH`/`USER`/`LOGNAME`/`SHELL`/`TERM`/`LANG`/`TZ`/`CI`/`LC_*`，并固定 scratch
+`HOME`、`TMPDIR`、npm cache 与禁交互 Git/npm 变量；`PI_SIGMA_RUN_ENV_ALLOW` 只接受 parent 中存在的 benign
+名称，credential-like 名称硬拒。`HOME` 每进程解析一次：有 `PI_SIGMA_SCRATCH_ROOT` 就用其 `run-home`，否则
+在 system temp 下 `mkdtemp`；home/.npm 均逐段拒 symlink 且为 0700。`TMPDIR` 取 `HOME` 的**兄弟目录**
+（`<scratch>/run-home-tmp`）而不是 `$HOME/tmp`：`safeTempRoot()` 禁止 temp 位于 `homedir()` 内，放进去会让
+本仓库自己的 suite 在 hardened `run` 里报 `system temp directory resolves inside ~`。代价是 child 不再读取真实
+`~/.npmrc`，npm cache 会 cold start；它只能挡 `~`/HOME-based 读取，**不能挡 absolute path 指向真实 home**，
+后者留给独立 sandbox 设计，不在本项实现 bwrap。
+
 孩子文件边界 hardening（scope A）已闭环：`runtime/child/access-guard.ts` 对路径的任一 segment
 case-insensitive 拒绝 `.env`、`.env.*`、`*.pem`、`*.key`、`credentials*`、`secrets*`、
 `*.sqlite`、`*.sqlite3`、`*.db`、`*.log`、`id_rsa`、`id_dsa`、`id_ecdsa`、`id_ed25519` 与 `.ssh`，

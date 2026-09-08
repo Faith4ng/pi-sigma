@@ -39,6 +39,24 @@ const toolCall = (name = "read") => ({ type: "toolCall", name, arguments: {} });
 const toolResult = (name = "read") => ({ type: "message", message: { role: "toolResult", toolName: name, content: [] } });
 const meta = () => ({ type: "model_change" });
 
+function withHermeticHerdr<T>(fn: () => T): T {
+  const socketPath = join(tempDir("pi-sigma-herdr-context-"), "herdr.sock");
+  const previous = new Map(
+    ["HERDR_ENV", "HERDR_SOCKET_PATH", "HERDR_WORKSPACE_ID"].map((name) => [name, process.env[name]]),
+  );
+  process.env.HERDR_ENV = "1";
+  process.env.HERDR_SOCKET_PATH = socketPath;
+  delete process.env.HERDR_WORKSPACE_ID;
+  try {
+    return fn();
+  } finally {
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+}
+
 test("a final assistant text message is the report", () => {
   assert.equal(lastSettledReport([user("do it"), assistant(text("## Report\n\nall good"))]), "## Report\n\nall good");
 });
@@ -219,16 +237,18 @@ test("releaseTranscriptOwner degrades to a no-op", () => {
 });
 
 test("focusChildTab degrades to a reason, never a throw", () => {
-  const missing = focusChildTab({
-    role: "fixer",
-    attempts: [{ sessionId: "00000000-0000-0000-0000-000000000000" }],
-  } as never);
-  assert.equal(missing.ok, false);
-  assert.ok(missing.reason);
+  withHermeticHerdr(() => {
+    const missing = focusChildTab({
+      role: "fixer",
+      attempts: [{ sessionId: "00000000-0000-0000-0000-000000000000" }],
+    } as never);
+    assert.equal(missing.ok, false);
+    assert.ok(missing.reason);
 
-  const unstarted = focusChildTab({ role: "explorer", attempts: [] } as never);
-  assert.equal(unstarted.ok, false);
-  assert.match(unstarted.reason ?? "", /task id/);
+    const unstarted = focusChildTab({ role: "explorer", attempts: [] } as never);
+    assert.equal(unstarted.ok, false);
+    assert.match(unstarted.reason ?? "", /task id/);
+  });
 });
 
 // `/live` must not guess when there is more than one obvious child (live-policy.ts,
@@ -288,12 +308,14 @@ test("tab identity is per task: stable across attempts, distinct across tasks", 
   assert.notEqual(a1.agentName, b.agentName);
   assert.notEqual(a1.label, b.label);
   // focusChildTab resolves by taskId, so it follows the task, not the attempt.
-  const focus = focusChildTab({
-    role: "explorer",
-    taskId: taskOne,
-    attempts: [{ attemptId: attemptOne, sessionId: sid }, { attemptId: attemptTwo, sessionId: sid }],
-  } as never);
-  assert.equal(focus.label, a1.label);
+  withHermeticHerdr(() => {
+    const focus = focusChildTab({
+      role: "explorer",
+      taskId: taskOne,
+      attempts: [{ attemptId: attemptOne, sessionId: sid }, { attemptId: attemptTwo, sessionId: sid }],
+    } as never);
+    assert.equal(focus.label, a1.label);
+  });
 });
 
 // D20a: a sweep run by one process used to destroy another parent's *retained*
@@ -646,9 +668,14 @@ test("no child role loads session-lineage again", async () => {
 test("children still load herdr's state reporter, which is what lights the lamp", async () => {
   const { childExtensions } = await import("../runtime/pane-runner.ts");
   const src = join(import.meta.dirname, "..", "runtime");
-  const agentDir = join(process.env.HOME ?? "/tmp", ".pi", "agent");
+  const agentDir = tempDir("pi-sigma-agent-dir-");
+  const reporter = join(agentDir, "extensions", "herdr-agent-state.ts");
+  mkdirSync(join(agentDir, "extensions"), { recursive: true });
+  writeFileSync(reporter, "// hermetic state reporter fixture\n");
   const loaded = childExtensions("explorer", agentDir, src);
-  assert.equal(loaded.some((path) => path.endsWith("herdr-agent-state.ts")), true);
+  assert.equal(loaded.includes(reporter), true);
+  assert.equal(loaded.some((path) => path.includes("access-guard")), true);
+  assert.equal(loaded.some((path) => path.includes("session-lineage")), false);
 });
 
 // ────────────────────────────────────────────────────────────── H5 pins ──────

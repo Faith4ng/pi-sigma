@@ -54,6 +54,24 @@ frontmatter 的 `tools` 是**唯一真相源**——它同时决定 `--tools` �
 profile 只能从这个集合里挑（`KNOWN_TOOLS`，`runtime/role-profile.ts:60,132-137`）——**profile 加不了
 `bash`**，那需要改代码。
 
+#### fixer `run` 的进程与环境边界
+
+`run` 以独立 process group 启动命令；timeout、abort，以及 leader 正常退出后都会先向整个 group 发
+`SIGTERM`，5 秒后再发 `SIGKILL`，避免 `npm → node → 子进程` 留在后台。Linux 下还会尽力记录并回收主动
+`setsid()` 逃出 group 的 descendant。
+
+child env 是 fail-closed allowlist：只继承存在的 `PATH`、`USER`、`LOGNAME`、`SHELL`、`TERM`、`LANG`、
+`TZ`、`CI` 和 `LC_*`。每次固定设置 `HOME=<scratch>/run-home`、`TMPDIR=<scratch>/run-home-tmp`
+（**HOME 的兄弟目录**，因为 `safeTempRoot()` 禁止 temp 落在 `~` 内，放 `$HOME/tmp` 会让本仓库自己的
+suite 在 hardened `run` 里跑不起来）、`npm_config_cache=$HOME/.npm`、`GIT_CONFIG_GLOBAL=/dev/null`、`GIT_CONFIG_NOSYSTEM=1`、
+`GIT_TERMINAL_PROMPT=0`、`npm_config_update_notifier=false`；这些目录权限为 `0700`。因此 child 看不到真实
+`~/.npmrc`、`~/.ssh` 或 `~/.pi`，npm cache 首次运行会是 cold start。**这不阻止用 absolute path 读取真实
+home**；那属于单独的 sandbox 设计，而不是 `HOME` 隔离能提供的保证。
+
+确需额外环境变量的仓库可在 parent 设置 `PI_SIGMA_RUN_ENV_ALLOW='["NAME"]'`。变量必须确实存在，JSON
+必须是 string array；名称命中 `KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|COOKIE|AUTH` 时一律拒绝，不能用此
+入口转交 credentials。
+
 #### 孩子的默认模型：`model:` 钉住
 
 frontmatter 还可以写一个可选的 `model:`，表示**这个角色的默认模型**（当前 `explorer`/`librarian` 钉在

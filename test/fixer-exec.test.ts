@@ -3,8 +3,69 @@
  * the whole point of the split is that the judgment can be tested.
  */
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { after } from "node:test";
+import {
+  buildRunEnvironment,
+  readProcessStartTime,
+  reapTracked,
+  runHome,
+  runTmp,
+  runTool,
+} from "../runtime/child/fixer-exec.ts";
 import { capOutput, isWorkspaceScript, validateExecRequest } from "../runtime/child/exec-policy.ts";
+import { tempDir, test } from "./temp-dir.ts";
+
+const runScratch = mkdtempSync(join(tmpdir(), "pi-sigma-fixer-exec-home-test-"));
+const originalScratchRoot = process.env.PI_SIGMA_SCRATCH_ROOT;
+process.env.PI_SIGMA_SCRATCH_ROOT = runScratch;
+after(() => {
+  if (originalScratchRoot === undefined) delete process.env.PI_SIGMA_SCRATCH_ROOT;
+  else process.env.PI_SIGMA_SCRATCH_ROOT = originalScratchRoot;
+  rmSync(runScratch, { recursive: true, force: true });
+});
+
+async function executeNodeScript(workspace: string, script: string, timeoutSeconds = 10): Promise<any> {
+  return (runTool as any).execute(
+    "test-call",
+    { command: ["node", script], timeoutSeconds },
+    new AbortController().signal,
+    undefined,
+    { cwd: workspace },
+  );
+}
+
+async function waitForPidGone(pid: number, timeoutMs = 3_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
+      throw error;
+    }
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 50));
+  }
+  assert.fail(`process ${pid} survived reclaim for ${timeoutMs}ms`);
+}
+
+async function waitForStartTime(pid: number): Promise<string> {
+  const deadline = Date.now() + 1_000;
+  while (Date.now() < deadline) {
+    const startTime = readProcessStartTime(pid);
+    if (startTime) return startTime;
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
+  }
+  assert.fail(`process ${pid} never appeared in procfs`);
+}
+
+function restoreEnv(name: string, previous: string | undefined): void {
+  if (previous === undefined) delete process.env[name];
+  else process.env[name] = previous;
+}
 
 const cwd = "/home/oyxl/Projects/pi-sigma";
 const ctx = { cwd };
@@ -125,4 +186,174 @@ test("output is capped with the tail preserved (that is where errors live)", () 
   assert.match(capped.text, /chars elided/);
   assert.ok(capped.text.endsWith("x".repeat(400)));
   assert.equal(capOutput("short").truncated, false);
+});
+
+test("run env drops parent secrets and installs a private scratch HOME", async () => {
+  const workspace = tempDir("pi-sigma-run-env-");
+  const script = join(workspace, "print-env.js");
+  writeFileSync(script, `
+    import { homedir } from "node:os";
+    console.log(JSON.stringify({
+      key: process.env.OPENCODE_API_KEY,
+      session: process.env.PI_SESSION_FILE,
+      ssh: process.env.SSH_AUTH_SOCK,
+      home: process.env.HOME,
+      tilde: homedir(),
+      tmp: process.env.TMPDIR,
+      cache: process.env.npm_config_cache,
+      gitGlobal: process.env.GIT_CONFIG_GLOBAL,
+      gitSystem: process.env.GIT_CONFIG_NOSYSTEM,
+      gitPrompt: process.env.GIT_TERMINAL_PROMPT,
+      npmNotifier: process.env.npm_config_update_notifier,
+    }));
+  `);
+  const previous = new Map(["OPENCODE_API_KEY", "PI_SESSION_FILE", "SSH_AUTH_SOCK"].map((name) => [name, process.env[name]]));
+  process.env.OPENCODE_API_KEY = "leak";
+  process.env.PI_SESSION_FILE = "/x";
+  process.env.SSH_AUTH_SOCK = "/x";
+  try {
+    const result = await executeNodeScript(workspace, script);
+    assert.equal(result.details.status, "passed");
+    const childEnv = JSON.parse(result.content[0].text.split("# stdout\n")[1]);
+    const home = runHome();
+    assert.equal(childEnv.key, undefined);
+    assert.equal(childEnv.session, undefined);
+    assert.equal(childEnv.ssh, undefined);
+    assert.equal(childEnv.home, home);
+    assert.equal(childEnv.tilde, home);
+    assert.notEqual(home, homedir());
+    assert.equal(childEnv.tmp, runTmp(home));
+    // TMPDIR must not live inside HOME: safeTempRoot() refuses a temp root
+    // nested in homedir(), which would break this repo's own suite.
+    assert.notEqual(runTmp(home), home);
+    assert.equal(runTmp(home).startsWith(`${home}/`), false);
+    assert.equal(childEnv.cache, join(home, ".npm"));
+    assert.equal(childEnv.gitGlobal, "/dev/null");
+    assert.equal(childEnv.gitSystem, "1");
+    assert.equal(childEnv.gitPrompt, "0");
+    assert.equal(childEnv.npmNotifier, "false");
+    for (const directory of [home, runTmp(home), join(home, ".npm")]) {
+      assert.equal(statSync(directory).mode & 0o777, 0o700);
+    }
+  } finally {
+    for (const [name, value] of previous) restoreEnv(name, value);
+  }
+});
+
+test("PI_SIGMA_RUN_ENV_ALLOW passes a present benign variable", () => {
+  const previousAllow = process.env.PI_SIGMA_RUN_ENV_ALLOW;
+  const previousBenign = process.env.PROJECT_FIXTURE_MODE;
+  process.env.PROJECT_FIXTURE_MODE = "enabled";
+  process.env.PI_SIGMA_RUN_ENV_ALLOW = '["PROJECT_FIXTURE_MODE"]';
+  try {
+    assert.equal(buildRunEnvironment().PROJECT_FIXTURE_MODE, "enabled");
+  } finally {
+    restoreEnv("PI_SIGMA_RUN_ENV_ALLOW", previousAllow);
+    restoreEnv("PROJECT_FIXTURE_MODE", previousBenign);
+  }
+});
+
+test("PI_SIGMA_RUN_ENV_ALLOW refuses credential-looking names", () => {
+  const previousAllow = process.env.PI_SIGMA_RUN_ENV_ALLOW;
+  const previousToken = process.env.PROJECT_AUTH_TOKEN;
+  process.env.PROJECT_AUTH_TOKEN = "secret";
+  process.env.PI_SIGMA_RUN_ENV_ALLOW = '["PROJECT_AUTH_TOKEN"]';
+  try {
+    assert.throws(() => buildRunEnvironment(), (error: Error) =>
+      error.name === "WorkspacePolicyError" && /credential-like.*PROJECT_AUTH_TOKEN/.test(error.message));
+  } finally {
+    restoreEnv("PI_SIGMA_RUN_ENV_ALLOW", previousAllow);
+    restoreEnv("PROJECT_AUTH_TOKEN", previousToken);
+  }
+});
+
+test("malformed PI_SIGMA_RUN_ENV_ALLOW throws WorkspacePolicyError", () => {
+  const previous = process.env.PI_SIGMA_RUN_ENV_ALLOW;
+  try {
+    process.env.PI_SIGMA_RUN_ENV_ALLOW = "{bad json";
+    assert.throws(() => buildRunEnvironment(), (error: Error) =>
+      error.name === "WorkspacePolicyError" && /invalid JSON/.test(error.message));
+    process.env.PI_SIGMA_RUN_ENV_ALLOW = '"not an array"';
+    assert.throws(() => buildRunEnvironment(), (error: Error) =>
+      error.name === "WorkspacePolicyError" && /JSON array/.test(error.message));
+    process.env.PI_SIGMA_RUN_ENV_ALLOW = "[3]";
+    assert.throws(() => buildRunEnvironment(), (error: Error) =>
+      error.name === "WorkspacePolicyError" && /non-empty string/.test(error.message));
+  } finally {
+    restoreEnv("PI_SIGMA_RUN_ENV_ALLOW", previous);
+  }
+});
+
+test("run tool returns a blocked result for malformed PI_SIGMA_RUN_ENV_ALLOW", async () => {
+  const workspace = tempDir("pi-sigma-run-env-block-");
+  const script = join(workspace, "never-runs.js");
+  writeFileSync(script, "throw new Error('must not spawn');\n");
+  const previous = process.env.PI_SIGMA_RUN_ENV_ALLOW;
+  process.env.PI_SIGMA_RUN_ENV_ALLOW = "{bad json";
+  try {
+    const result = await executeNodeScript(workspace, script);
+    assert.equal(result.details.status, "blocked");
+    assert.match(result.details.reason, /PI_SIGMA_RUN_ENV_ALLOW is invalid JSON/);
+    assert.match(result.content[0].text, /^Pi Sigma blocked this command: PI_SIGMA_RUN_ENV_ALLOW is invalid JSON/);
+    assert.deepEqual(result.details.requested, ["node", script]);
+  } finally {
+    restoreEnv("PI_SIGMA_RUN_ENV_ALLOW", previous);
+  }
+});
+
+test("reapTracked skips a reused pid whose start time no longer matches", async () => {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+  assert.ok(child.pid);
+  const startTime = await waitForStartTime(child.pid);
+  try {
+    reapTracked([{ pid: child.pid, startTime: `${startTime}-stale` }], "SIGTERM");
+    assert.doesNotThrow(() => process.kill(child.pid!, 0));
+  } finally {
+    const closed = new Promise<void>((resolvePromise) => child.once("close", () => resolvePromise()));
+    child.kill("SIGKILL");
+    await closed;
+  }
+});
+
+test("reapTracked signals a pid whose start time still matches", async () => {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+  assert.ok(child.pid);
+  const startTime = await waitForStartTime(child.pid);
+  const closed = new Promise<void>((resolvePromise) => child.once("close", () => resolvePromise()));
+  reapTracked([{ pid: child.pid, startTime }], "SIGTERM");
+  await closed;
+  await waitForPidGone(child.pid);
+});
+
+test("timeout reclaims a detached grandchild process", async () => {
+  const workspace = tempDir("pi-sigma-run-timeout-");
+  const pidFile = join(workspace, "grandchild.pid");
+  const script = join(workspace, "timeout-tree.js");
+  writeFileSync(script, `
+    import { spawn } from "node:child_process";
+    import { writeFileSync } from "node:fs";
+    const grandchild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+    writeFileSync(${JSON.stringify(pidFile)}, String(grandchild.pid));
+    setInterval(() => {}, 1000);
+  `);
+  const result = await executeNodeScript(workspace, script, 1);
+  assert.equal(result.details.status, "timeout");
+  assert.equal(existsSync(pidFile), true);
+  await waitForPidGone(Number(readFileSync(pidFile, "utf8")));
+});
+
+test("a normally-exiting command leaves no surviving background process", async () => {
+  const workspace = tempDir("pi-sigma-run-close-");
+  const pidFile = join(workspace, "background.pid");
+  const script = join(workspace, "background.js");
+  writeFileSync(script, `
+    import { spawn } from "node:child_process";
+    import { writeFileSync } from "node:fs";
+    const background = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    background.unref();
+    writeFileSync(${JSON.stringify(pidFile)}, String(background.pid));
+  `);
+  const result = await executeNodeScript(workspace, script);
+  assert.equal(result.details.status, "passed");
+  await waitForPidGone(Number(readFileSync(pidFile, "utf8")));
 });

@@ -17,6 +17,8 @@ import {
   canonicalExistingAncestor,
   resolveAuthorizedRoots,
   resolveWorkspaceRoot,
+  safeTempRoot,
+  WRITE_DENY_ROOTS,
 } from "../runtime/path-policy.ts";
 import registerAccessGuard, { guardToolPath, workspaceCoherenceWarning } from "../runtime/child/access-guard.ts";
 import { childEnv } from "../runtime/pane-runner.ts";
@@ -264,10 +266,10 @@ test("a write aimed at the system temp top level is blocked with actionable scra
   try {
     const scratch = join(f.root, "scratch");
     // The target does not exist yet and nothing is written: the guard only
-    // returns a verdict; canonicalization walks up to the existing /tmp.
+    // returns a verdict; canonicalization walks up to the active temp root.
     const blocked = guardToolPath(
       "write",
-      { path: "/tmp/pi-sigma-guard-top-level-notes.txt" },
+      { path: join(safeTempRoot(), "pi-sigma-guard-top-level-notes.txt") },
       f.workspace,
       [f.workspace],
       "write",
@@ -524,8 +526,16 @@ test("the default miniconda3 tree is permanently read-only and its sibling is al
 });
 
 test("a workspaceRoot inside miniconda3 is refused before child dispatch", () => {
-  const denyRoot = join(homedir(), "miniconda3");
-  assert.throws(() => resolveWorkspaceRoot(denyRoot, "/"), /permanently read-only for Pi Sigma children/);
+  const denyRoot = tempDir("pi-sigma-workspace-deny-");
+  const previous = process.env.PI_SIGMA_WRITE_DENY_ROOTS;
+  try {
+    process.env.PI_SIGMA_WRITE_DENY_ROOTS = JSON.stringify([denyRoot]);
+    assert.throws(() => resolveWorkspaceRoot(denyRoot, "/"), /permanently read-only for Pi Sigma children/);
+    assert.equal(WRITE_DENY_ROOTS.includes(join(homedir(), "miniconda3")), true);
+  } finally {
+    if (previous === undefined) delete process.env.PI_SIGMA_WRITE_DENY_ROOTS;
+    else process.env.PI_SIGMA_WRITE_DENY_ROOTS = previous;
+  }
 });
 
 test("PI_SIGMA_WRITE_DENY_ROOTS extends the permanent write denylist", () => {
