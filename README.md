@@ -57,7 +57,7 @@ profile 只能从这个集合里挑（`KNOWN_TOOLS`，`runtime/role-profile.ts:6
 #### 孩子的默认模型：`model:` 钉住
 
 frontmatter 还可以写一个可选的 `model:`，表示**这个角色的默认模型**（当前 `explorer`/`librarian` 钉在
-`opencode-go/omen-alpha`，`fixer` 钉在 `openai-codex/gpt-5.6-sol`——只读任务用轻模型、改代码用强模型）。派发时的优先级：
+`opencode-go/deepseek-v4-flash:high`，`fixer` 钉在 `openai-codex/gpt-5.6-sol`——只读任务用轻模型、改代码用强模型）。派发时的优先级：
 
 ```
 显式 model 参数  >  角色档案 model:  >  继承父会话模型

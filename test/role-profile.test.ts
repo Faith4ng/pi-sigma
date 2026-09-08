@@ -125,8 +125,10 @@ test("the shipped runtime/agents profiles equal the built-in fallback (drift gua
     // up by accident (`qwen3.8-flash` exists under two providers here).
     assert.ok(splitModelRef(file.model ?? ""), `${role}.md must pin a fully qualified "provider/model" default`);
   }
-  // `loadRoleProfile()` reads exactly that directory.
   assert.equal(loadRoleProfile("explorer").source, "file");
+  assert.equal(loadRoleProfile("explorer").model, "opencode-go/deepseek-v4-flash:high");
+  assert.equal(loadRoleProfile("librarian").model, "opencode-go/deepseek-v4-flash:high");
+  assert.notEqual(loadRoleProfile("fixer").model, "opencode-go/deepseek-v4-flash:high");
 });
 
 test("the built-in fallback carries no model pin (a missing file keeps inheriting the parent)", () => {
