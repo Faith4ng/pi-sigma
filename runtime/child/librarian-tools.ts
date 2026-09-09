@@ -11,8 +11,10 @@ const MAX_REDIRECTS = 5;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const DUCKDUCKGO_ENDPOINT = "https://html.duckduckgo.com/html/";
 const EXA_MCP_ENDPOINT = "https://mcp.exa.ai/mcp";
+const TAVILY_ENDPOINT = "https://api.tavily.com/search";
 
-export type WebProviderName = "duckduckgo" | "exa";
+export const WEB_PROVIDER_ORDER = ["exa", "tavily", "duckduckgo"] as const;
+export type WebProviderName = typeof WEB_PROVIDER_ORDER[number];
 
 export interface WebResearchProvider {
   readonly name: WebProviderName;
@@ -25,13 +27,13 @@ export interface SafeFetchResult {
   redirects: number;
 }
 
-interface SearchExecution {
+export interface SearchExecution {
   results: SearchResult[];
   provider: WebProviderName;
-  fallback?: {
-    from: "exa";
+  failures: Array<{
+    provider: WebProviderName;
     category: WebFailureCategory;
-  };
+  }>;
 }
 
 type SafeRedirectScope = "any-public" | "same-origin";
@@ -88,7 +90,7 @@ const fetchParameters = Type.Object({
   url: Type.String({ description: "HTTP or HTTPS URL" }),
 });
 
-const webSearch = makeSearchTool("web_search", "Web Search", "Search with Exa first and automatically fall back to guarded DuckDuckGo; returns titles, URLs, and snippets.");
+const webSearch = makeSearchTool("web_search", "Web Search", "Search the configured guarded provider chain; returns titles, URLs, and snippets.");
 const webFetch = makeFetchTool("web_fetch", "Web Fetch", "Fetch an HTTP(S) page and return readable text for source verification.");
 
 function makeSearchTool(name: string, label: string, description: string) {
@@ -117,8 +119,8 @@ function makeSearchTool(name: string, label: string, description: string) {
         const results = execution.results.slice(0, limit);
         const confidence = searchConfidence(params.query, results);
         const formatted = results.map(formatSearchResult).join("\n\n");
-        const fallbackNotice = execution.fallback
-          ? `${exaFallbackNotice(execution.fallback.category)}\n\n`
+        const fallbackNotice = execution.failures.length > 0
+          ? `${execution.failures.map((failure) => providerFallbackNotice(failure.provider, failure.category, execution.provider)).join("\n")}\n\n`
           : "";
         return {
           content: [{ type: "text", text: results.length > 0
@@ -128,7 +130,7 @@ function makeSearchTool(name: string, label: string, description: string) {
             query: params.query,
             preferredProvider,
             provider: execution.provider,
-            fallback: execution.fallback,
+            failures: execution.failures,
             results,
             confidence,
           },
@@ -182,21 +184,34 @@ function makeFetchTool(name: string, label: string, description: string) {
 
 class DuckDuckGoProvider implements WebResearchProvider {
   readonly name = "duckduckgo" as const;
+  readonly #options: WebProviderOptions;
+
+  constructor(options: WebProviderOptions = {}) {
+    this.#options = options;
+  }
 
   async search(query: string, _limit: number, signal?: AbortSignal): Promise<SearchResult[]> {
     const endpoint = `${DUCKDUCKGO_ENDPOINT}?q=${encodeURIComponent(query)}`;
-    const response = (await fetchSafeUrl(endpoint, signal)).response;
+    const response = (await fetchSafeUrl(
+      endpoint,
+      signal,
+      this.#options.fetchImpl ?? fetch,
+      this.#options.resolveHost ?? resolveHostAddresses,
+      this.#options.policy ?? parseEgressTrustPolicy(),
+    )).response;
     if (!response.ok) throw new WebRequestError(`web search returned HTTP ${response.status}`, "http");
     return parseDuckDuckGo(await response.text());
   }
 }
 
-export interface ExaProviderOptions {
+export interface WebProviderOptions {
   fetchImpl?: typeof fetch;
   resolveHost?: WebHostResolver;
   policy?: EgressTrustPolicy;
   env?: Readonly<Record<string, string | undefined>>;
 }
+
+export type ExaProviderOptions = WebProviderOptions;
 
 interface ExaMcpContext {
   fetchImpl: typeof fetch;
@@ -206,6 +221,66 @@ interface ExaMcpContext {
   sessionId?: string;
   sessionPromise?: Promise<void>;
   initialized: boolean;
+}
+
+class TavilyProvider implements WebResearchProvider {
+  readonly name = "tavily" as const;
+  readonly #options: WebProviderOptions;
+
+  constructor(options: WebProviderOptions = {}) {
+    this.#options = options;
+  }
+
+  async search(query: string, limit: number, signal?: AbortSignal): Promise<SearchResult[]> {
+    const key = tavilyApiKey(this.#options.env);
+    if (!key) throw new WebRequestError("Tavily requires TAVILY_API_KEY", "auth");
+    const fetched = await fetchSafeUrl(
+      TAVILY_ENDPOINT,
+      signal,
+      this.#options.fetchImpl ?? fetch,
+      this.#options.resolveHost ?? resolveHostAddresses,
+      this.#options.policy ?? parseEgressTrustPolicy(),
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
+        body: JSON.stringify({
+          query,
+          max_results: limit,
+          search_depth: "basic",
+          include_answer: false,
+          include_raw_content: false,
+        }),
+      },
+      "same-origin",
+    );
+    const raw = await fetched.response.text();
+    let payload: unknown;
+    try {
+      payload = JSON.parse(raw);
+    } catch {
+      payload = undefined;
+    }
+    // Parse successful results before inspecting text for failure keywords: result
+    // content can legitimately discuss authorization, quotas, or rate limits.
+    if (fetched.response.ok && isRecord(payload) && Array.isArray(payload.results)) {
+      return payload.results.flatMap((entry): SearchResult[] => {
+        if (!isRecord(entry) || typeof entry.url !== "string" || !entry.url) return [];
+        const title = (typeof entry.title === "string" && entry.title ? entry.title : entry.url).slice(0, 150);
+        const snippet = typeof entry.content === "string" ? entry.content.replace(/\s+/g, " ").trim().slice(0, 300) : undefined;
+        return [{ title, url: entry.url, snippet }];
+      });
+    }
+    const failureText = raw.slice(0, 500);
+    const category = fetched.response.status === 401 || fetched.response.status === 403 || looksLikeTavilyAuthFailure(failureText)
+      ? "auth"
+      : fetched.response.status === 429 || looksLikeTavilyRateLimit(failureText)
+        ? "rate_limit"
+        : "http";
+    if (!fetched.response.ok) {
+      throw new WebRequestError(`Tavily returned HTTP ${fetched.response.status}: ${raw.slice(0, 200)}`, category);
+    }
+    throw new WebRequestError(`Tavily returned invalid results: ${raw.slice(0, 200)}`, category);
+  }
 }
 
 class ExaProvider implements WebResearchProvider {
@@ -251,75 +326,83 @@ class ExaProvider implements WebResearchProvider {
   }
 }
 
-export function configuredWebProvider(): WebProviderName {
-  const value = process.env.PI_SIGMA_WEB_PROVIDER?.trim().toLowerCase();
-  if (!value || value === "exa") return "exa";
-  if (value === "duckduckgo") return "duckduckgo";
-  throw new WebFetchPolicyError(`invalid PI_SIGMA_WEB_PROVIDER: ${value}`);
+export function configuredWebProvider(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): WebProviderName {
+  const value = env.PI_SIGMA_WEB_PROVIDER?.trim().toLowerCase();
+  if (!value) return "exa";
+  if ((WEB_PROVIDER_ORDER as readonly string[]).includes(value)) return value as WebProviderName;
+  throw new WebFetchPolicyError(`invalid PI_SIGMA_WEB_PROVIDER: ${value}; legal values are ${WEB_PROVIDER_ORDER.join(" | ")}`);
+}
+
+export function tavilyApiKey(env: Readonly<Record<string, string | undefined>> = process.env): string {
+  return env.TAVILY_API_KEY?.trim() ?? "";
+}
+
+export function providerOrder(
+  requested: WebProviderName,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): WebProviderName[] {
+  return [requested, ...WEB_PROVIDER_ORDER.filter((name) => name !== requested)]
+    .filter((name) => name !== "tavily" || Boolean(tavilyApiKey(env)));
 }
 
 export function createWebResearchProvider(
   name: WebProviderName = configuredWebProvider(),
-  exaOptions: ExaProviderOptions = {},
+  options: WebProviderOptions = {},
 ): WebResearchProvider {
-  return name === "exa" ? new ExaProvider(exaOptions) : new DuckDuckGoProvider();
+  if (name === "exa") return new ExaProvider(options);
+  if (name === "tavily") return new TavilyProvider(options);
+  return new DuckDuckGoProvider(options);
 }
 
 export function exaApiKey(env: Readonly<Record<string, string | undefined>> = process.env): string {
   return env.EXA_API_KEY?.trim() ?? "";
 }
 
-export function exaFallbackNotice(category: WebFailureCategory): string {
-  const reason = category === "auth"
-    ? "EXA_API_KEY was rejected (401); check or replace it"
+export function providerFallbackNotice(
+  failedProvider: WebProviderName,
+  category: WebFailureCategory,
+  servedBy: WebProviderName,
+): string {
+  const advice = category === "auth"
+    ? ` Check or replace ${failedProvider === "tavily" ? "TAVILY_API_KEY" : "EXA_API_KEY"}.`
     : category === "rate_limit"
-      ? "Exa free quota is exhausted; configure EXA_API_KEY to remove the free-tier limit"
-      : "Exa search failed";
-  return `[Pi Sigma: ${reason} (${category}); using the guarded DuckDuckGo fallback]`;
+      ? ` Configure ${failedProvider === "tavily" ? "TAVILY_API_KEY" : "EXA_API_KEY"} or check its quota/credits.`
+      : "";
+  return `[Pi Sigma: ${failedProvider} failed (${category}); served by ${servedBy}]${advice}`;
 }
 
-async function searchWithFallback(
+export async function searchWithFallback(
   preferredProvider: WebProviderName,
   query: string,
   limit: number,
   signal?: AbortSignal,
+  options: WebProviderOptions = {},
 ): Promise<SearchExecution> {
-  if (preferredProvider === "duckduckgo") {
+  const env = options.env ?? process.env;
+  const order = providerOrder(preferredProvider, env);
+  const failures: SearchExecution["failures"] = [];
+  for (let index = 0; index < order.length; index += 1) {
+    const provider = order[index];
     try {
-      return {
-        provider: "duckduckgo",
-        results: await createWebResearchProvider("duckduckgo").search(query, limit, signal),
-      };
+      const results = await createWebResearchProvider(provider, options).search(query, limit, signal);
+      if (results.length > 0 || index === order.length - 1) return { provider, results, failures };
     } catch (error) {
       if (signal?.aborted || isAbortError(error)) throw error;
-      throw normalizeWebError(error, `${DUCKDUCKGO_ENDPOINT}?q=${encodeURIComponent(query)}`);
+      const normalized = normalizeWebError(error, providerEndpoint(provider, query));
+      failures.push({ provider, category: normalized.category });
     }
   }
+  const detail = failures.map(({ provider, category }) => `${provider} [${category}]`).join("; ");
+  const lastCategory = failures.at(-1)?.category ?? "network";
+  throw new WebFetchPolicyError(`web search failed: ${detail}`, lastCategory);
+}
 
-  try {
-    return {
-      provider: "exa",
-      results: await createWebResearchProvider("exa").search(query, limit, signal),
-    };
-  } catch (error) {
-    if (signal?.aborted || isAbortError(error)) throw error;
-    const exaError = normalizeWebError(error, EXA_MCP_ENDPOINT);
-    try {
-      return {
-        provider: "duckduckgo",
-        results: await createWebResearchProvider("duckduckgo").search(query, limit, signal),
-        fallback: { from: "exa", category: exaError.category },
-      };
-    } catch (fallbackError) {
-      if (signal?.aborted || isAbortError(fallbackError)) throw fallbackError;
-      const endpoint = `${DUCKDUCKGO_ENDPOINT}?q=${encodeURIComponent(query)}`;
-      const duckDuckGoError = normalizeWebError(fallbackError, endpoint);
-      throw new WebFetchPolicyError(
-        `Exa search failed [${exaError.category}] host=${webHost(EXA_MCP_ENDPOINT)}; DuckDuckGo fallback failed [${duckDuckGoError.category}] host=${webHost(endpoint)}`,
-        duckDuckGoError.category,
-      );
-    }
-  }
+function providerEndpoint(provider: WebProviderName, query: string): string {
+  if (provider === "exa") return EXA_MCP_ENDPOINT;
+  if (provider === "tavily") return TAVILY_ENDPOINT;
+  return `${DUCKDUCKGO_ENDPOINT}?q=${encodeURIComponent(query)}`;
 }
 
 /** Validate the URL and every address its hostname currently resolves to. */
@@ -848,6 +931,14 @@ function parseExaSearchResults(raw: string): SearchResult[] {
     });
   }
   return results;
+}
+
+function looksLikeTavilyAuthFailure(raw: string): boolean {
+  return /\b(?:invalid\s+api\s+key|unauthorized|forbidden)\b/i.test(raw);
+}
+
+function looksLikeTavilyRateLimit(raw: string): boolean {
+  return /(?:rate[ -]?limit|quota|credits?|exhausted)/i.test(raw);
 }
 
 function looksLikeExaAuthFailure(raw: string): boolean {

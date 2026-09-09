@@ -4,7 +4,7 @@ import {
   assertSafeWebUrl,
   createWebResearchProvider,
   exaApiKey,
-  exaFallbackNotice,
+  providerFallbackNotice,
   isBlockedIp,
   parseEgressTrustPolicy,
   WebFetchPolicyError,
@@ -131,12 +131,12 @@ test("Exa keeps results whose own text mentions 401, unauthorized, or rate limit
 });
 
 test("Exa fallback notices identify auth and rate-limit remediation", () => {
-  const auth = exaFallbackNotice("auth");
+  const auth = providerFallbackNotice("exa", "auth", "tavily");
   assert.match(auth, /auth/);
-  assert.match(auth, /EXA_API_KEY.*(?:check|replace)/i);
-  const rate = exaFallbackNotice("rate_limit");
+  assert.match(auth, /(?:check|replace).*EXA_API_KEY/i);
+  const rate = providerFallbackNotice("exa", "rate_limit", "duckduckgo");
   assert.match(rate, /rate_limit/);
-  assert.match(rate, /quota.*EXA_API_KEY/i);
+  assert.match(rate, /EXA_API_KEY.*quota/i);
 });
 
 test("default policy blocks private and fake-IP addresses in both families", () => {

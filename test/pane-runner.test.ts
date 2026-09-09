@@ -159,6 +159,24 @@ test("childEnv forwards EXA_API_KEY only to librarians, including an absent-key 
   }
 });
 
+test("childEnv forwards TAVILY_API_KEY only to librarians, including an absent-key empty value", () => {
+  const previous = process.env.TAVILY_API_KEY;
+  const options = (role: ChildRunOptions["role"]) => ({
+    role, taskId: "task", parentSessionPath: "parent", name: "child",
+  }) as ChildRunOptions;
+  try {
+    process.env.TAVILY_API_KEY = "tavily-test-key-not-real";
+    assert.equal(childEnv(options("librarian")).TAVILY_API_KEY, "tavily-test-key-not-real");
+    assert.equal("TAVILY_API_KEY" in childEnv(options("fixer")), false);
+    assert.equal("TAVILY_API_KEY" in childEnv(options("explorer")), false);
+    delete process.env.TAVILY_API_KEY;
+    assert.equal(childEnv(options("librarian")).TAVILY_API_KEY, "");
+  } finally {
+    if (previous === undefined) delete process.env.TAVILY_API_KEY;
+    else process.env.TAVILY_API_KEY = previous;
+  }
+});
+
 test("childEnv forwards PI_SIGMA_WEB_PROVIDER only to librarians, including an absent value", () => {
   const previous = process.env.PI_SIGMA_WEB_PROVIDER;
   const options = (role: ChildRunOptions["role"]) => ({

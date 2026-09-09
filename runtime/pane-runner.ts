@@ -604,6 +604,7 @@ export function childEnv(options: ChildRunOptions): Record<string, string> {
     PI_SIGMA_EGRESS_TRUST: process.env.PI_SIGMA_EGRESS_TRUST ?? "",
     ...(options.role === "librarian" ? {
       EXA_API_KEY: process.env.EXA_API_KEY ?? "",
+      TAVILY_API_KEY: process.env.TAVILY_API_KEY ?? "",
       PI_SIGMA_WEB_PROVIDER: process.env.PI_SIGMA_WEB_PROVIDER ?? "",
     } : {}),
   };
