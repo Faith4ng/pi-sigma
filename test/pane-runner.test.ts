@@ -159,6 +159,24 @@ test("childEnv forwards EXA_API_KEY only to librarians, including an absent-key 
   }
 });
 
+test("childEnv forwards PI_SIGMA_WEB_PROVIDER only to librarians, including an absent value", () => {
+  const previous = process.env.PI_SIGMA_WEB_PROVIDER;
+  const options = (role: ChildRunOptions["role"]) => ({
+    role, taskId: "task", parentSessionPath: "parent", name: "child",
+  }) as ChildRunOptions;
+  try {
+    process.env.PI_SIGMA_WEB_PROVIDER = "duckduckgo";
+    assert.equal(childEnv(options("librarian")).PI_SIGMA_WEB_PROVIDER, "duckduckgo");
+    assert.equal("PI_SIGMA_WEB_PROVIDER" in childEnv(options("fixer")), false);
+    assert.equal("PI_SIGMA_WEB_PROVIDER" in childEnv(options("explorer")), false);
+    delete process.env.PI_SIGMA_WEB_PROVIDER;
+    assert.equal(childEnv(options("librarian")).PI_SIGMA_WEB_PROVIDER, "");
+  } finally {
+    if (previous === undefined) delete process.env.PI_SIGMA_WEB_PROVIDER;
+    else process.env.PI_SIGMA_WEB_PROVIDER = previous;
+  }
+});
+
 test("a fresh child names a new session, a resumed child continues the file (D16/D17)", () => {
   // A typed fixture, not `as never`: the cast disabled checking for this whole
   // call site (and made the spreads below illegal), which is precisely how the
