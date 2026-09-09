@@ -170,6 +170,34 @@ supervisor 是终止信号——那等于"你刚答完话，任务就被判死"�
 由 `childEnv()` 注入；手设不会提高权限（守卫只认自己算出来的根）。其中
 `PI_SIGMA_WORKSPACE_ROOT` 只参与上文那条一致性自检（只会多报一条告警，不会放宽任何判定）。
 
+### librarian 的 web 出口信任（透明代理 / fake-IP）
+
+librarian 的 `web_search` / `web_fetch` 在放行前会校验目标主机的**每一个**解析地址，默认拒绝 loopback、
+RFC1918、CGNAT、link-local、ULA、云 metadata 和 `198.18.0.0/15`。这在 Clash/mihomo 一类**透明代理 + fake-IP**
+网络里会误伤：DNS 返回的是代理伪造的地址，读起来就是私网地址，于是报
+`web_fetch blocked <host>: <addr> is ...`——很容易被误读成"被沙箱拦了"（pi 本身没有内建 sandbox）。
+
+两个开关都由**父侧**决定，并经 `childEnv()` 显式转发，子会话不能自行放宽：
+
+| 环境变量 | 默认 | 作用 |
+|---|---|---|
+| `PI_SIGMA_EGRESS_TRUST` | 空 | 设 `proxy` 时信任 Clash/mihomo 的 fake-IP 默认段：IPv4 `198.18.0.0/15`、IPv6 `fdfe:dcba:9876::/48`（即 `fake-ip-range` / `fake-ip-range-v6` 的默认值）。其他值直接报错 |
+| `PI_SIGMA_TRUSTED_EGRESS_CIDRS` | 空 | 逗号分隔的信任段，**IPv4 与 IPv6 都收**（裸 IP 等价 `/32`、`/128`；`::ffff:a.b.c.d` 按 IPv4 处理），与 `proxy` 叠加生效。任一条目非法即 fail-closed 并点名该条目 |
+
+信任只作用于**解析出来的地址**：主机名级拦截（`localhost`、`*.localhost`、`metadata.*`）任何模式下都不放宽，
+未列入信任的 RFC1918 / ULA / loopback 也照旧拒绝；默认姿态是"什么都不信"。被拦时报错会给出该地址属于哪类保留段，
+以及能覆盖它的 CIDR 和 `PI_SIGMA_EGRESS_TRUST=proxy` 两条修复路径。
+
+排障顺序：
+
+1. 确认是不是 fake-IP：
+   `node --input-type=module -e "import('node:dns/promises').then(async ({lookup}) => console.log(await lookup('<host>', {all: true, verbatim: true})))"`
+2. 返回 `198.18.x.x` 或 `fdfe:dcba:9876::*` → 按报错里的提示补 CIDR，或直接 `export PI_SIGMA_EGRESS_TRUST=proxy`
+3. **必须重启 pi**：`childEnv()` 读的是父进程环境，`/reload` 不会改变已运行进程的 env
+
+安全边界：信任某个 CIDR 等于"该网段内的任何 DNS 答案都放行"，所以只填你自己代理的伪造段；
+不要用 `0.0.0.0/0` 或 `::/0` 把整层 SSRF 防护关掉。
+
 ## 部署形态（有意为之，别踩）
 
 本仓库是一个 **pi package**（`package.json` 的 `pi.extensions` 声明入口为 `./runtime/main.ts`），

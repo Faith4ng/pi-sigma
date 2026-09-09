@@ -595,13 +595,11 @@ export function childEnv(options: ChildRunOptions): Record<string, string> {
     // state reporter (D21).
     PI_SIGMA_SESSION_LINKED: options.sessionLaunchPath ? "1" : "",
     PI_SIGMA_HOME: process.env.HOME ?? "",
-    // The web egress allowlist for the librarian role is a *parent* decision: a
-    // child must not be able to widen its own SSRF guard. It is also forwarded
-    // explicitly because `createChildTab` hands the pane an env map, so anything
-    // not listed here never reaches the child — measured: a librarian could not
-    // fetch anything because this fake-IP proxy range (198.18.0.0/15) reads as a
-    // private address to the guard.
+    // Librarian egress trust is a *parent* decision: both explicit IPv4/IPv6
+    // CIDRs and proxy mode are forwarded because `createChildTab` supplies an
+    // explicit env map. A child session therefore cannot widen its SSRF policy.
     PI_SIGMA_TRUSTED_EGRESS_CIDRS: process.env.PI_SIGMA_TRUSTED_EGRESS_CIDRS ?? "",
+    PI_SIGMA_EGRESS_TRUST: process.env.PI_SIGMA_EGRESS_TRUST ?? "",
   };
 }
 

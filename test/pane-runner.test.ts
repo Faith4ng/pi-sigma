@@ -16,6 +16,7 @@ import {
   childBrief,
   childClaimTtlMs,
   childExtensions,
+  childEnv,
   CHILD_TAB_SWEEP_THROTTLE_MS,
   closeRetainedChildTabsForSessionShutdown,
   focusChildTab,
@@ -122,6 +123,22 @@ test("a child is delivered the manager's envelope, not the bare task", () => {
 test("a missing or blank envelope falls back to the raw task", () => {
   assert.equal(childBrief({ role: "explorer", prompt: "raw task" } as never), "raw task");
   assert.equal(childBrief({ role: "explorer", prompt: "raw task", childPrompt: "   " } as never), "raw task");
+});
+
+test("childEnv explicitly forwards the parent's egress trust mode", () => {
+  const previous = process.env.PI_SIGMA_EGRESS_TRUST;
+  const options = {
+    role: "librarian", taskId: "task", parentSessionPath: "parent", name: "child",
+  } as ChildRunOptions;
+  try {
+    process.env.PI_SIGMA_EGRESS_TRUST = "proxy";
+    assert.equal(childEnv(options).PI_SIGMA_EGRESS_TRUST, "proxy");
+    delete process.env.PI_SIGMA_EGRESS_TRUST;
+    assert.equal(childEnv(options).PI_SIGMA_EGRESS_TRUST, "");
+  } finally {
+    if (previous === undefined) delete process.env.PI_SIGMA_EGRESS_TRUST;
+    else process.env.PI_SIGMA_EGRESS_TRUST = previous;
+  }
 });
 
 test("a fresh child names a new session, a resumed child continues the file (D16/D17)", () => {

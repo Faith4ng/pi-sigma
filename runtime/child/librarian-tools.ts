@@ -63,6 +63,20 @@ class WebRequestError extends Error {
 
 export type WebHostResolver = (hostname: string) => Promise<readonly string[]>;
 
+export interface IpCidr {
+  readonly family: 4 | 6;
+  readonly prefix: number;
+  readonly bytes: Uint8Array;
+}
+
+export interface EgressTrustPolicy {
+  readonly cidrs: readonly IpCidr[];
+  readonly trustProxyRanges: boolean;
+}
+
+// Defaults from Clash/mihomo's `fake-ip-range` and `fake-ip-range-v6` settings.
+export const PROXY_FAKE_IP_CIDRS = ["198.18.0.0/15", "fdfe:dcba:9876::/48"] as const;
+
 const resolveHostAddresses: WebHostResolver = async (hostname) => {
   const records = await lookup(hostname, { all: true, verbatim: true });
   return records.map((record) => record.address);
@@ -260,7 +274,7 @@ async function searchWithFallback(
 export async function assertSafeWebUrl(
   input: string,
   resolveHost: WebHostResolver = resolveHostAddresses,
-  trustedEgressCidrs: readonly string[] = trustedEgressCidrsFromEnv(),
+  policy: EgressTrustPolicy = parseEgressTrustPolicy(),
 ): Promise<URL> {
   let parsed: URL;
   try {
@@ -288,12 +302,13 @@ export async function assertSafeWebUrl(
     throw normalizeWebError(error, parsed.toString());
   }
   if (addresses.length === 0) throw new WebFetchPolicyError(`web_fetch could not resolve host: ${hostname}`);
-  const blocked = addresses.find((address) => isBlockedIp(address, trustedEgressCidrs));
+  const blocked = addresses.find((address) => isBlockedIp(address, policy));
   if (blocked) {
-    const fakeIpHint = isSyntheticProxyAddress(blocked)
-      ? `; DNS returned a synthetic proxy address (set PI_SIGMA_TRUSTED_EGRESS_CIDRS=198.18.0.0/15 only when this network proxy is trusted)`
+    const detail = describeBlockedAddress(blocked);
+    const remediation = detail.coveringCidr
+      ? `; if this is your transparent proxy's fake-IP range, add "${detail.coveringCidr}" to PI_SIGMA_TRUSTED_EGRESS_CIDRS (IPv4/IPv6 CIDRs, comma-separated)${detail.coveringCidr === "fc00::/7" ? " (this trusts the broad ULA range)" : ""} or set PI_SIGMA_EGRESS_TRUST=proxy`
       : "";
-    throw new WebFetchPolicyError(`web_fetch blocked ${hostname}: resolves to private address ${blocked}${fakeIpHint}`);
+    throw new WebFetchPolicyError(`web_fetch blocked ${hostname}: ${blocked} is ${detail.reason}${remediation}`);
   }
   return parsed;
 }
@@ -304,15 +319,15 @@ export async function fetchSafeUrl(
   signal?: AbortSignal,
   fetchImpl: typeof fetch = fetch,
   resolveHost: WebHostResolver = resolveHostAddresses,
-  trustedEgressCidrs: readonly string[] = trustedEgressCidrsFromEnv(),
+  policy: EgressTrustPolicy = parseEgressTrustPolicy(),
   requestInit: RequestInit = {},
   redirectScope: SafeRedirectScope = "any-public",
 ): Promise<SafeFetchResult> {
-  let current = (await assertSafeWebUrl(input, resolveHost, trustedEgressCidrs)).toString();
+  let current = (await assertSafeWebUrl(input, resolveHost, policy)).toString();
   let redirects = 0;
 
   while (true) {
-    await assertSafeWebUrl(current, resolveHost, trustedEgressCidrs);
+    await assertSafeWebUrl(current, resolveHost, policy);
     let response: Response;
     try {
       const headers = new Headers(requestInit.headers);
@@ -366,7 +381,7 @@ async function exaMcpRequest(method: string, params: Record<string, unknown>, si
     signal,
     fetch,
     resolveHostAddresses,
-    trustedEgressCidrsFromEnv(),
+    parseEgressTrustPolicy(),
     { method: "POST", headers, body },
     "same-origin",
   );
@@ -421,7 +436,7 @@ async function exaMcpRequestWithoutSession(
     signal,
     fetch,
     resolveHostAddresses,
-    trustedEgressCidrsFromEnv(),
+    parseEgressTrustPolicy(),
     { method: "POST", headers, body },
     "same-origin",
   );
@@ -487,13 +502,65 @@ export function isBlockedHostname(hostname: string): boolean {
     || value === "instance-data.ec2.internal";
 }
 
-export function isBlockedIp(address: string, trustedEgressCidrs: readonly string[] = []): boolean {
-  const value = address.replace(/^\[|\]$/g, "").split("%")[0];
-  const family = isIP(value);
-  if (family === 4 && isSyntheticProxyAddress(value) && trustedEgressCidrs.some((cidr) => matchesIpv4Cidr(value, cidr))) return false;
-  if (family === 4) return isBlockedIpv4(value);
-  if (family === 6) return isBlockedIpv6(value);
-  return false;
+export function parseEgressTrustPolicy(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): EgressTrustPolicy {
+  const trustValue = env.PI_SIGMA_EGRESS_TRUST?.trim().toLowerCase() ?? "";
+  if (trustValue !== "" && trustValue !== "proxy") {
+    throw new WebFetchPolicyError(`invalid PI_SIGMA_EGRESS_TRUST value: ${env.PI_SIGMA_EGRESS_TRUST}; legal values are empty or proxy`);
+  }
+
+  const raw = env.PI_SIGMA_TRUSTED_EGRESS_CIDRS?.trim() ?? "";
+  const entries = raw ? raw.split(",").map((entry) => entry.trim()) : [];
+  const cidrs = entries.map((entry) => parseIpCidrEntry(entry));
+  if (trustValue === "proxy") cidrs.push(...PROXY_FAKE_IP_CIDRS.map((entry) => parseIpCidrEntry(entry)));
+  return { cidrs, trustProxyRanges: trustValue === "proxy" };
+}
+
+export function isBlockedIp(address: string, policy: EgressTrustPolicy = { cidrs: [], trustProxyRanges: false }): boolean {
+  const normalized = normalizeIpAddress(address);
+  if (!normalized) return true;
+  if (policy.cidrs.some((cidr) => matchesCidr(normalized.family, normalized.bytes, cidr))) return false;
+  if (normalized.family === 4) return isBlockedIpv4(bytesToIpv4(normalized.bytes));
+  return isBlockedIpv6Bytes(normalized.bytes);
+}
+
+export function describeBlockedAddress(address: string): { family: 4 | 6; reason: string; coveringCidr?: string } {
+  const raw = address.replace(/^\[|\]$/g, "").split("%")[0];
+  const groups = expandIpv6(raw);
+  const mapped = groups && isMappedIpv4(groups);
+  const normalized = normalizeIpAddress(address);
+  if (!normalized) return { family: raw.includes(":") ? 6 : 4, reason: "an invalid IP address" };
+
+  if (normalized.family === 4) {
+    const [first, second] = normalized.bytes;
+    const coveringCidr = first === 198 && (second === 18 || second === 19) ? "198.18.0.0/15" : undefined;
+    let reason = "a blocked private address";
+    if (first === 0) reason = "unspecified";
+    else if (first === 127) reason = "loopback";
+    else if (first === 169 && second === 254) reason = "link-local";
+    else if (first === 10 || (first === 172 && second >= 16 && second <= 31) || (first === 192 && second === 168)) reason = "RFC1918 private";
+    else if (first === 100 && second >= 64 && second <= 127) reason = "CGNAT (100.64.0.0/10)";
+    else if (coveringCidr) reason = "benchmarking-fake-IP (198.18.0.0/15)";
+    if (mapped) reason = `IPv4-mapped private (${reason})`;
+    return { family: 4, reason, coveringCidr };
+  }
+
+  const first = (normalized.bytes[0] << 8) | normalized.bytes[1];
+  const allZero = normalized.bytes.every((byte) => byte === 0);
+  const loopback = normalized.bytes.slice(0, 15).every((byte) => byte === 0) && normalized.bytes[15] === 1;
+  if (allZero) return { family: 6, reason: "unspecified" };
+  if (loopback) return { family: 6, reason: "loopback" };
+  if ((first & 0xffc0) === 0xfe80) return { family: 6, reason: "link-local" };
+  if ((first & 0xfe00) === 0xfc00) {
+    const fake = matchesCidr(6, normalized.bytes, parseIpCidrEntry(PROXY_FAKE_IP_CIDRS[1]));
+    return {
+      family: 6,
+      reason: fake ? "ULA (fc00::/7) in mihomo fake-IP range" : "ULA (fc00::/7)",
+      coveringCidr: fake ? PROXY_FAKE_IP_CIDRS[1] : "fc00::/7",
+    };
+  }
+  return { family: 6, reason: "a blocked private address" };
 }
 
 function normalizeHostname(hostname: string): string {
@@ -501,8 +568,8 @@ function normalizeHostname(hostname: string): string {
 }
 
 function isBlockedIpv4(address: string): boolean {
-  const octets = address.split(".").map(Number);
-  if (octets.length !== 4 || octets.some((octet) => !Number.isInteger(octet) || octet < 0 || octet > 255)) return true;
+  const octets = parseIpv4(address);
+  if (!octets) return true;
   const [first, second] = octets;
   return first === 0
     || first === 10
@@ -514,20 +581,70 @@ function isBlockedIpv4(address: string): boolean {
     || (first === 198 && second >= 18 && second <= 19);
 }
 
-export function trustedEgressCidrsFromEnv(): string[] {
-  const raw = process.env.PI_SIGMA_TRUSTED_EGRESS_CIDRS?.trim();
-  if (!raw) return [];
-  const cidrs = raw.split(",").map((value) => value.trim()).filter(Boolean);
-  for (const cidr of cidrs) {
-    const parts = cidr.split("/");
-    const network = parts[0] ?? "";
-    const prefix = parts[1] ?? "";
-    const prefixNumber = Number(prefix);
-    if (parts.length !== 2 || isIP(network) !== 4 || !Number.isInteger(prefixNumber) || prefixNumber < 0 || prefixNumber > 32) {
-      throw new WebFetchPolicyError(`invalid PI_SIGMA_TRUSTED_EGRESS_CIDRS entry: ${cidr}`);
-    }
+function parseIpCidrEntry(entry: string): IpCidr {
+  const parts = entry.split("/");
+  if (!entry || parts.length > 2) throw invalidCidr(entry);
+  const address = parts[0] ?? "";
+  const normalized = normalizeIpAddress(address);
+  if (!normalized) throw invalidCidr(entry);
+  let prefix = parts.length === 1 ? (normalized.family === 4 ? 32 : 128) : Number(parts[1]);
+  if (!Number.isInteger(prefix)) throw invalidCidr(entry);
+
+  const originalGroups = expandIpv6(address.replace(/^\[|\]$/g, "").split("%")[0]);
+  if (normalized.family === 4 && originalGroups && isMappedIpv4(originalGroups)) {
+    if (parts.length === 1) prefix = 32;
+    else if (prefix >= 96 && prefix <= 128) prefix -= 96;
+    else throw invalidCidr(entry);
   }
-  return cidrs;
+  const max = normalized.family === 4 ? 32 : 128;
+  if (prefix < 0 || prefix > max) throw invalidCidr(entry);
+  return { family: normalized.family, prefix, bytes: normalized.bytes };
+}
+
+function invalidCidr(entry: string): WebFetchPolicyError {
+  return new WebFetchPolicyError(`invalid PI_SIGMA_TRUSTED_EGRESS_CIDRS entry: ${entry || "<empty>"}`);
+}
+
+function normalizeIpAddress(address: string): { family: 4 | 6; bytes: Uint8Array } | undefined {
+  const value = address.replace(/^\[|\]$/g, "").split("%")[0];
+  if (isIP(value) === 4) {
+    const octets = parseIpv4(value);
+    return octets ? { family: 4, bytes: Uint8Array.from(octets) } : undefined;
+  }
+  if (isIP(value) !== 6) return undefined;
+  const groups = expandIpv6(value);
+  if (!groups) return undefined;
+  if (isMappedIpv4(groups)) {
+    return { family: 4, bytes: Uint8Array.from([groups[6] >> 8, groups[6] & 0xff, groups[7] >> 8, groups[7] & 0xff]) };
+  }
+  const bytes = new Uint8Array(16);
+  groups.forEach((group, index) => { bytes[index * 2] = group >> 8; bytes[index * 2 + 1] = group & 0xff; });
+  return { family: 6, bytes };
+}
+
+function matchesCidr(family: 4 | 6, bytes: Uint8Array, cidr: IpCidr): boolean {
+  if (family !== cidr.family || bytes.length !== cidr.bytes.length) return false;
+  const wholeBytes = Math.floor(cidr.prefix / 8);
+  for (let index = 0; index < wholeBytes; index += 1) if (bytes[index] !== cidr.bytes[index]) return false;
+  const remaining = cidr.prefix % 8;
+  if (!remaining) return true;
+  const mask = (0xff << (8 - remaining)) & 0xff;
+  return (bytes[wholeBytes] & mask) === (cidr.bytes[wholeBytes] & mask);
+}
+
+function bytesToIpv4(bytes: Uint8Array): string {
+  return `${bytes[0]}.${bytes[1]}.${bytes[2]}.${bytes[3]}`;
+}
+
+function isMappedIpv4(groups: readonly number[]): boolean {
+  return groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff;
+}
+
+function isBlockedIpv6Bytes(bytes: Uint8Array): boolean {
+  const first = (bytes[0] << 8) | bytes[1];
+  const unspecifiedOrLoopback = bytes.every((byte) => byte === 0)
+    || (bytes.slice(0, 15).every((byte) => byte === 0) && bytes[15] === 1);
+  return unspecifiedOrLoopback || (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80;
 }
 
 /** Normalize transport failures without exposing query strings or credentials. */
@@ -569,42 +686,10 @@ function classifyWebError(error: unknown): WebFailureCategory {
   return "network";
 }
 
-function isSyntheticProxyAddress(address: string): boolean {
-  const octets = parseIpv4(address);
-  return Boolean(octets && octets[0] === 198 && (octets[1] === 18 || octets[1] === 19));
-}
-
-function matchesIpv4Cidr(address: string, cidr: string): boolean {
-  const [network, prefix] = cidr.split("/");
-  const ipNumber = ipv4Number(parseIpv4(address));
-  const networkNumber = ipv4Number(parseIpv4(network));
-  const prefixNumber = Number(prefix);
-  if (ipNumber === undefined || networkNumber === undefined || !Number.isInteger(prefixNumber) || prefixNumber < 0 || prefixNumber > 32) return false;
-  const mask = prefixNumber === 0 ? 0 : (0xffffffff << (32 - prefixNumber)) >>> 0;
-  return ((ipNumber & mask) >>> 0) === ((networkNumber & mask) >>> 0);
-}
-
 function parseIpv4(address: string): [number, number, number, number] | undefined {
   const octets = address.split(".").map(Number);
   if (octets.length !== 4 || octets.some((octet) => !Number.isInteger(octet) || octet < 0 || octet > 255)) return undefined;
   return octets as [number, number, number, number];
-}
-
-function ipv4Number(octets: [number, number, number, number] | undefined): number | undefined {
-  if (!octets) return undefined;
-  return (((octets[0] << 24) >>> 0) | (octets[1] << 16) | (octets[2] << 8) | octets[3]) >>> 0;
-}
-
-function isBlockedIpv6(address: string): boolean {
-  const groups = expandIpv6(address);
-  if (!groups || groups.length !== 8) return true;
-  const first = groups[0];
-  const unspecifiedOrLoopback = groups.every((group) => group === 0) || (groups.slice(0, 7).every((group) => group === 0) && groups[7] === 1);
-  const uniqueLocal = (first & 0xfe00) === 0xfc00;
-  const linkLocal = (first & 0xffc0) === 0xfe80;
-  const mappedIpv4 = groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff;
-  const mappedAddress = `${groups[6] >> 8}.${groups[6] & 0xff}.${groups[7] >> 8}.${groups[7] & 0xff}`;
-  return unspecifiedOrLoopback || uniqueLocal || linkLocal || (mappedIpv4 && isBlockedIpv4(mappedAddress));
 }
 
 function expandIpv6(address: string): number[] | undefined {
