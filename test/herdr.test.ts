@@ -26,6 +26,7 @@ import {
   herdrCliAsync,
   isHerdrNotFoundError,
   parseStatus,
+  status,
   toAgentName,
   toPaneLabel,
 } from "../runtime/herdr.ts";
@@ -95,6 +96,33 @@ update:
   restart_needed: no
 `;
 
+/** herdr 0.9.0 text report: the server's socket-protocol line was renamed. */
+const STATUS_TEXT_090 = `client:
+  version: 0.9.0
+  channel: stable
+  protocol: 22
+  endpoint_protocol_generation: 1
+
+server:
+  status: running
+  version: 0.9.0
+  endpoint_compatible: yes
+  private_protocol: 22
+  private_protocol_compatible: yes
+  socket: /home/oyxl/.config/herdr/herdr.sock
+
+update:
+  restart_needed: no
+  server_binary_stale: no
+`;
+
+/** `herdr status --json` (0.9.0): stable field names, no text scraping. */
+const STATUS_JSON_090 =
+  '{"client":{"version":"0.9.0","channel":"stable","protocol":22,"endpoint_protocol_generation":1,' +
+  '"binary":"/home/oyxl/.local/bin/herdr"},"server":{"status":"running","running":true,"version":"0.9.0",' +
+  '"protocol":22,"capabilities":{"surface_interest":true},"compatible":true,"endpoint_compatible":true,' +
+  '"socket":"/home/oyxl/.config/herdr/herdr.sock"},"update":{"restart_needed":false}}';
+
 test("detectContext gates on the herdr environment", () => {
   assert.equal(detectContext({}).available, false);
   assert.match(detectContext({}).reason ?? "", /HERDR_ENV/);
@@ -123,8 +151,74 @@ test("parseStatus reads the live text format", () => {
   assert.equal(down.compatible, false);
 
   // A protocol bump must fail the gate loudly rather than silently misbehave.
-  const newer = parseStatus(STATUS_TEXT.replace("protocol: 20\n  compatible: yes", "protocol: 21\n  compatible: no"));
+  const newer = parseStatus(STATUS_TEXT.replace("protocol: 20\n  compatible: yes", "protocol: 23\n  compatible: no"));
   assert.equal(newer.compatible, false);
+});
+
+test("parseStatus reads the herdr 0.9.0 text report (private_protocol)", () => {
+  const info = parseStatus(STATUS_TEXT_090);
+  assert.equal(info.serverRunning, true);
+  assert.equal(info.serverVersion, "0.9.0");
+  assert.equal(info.serverProtocol, 22);
+  assert.equal(info.clientProtocol, 22);
+  assert.equal(info.compatible, true);
+  assert.equal(info.socket, "/home/oyxl/.config/herdr/herdr.sock");
+  // A protocol this layer has not been measured against stays refused even
+  // when herdr itself claims the client/server pair is compatible.
+  const unknown = parseStatus(STATUS_TEXT_090.replace("private_protocol: 22", "private_protocol: 23"));
+  assert.equal(unknown.serverProtocol, 23);
+  assert.equal(unknown.compatible, false);
+});
+
+test("parseStatus reads `herdr status --json`", () => {
+  const info = parseStatus(STATUS_JSON_090);
+  assert.equal(info.serverRunning, true);
+  assert.equal(info.serverProtocol, 22);
+  assert.equal(info.serverVersion, "0.9.0");
+  assert.equal(info.clientProtocol, 22);
+  assert.equal(info.compatible, true);
+  assert.equal(info.socket, "/home/oyxl/.config/herdr/herdr.sock");
+  // `{id, result}` envelopes are accepted too (other herdr commands use them).
+  const enveloped = parseStatus(`{"id":"cli:status","result":${STATUS_JSON_090}}`);
+  assert.equal(enveloped.serverProtocol, 22);
+  // The CLI's own error JSON must not be mistaken for a status report.
+  assert.equal(parseStatus('{"error":{"code":"unknown_flag","message":"no such flag"}}').serverProtocol, null);
+  assert.equal(parseStatus('{"error":{"code":"unknown_flag"}}').serverRunning, false);
+});
+
+test("status() prefers `--json` and falls back to text on herdr 0.8.x", () => {
+  const previous = process.env.HERDR_BIN_PATH;
+  // herdr 0.9.0: the structured report is the primary read.
+  process.env.HERDR_BIN_PATH = withStub(
+    "status-json",
+    `printf '%s' '${STATUS_JSON_090}'\n`,
+  );
+  try {
+    const info = status();
+    assert.equal(info.serverProtocol, 22);
+    assert.equal(info.serverRunning, true);
+  } finally {
+    process.env.HERDR_BIN_PATH = previous;
+  }
+
+  // herdr 0.8.x: `--json` is an unknown flag, so the error envelope must not be
+  // mistaken for a report and the plain-text form has to be re-read.
+  process.env.HERDR_BIN_PATH = withStub(
+    "status-old",
+    [
+      `if [ "$2" = "--json" ]; then printf '{"id":"cli:status","error":{"code":"unknown_flag","message":"unexpected --json"}}' 1>&2; exit 2; fi`,
+      `printf 'client:\\n  version: 0.8.2\\n  protocol: 20\\n\\nserver:\\n  status: running\\n  version: 0.8.2\\n  protocol: 20\\n  compatible: yes\\n  socket: /tmp/h.sock\\n\\n'`,
+    ].join("\n"),
+  );
+  try {
+    const info = status();
+    assert.equal(info.serverProtocol, 20);
+    assert.equal(info.serverRunning, true);
+    assert.equal(info.compatible, true);
+    assert.equal(info.socket, "/tmp/h.sock");
+  } finally {
+    process.env.HERDR_BIN_PATH = previous;
+  }
 });
 
 test("agent names satisfy herdr's [a-z][a-z0-9_-]{0,31} rule", () => {

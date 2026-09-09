@@ -6,16 +6,28 @@
  *     Stable across protocol changes; the JSON envelope is single-line.
  *   - Unix socket NDJSON for high-frequency reads and event push (subscribe).
  *
- * Every fact encoded here was measured against a live server (protocol 20) in
- * DESIGN-v2.md §14. Do not "simplify" the guards: each one closes a landmine
- * that was found empirically.
+ * Every fact encoded here was measured against a live server (protocol 20,
+ * herdr 0.8.2) in DESIGN-v2.md §14. Do not "simplify" the guards: each one
+ * closes a landmine that was found empirically.
  */
 import { execFile, execFileSync } from "node:child_process";
 import net from "node:net";
 import { EventEmitter } from "node:events";
 import { classifyClaim, readTabClaim } from "./tab-claims.ts";
 
-export const SUPPORTED_HERDR_PROTOCOL = 20 as const;
+/**
+ * Socket protocol numbers this client layer has been measured against.
+ *   20 — herdr 0.8.2 (the original DESIGN-v2 §14 measurements).
+ *   22 — herdr 0.9.0 (re-measured 2026-09-09 via `npm run probe:herdr` and
+ *        `npm run probe:pane`; the client/server split changed the *status*
+ *        field names, not the method/event names this layer uses).
+ *
+ * A number outside this set means the wire contract is unverified, so the
+ * dispatch gate refuses. Never add a number here without re-running the probe
+ * harness against that herdr build — the whole point of the gate is that a
+ * silent protocol drift is worse than a loud refusal.
+ */
+export const SUPPORTED_HERDR_PROTOCOLS = [20, 22] as const;
 
 // ──────────────────────────────────────────────────────────── wire types ────
 
@@ -342,15 +354,66 @@ export async function herdrCliAsync(args: string[], opts: { timeoutMs?: number }
   return decodeHerdrOutput(args, exitCode, stdout, stderr);
 }
 
-export function parseStatus(text: string): StatusInfo {
-  const grab = (section: string, key: string): string | null => {
+/** Protocol support is a set membership test, never a bare equality check. */
+export function isSupportedProtocol(protocol: number | null): boolean {
+  return protocol !== null && (SUPPORTED_HERDR_PROTOCOLS as readonly number[]).includes(protocol);
+}
+
+/**
+ * `herdr status --json` (herdr ≥ 0.9). Returns null for anything that is not
+ * that envelope — notably the CLI's own `{"error":…}` reply when `--json` is
+ * not a supported flag (herdr 0.8.x), which must fall through to the text form.
+ */
+function parseStatusJson(text: string): StatusInfo | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("{")) return null;
+  let payload: any;
+  try {
+    payload = JSON.parse(trimmed.split("\n").filter((line) => line.trim().startsWith("{"))[0] ?? trimmed);
+  } catch {
+    return null;
+  }
+  // Some herdr commands wrap the body in `{id, result}`; `status` does not.
+  const body = payload?.client || payload?.server ? payload : payload?.result;
+  const client = body?.client ?? {};
+  const server = body?.server ?? {};
+  if (!body?.client && !body?.server) return null;
+  const serverProtocol =
+    typeof server.protocol === "number"
+      ? server.protocol
+      : typeof server.private_protocol === "number"
+        ? server.private_protocol
+        : null;
+  const compat = server.compatible ?? server.private_protocol_compatible;
+  return {
+    clientVersion: typeof client.version === "string" ? client.version : null,
+    clientProtocol: typeof client.protocol === "number" ? client.protocol : null,
+    serverRunning: server.running === true || server.status === "running",
+    serverVersion: typeof server.version === "string" ? server.version : null,
+    serverProtocol,
+    compatible: compat === true && isSupportedProtocol(serverProtocol),
+    socket: typeof server.socket === "string" ? server.socket : null,
+  };
+}
+
+/**
+ * Text form of `herdr status` (any version). Field names are aliased because
+ * herdr 0.9.0 renamed the server's socket-protocol line to `private_protocol`
+ * (and `compatible` to `private_protocol_compatible`) when the TUI moved into
+ * the client; 0.8.x still uses the short names.
+ */
+function parseStatusText(text: string): StatusInfo {
+  const grab = (section: string, ...keys: string[]): string | null => {
     const block = new RegExp(`${section}:\\n([\\s\\S]*?)(?:\\n\\n|$)`).exec(text);
     if (!block) return null;
-    const hit = new RegExp(`^\\s*${key}:\\s*(.+)$`, "m").exec(block[1]);
-    return hit ? hit[1].trim() : null;
+    for (const key of keys) {
+      const hit = new RegExp(`^\\s*${key}:\\s*(.+)$`, "m").exec(block[1]);
+      if (hit) return hit[1].trim();
+    }
+    return null;
   };
   const num = (value: string | null) => (value && /^\d+$/.test(value) ? Number(value) : null);
-  const serverProtocol = num(grab("server", "protocol"));
+  const serverProtocol = num(grab("server", "private_protocol", "protocol"));
   return {
     clientVersion: grab("client", "version"),
     clientProtocol: num(grab("client", "protocol")),
@@ -358,23 +421,36 @@ export function parseStatus(text: string): StatusInfo {
     serverVersion: grab("server", "version"),
     serverProtocol,
     compatible:
-      grab("server", "compatible") === "yes" && serverProtocol === SUPPORTED_HERDR_PROTOCOL,
+      grab("server", "private_protocol_compatible", "compatible") === "yes" &&
+      isSupportedProtocol(serverProtocol),
     socket: grab("server", "socket"),
   };
 }
 
-export function status(timeoutMs = 10_000): StatusInfo {
-  let raw = "";
+/** Parse either `herdr status --json` or the plain-text report. */
+export function parseStatus(text: string): StatusInfo {
+  return parseStatusJson(text) ?? parseStatusText(text);
+}
+
+function readStatusRaw(args: string[], timeoutMs: number): string {
   try {
-    raw = execFileSync(herdrBinary(), ["status"], {
+    return execFileSync(herdrBinary(), ["status", ...args], {
       encoding: "utf8",
       timeout: timeoutMs,
       stdio: ["ignore", "pipe", "pipe"], // D20b
     });
   } catch (error: any) {
-    raw = String(error?.stdout ?? "") + String(error?.stderr ?? "");
+    return String(error?.stdout ?? "") + String(error?.stderr ?? "");
   }
-  return parseStatus(raw);
+}
+
+export function status(timeoutMs = 10_000): StatusInfo {
+  // Structured output first: the JSON field names are the stable contract,
+  // the human report's are not (they were renamed in 0.9.0).
+  const structured = parseStatusJson(readStatusRaw(["--json"], timeoutMs));
+  if (structured) return structured;
+  // herdr 0.8.x has no `status --json`: fall back to the text report.
+  return parseStatusText(readStatusRaw([], timeoutMs));
 }
 
 // ────────────────────────────────────────────────────── owned-surface guard ──
@@ -929,7 +1005,8 @@ export class Herdr {
  *
  * This is the **only** channel that can carry a blocked *reason* to the parent.
  * Measured against the live server (`scripts/spike-blocked*.ts`, herdr 0.8.2 /
- * protocol 20):
+ * protocol 20; re-confirmed on herdr 0.9.0 / protocol 22 by
+ * `npm run probe:blocked`):
  *  - `pane.report_agent`'s `message` never arrives: the delivered
  *    `pane.agent_status_changed` payload was exactly
  *    `{agent, agent_status, pane_id, workspace_id}`, and the bundled schema for

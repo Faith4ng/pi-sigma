@@ -13,10 +13,11 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import {
   Herdr,
   HerdrSocket,
-  SUPPORTED_HERDR_PROTOCOL,
+  SUPPORTED_HERDR_PROTOCOLS,
   decodeBlockedLabel,
   detectContext,
   encodeBlockedLabel,
+  isSupportedProtocol,
   status,
   toAgentName,
   toPaneLabel,
@@ -75,8 +76,8 @@ async function main(): Promise<void> {
   const serverStatus = status();
   check(
     "protocol gate",
-    serverStatus.serverRunning && serverStatus.serverProtocol === SUPPORTED_HERDR_PROTOCOL,
-    `server=${serverStatus.serverVersion} protocol=${serverStatus.serverProtocol} compatible=${serverStatus.compatible}`,
+    serverStatus.serverRunning && isSupportedProtocol(serverStatus.serverProtocol),
+    `server=${serverStatus.serverVersion} protocol=${serverStatus.serverProtocol} compatible=${serverStatus.compatible} supported=${SUPPORTED_HERDR_PROTOCOLS.join("/")}`,
   );
 
   const herdr = new Herdr(context);

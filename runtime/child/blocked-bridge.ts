@@ -31,7 +31,8 @@
  *  - a long-open dialog re-publishes (`shouldRefreshLabel`), because the label
  *    carries a TTL and a dead child must stop looking like a live wait.
  *  - **retirement is bounded by the TTL, not by the clear.** Measured on the live
- *    server (herdr 0.8.2 / protocol 20) by `scripts/probe-blocked.ts`: after the
+ *    server (herdr 0.8.2 / protocol 20, re-confirmed on herdr 0.9.0 /
+ *    protocol 22) by `scripts/probe-blocked.ts`: after the
  *    human answered, the child's retire write went out and was accepted, yet the
  *    parent kept reading the *previous* text — 85s later, with a 300s TTL still
  *    running. Neither an empty value nor `clear_state_labels: true` removed it;

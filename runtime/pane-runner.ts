@@ -21,13 +21,14 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
-  SUPPORTED_HERDR_PROTOCOL,
+  SUPPORTED_HERDR_PROTOCOLS,
   type AgentInfo,
   Herdr,
   HerdrSocket,
   HERDR_EVENT,
   decodeBlockedLabel,
   detectContext,
+  isSupportedProtocol,
   status,
   type TabInfo,
   toAgentName,
@@ -186,10 +187,10 @@ export function paneBackendAvailable(): PaneBackendAvailability {
   if (!context.available) return { available: false, reason: context.reason };
   const server = status();
   if (!server.serverRunning) return { available: false, reason: "herdr server is not running" };
-  if (server.serverProtocol !== SUPPORTED_HERDR_PROTOCOL) {
+  if (!isSupportedProtocol(server.serverProtocol)) {
     return {
       available: false,
-      reason: `herdr protocol ${server.serverProtocol} unsupported (need ${SUPPORTED_HERDR_PROTOCOL})`,
+      reason: `herdr protocol ${server.serverProtocol} unsupported (measured: ${SUPPORTED_HERDR_PROTOCOLS.join(", ")})`,
     };
   }
   return { available: true };
