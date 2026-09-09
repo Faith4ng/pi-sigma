@@ -11,9 +11,6 @@ const MAX_REDIRECTS = 5;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const DUCKDUCKGO_ENDPOINT = "https://html.duckduckgo.com/html/";
 const EXA_MCP_ENDPOINT = "https://mcp.exa.ai/mcp";
-let exaSessionId: string | undefined;
-let exaSessionPromise: Promise<void> | undefined;
-let exaInitialized = false;
 
 export type WebProviderName = "duckduckgo" | "exa";
 
@@ -49,7 +46,7 @@ export class WebFetchPolicyError extends Error {
   }
 }
 
-export type WebFailureCategory = "policy" | "dns" | "timeout" | "tls" | "http" | "network";
+export type WebFailureCategory = "policy" | "dns" | "timeout" | "tls" | "http" | "network" | "auth" | "rate_limit";
 
 class WebRequestError extends Error {
   readonly category: WebFailureCategory;
@@ -121,7 +118,7 @@ function makeSearchTool(name: string, label: string, description: string) {
         const confidence = searchConfidence(params.query, results);
         const formatted = results.map(formatSearchResult).join("\n\n");
         const fallbackNotice = execution.fallback
-          ? `[Pi Sigma: Exa search failed (${execution.fallback.category}); using the guarded DuckDuckGo fallback]\n\n`
+          ? `${exaFallbackNotice(execution.fallback.category)}\n\n`
           : "";
         return {
           content: [{ type: "text", text: results.length > 0
@@ -194,22 +191,61 @@ class DuckDuckGoProvider implements WebResearchProvider {
   }
 }
 
+export interface ExaProviderOptions {
+  fetchImpl?: typeof fetch;
+  resolveHost?: WebHostResolver;
+  policy?: EgressTrustPolicy;
+  env?: Readonly<Record<string, string | undefined>>;
+}
+
+interface ExaMcpContext {
+  fetchImpl: typeof fetch;
+  resolveHost: WebHostResolver;
+  policy: EgressTrustPolicy;
+  env: Readonly<Record<string, string | undefined>>;
+  sessionId?: string;
+  sessionPromise?: Promise<void>;
+  initialized: boolean;
+}
+
 class ExaProvider implements WebResearchProvider {
   readonly name = "exa" as const;
+  readonly #context: ExaMcpContext;
+
+  constructor(options: ExaProviderOptions = {}) {
+    this.#context = {
+      fetchImpl: options.fetchImpl ?? fetch,
+      resolveHost: options.resolveHost ?? resolveHostAddresses,
+      policy: options.policy ?? parseEgressTrustPolicy(),
+      env: options.env ?? process.env,
+      initialized: false,
+    };
+  }
 
   async search(query: string, limit: number, signal?: AbortSignal): Promise<SearchResult[]> {
-    const payload = await exaMcpRequest("tools/call", {
+    const payload = await exaMcpRequest(this.#context, "tools/call", {
       name: "web_search_exa",
       arguments: { query, numResults: limit },
     }, signal);
     const raw = mcpText(payload);
+    // Parse first: a successful answer may legitimately mention 401, "unauthorized",
+    // "rate limit" or "quota" in its result text, and classifying on raw text before
+    // parsing would turn those searches into a silent DuckDuckGo fallback.
+    const results = parseExaSearchResults(raw);
+    if (results.length > 0) return results;
+    const failureText = `${raw}\n${safeJson(payload)}`;
+    if (looksLikeExaAuthFailure(failureText)) {
+      throw new WebRequestError("Exa API key was rejected (401); check EXA_API_KEY", "auth");
+    }
+    if (looksLikeExaRateLimit(failureText)) {
+      throw new WebRequestError("Exa rate limit or quota was exhausted; configure EXA_API_KEY or check its credits", "rate_limit");
+    }
     if (isRecord(payload) && payload.isError === true) {
       const detail = raw.slice(0, 500) || "unknown tool error";
       throw new WebRequestError(`Exa MCP search failed: ${detail}`, "network");
     }
-    const results = parseExaSearchResults(raw);
-    if (results.length === 0 && looksLikeExaServiceFailure(raw)) {
-      throw new WebRequestError("Exa MCP reported an unavailable, rate-limited, or exhausted service", "http");
+    if (looksLikeExaServiceFailure(failureText)) {
+      throw new WebRequestError("Exa MCP reported an unavailable service", "http");
     }
     return results;
   }
@@ -222,8 +258,24 @@ export function configuredWebProvider(): WebProviderName {
   throw new WebFetchPolicyError(`invalid PI_SIGMA_WEB_PROVIDER: ${value}`);
 }
 
-export function createWebResearchProvider(name: WebProviderName = configuredWebProvider()): WebResearchProvider {
-  return name === "exa" ? new ExaProvider() : new DuckDuckGoProvider();
+export function createWebResearchProvider(
+  name: WebProviderName = configuredWebProvider(),
+  exaOptions: ExaProviderOptions = {},
+): WebResearchProvider {
+  return name === "exa" ? new ExaProvider(exaOptions) : new DuckDuckGoProvider();
+}
+
+export function exaApiKey(env: Readonly<Record<string, string | undefined>> = process.env): string {
+  return env.EXA_API_KEY?.trim() ?? "";
+}
+
+export function exaFallbackNotice(category: WebFailureCategory): string {
+  const reason = category === "auth"
+    ? "EXA_API_KEY was rejected (401); check or replace it"
+    : category === "rate_limit"
+      ? "Exa free quota is exhausted; configure EXA_API_KEY to remove the free-tier limit"
+      : "Exa search failed";
+  return `[Pi Sigma: ${reason} (${category}); using the guarded DuckDuckGo fallback]`;
 }
 
 async function searchWithFallback(
@@ -367,31 +419,26 @@ interface ExaMcpResponse {
   sessionId?: string;
 }
 
-async function exaMcpRequest(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
-  await ensureExaSession(signal);
+async function exaMcpRequest(context: ExaMcpContext, method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+  await ensureExaSession(context, signal);
   const body = JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method, params });
-  const headers = new Headers({
-    "content-type": "application/json",
-    accept: "application/json, text/event-stream",
-  });
-  if (exaSessionId) headers.set("mcp-session-id", exaSessionId);
+  const headers = exaMcpHeaders(context.env);
+  if (context.sessionId) headers.set("mcp-session-id", context.sessionId);
 
   const fetched = await fetchSafeUrl(
     EXA_MCP_ENDPOINT,
     signal,
-    fetch,
-    resolveHostAddresses,
-    parseEgressTrustPolicy(),
+    context.fetchImpl,
+    context.resolveHost,
+    context.policy,
     { method: "POST", headers, body },
     "same-origin",
   );
-  if (!fetched.response.ok) {
-    throw new WebRequestError(`Exa MCP returned HTTP ${fetched.response.status}`, "http");
-  }
+  assertExaHttpOk(fetched.response);
 
   const response = parseMcpEnvelope(await fetched.response.text());
   const responseSessionId = fetched.response.headers.get("mcp-session-id") ?? undefined;
-  if (responseSessionId) exaSessionId = responseSessionId;
+  if (responseSessionId) context.sessionId = responseSessionId;
   if (isRecord(response) && response.error) {
     const detail = isRecord(response.error) && typeof response.error.message === "string"
       ? response.error.message
@@ -401,48 +448,44 @@ async function exaMcpRequest(method: string, params: Record<string, unknown>, si
   return isRecord(response) && "result" in response ? response.result : response;
 }
 
-async function ensureExaSession(signal?: AbortSignal): Promise<void> {
-  if (exaInitialized) return;
-  if (!exaSessionPromise) {
-    exaSessionPromise = (async () => {
-      const initialized = await exaMcpRequestWithoutSession("initialize", {
+async function ensureExaSession(context: ExaMcpContext, signal?: AbortSignal): Promise<void> {
+  if (context.initialized) return;
+  if (!context.sessionPromise) {
+    context.sessionPromise = (async () => {
+      const initialized = await exaMcpRequestWithoutSession(context, "initialize", {
         protocolVersion: "2025-03-26",
         capabilities: {},
         clientInfo: { name: "pi-sigma", version: "0.1" },
       }, signal);
       const result = initialized.payload;
       const sessionFromBody = isRecord(result) && typeof result.sessionId === "string" ? result.sessionId : undefined;
-      exaSessionId = initialized.sessionId ?? sessionFromBody;
-      exaInitialized = true;
+      context.sessionId = initialized.sessionId ?? sessionFromBody;
+      context.initialized = true;
     })().finally(() => {
-      exaSessionPromise = undefined;
+      context.sessionPromise = undefined;
     });
   }
-  await exaSessionPromise;
+  await context.sessionPromise;
 }
 
 async function exaMcpRequestWithoutSession(
+  context: ExaMcpContext,
   method: string,
   params: Record<string, unknown>,
   signal?: AbortSignal,
 ): Promise<ExaMcpResponse> {
   const body = JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method, params });
-  const headers = new Headers({
-    "content-type": "application/json",
-    accept: "application/json, text/event-stream",
-  });
+  const headers = exaMcpHeaders(context.env);
   const fetched = await fetchSafeUrl(
     EXA_MCP_ENDPOINT,
     signal,
-    fetch,
-    resolveHostAddresses,
-    parseEgressTrustPolicy(),
+    context.fetchImpl,
+    context.resolveHost,
+    context.policy,
     { method: "POST", headers, body },
     "same-origin",
   );
-  if (!fetched.response.ok) {
-    throw new WebRequestError(`Exa MCP returned HTTP ${fetched.response.status}`, "http");
-  }
+  assertExaHttpOk(fetched.response);
   const payload = parseMcpEnvelope(await fetched.response.text());
   const responseSessionId = fetched.response.headers.get("mcp-session-id") ?? undefined;
   if (isRecord(payload) && payload.error) {
@@ -452,6 +495,25 @@ async function exaMcpRequestWithoutSession(
     throw new WebRequestError(`Exa MCP error: ${detail}`, "network");
   }
   return { payload: isRecord(payload) && "result" in payload ? payload.result : payload, sessionId: responseSessionId };
+}
+
+function exaMcpHeaders(env: Readonly<Record<string, string | undefined>>): Headers {
+  const headers = new Headers({
+    "content-type": "application/json",
+    accept: "application/json, text/event-stream",
+  });
+  const key = exaApiKey(env);
+  if (key) headers.set("authorization", `Bearer ${key}`);
+  return headers;
+}
+
+function assertExaHttpOk(response: Response): void {
+  if (response.ok) return;
+  const auth = response.status === 401 || response.status === 403;
+  throw new WebRequestError(
+    auth ? "Exa API key was rejected; check EXA_API_KEY" : `Exa MCP returned HTTP ${response.status}`,
+    auth ? "auth" : "http",
+  );
 }
 
 function parseMcpEnvelope(raw: string): unknown {
@@ -788,9 +850,25 @@ function parseExaSearchResults(raw: string): SearchResult[] {
   return results;
 }
 
+function looksLikeExaAuthFailure(raw: string): boolean {
+  return /\b(?:401|invalid\s+api\s+key|unauthorized|forbidden)\b/i.test(raw);
+}
+
+function looksLikeExaRateLimit(raw: string): boolean {
+  return /(?:rateLimited|rate[ -]?limit(?:ed)?|quota|credits?|exhausted)/i.test(raw);
+}
+
 function looksLikeExaServiceFailure(raw: string): boolean {
   return !raw.trim()
     || /\b(?:429|api\s*key|credits?|exhausted|forbidden|insufficient|quota|rate[ -]?limit(?:ed)?|too many requests|unauthorized|unavailable)\b/i.test(raw);
+}
+
+function safeJson(value: unknown): string {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return "";
+  }
 }
 
 function decodeRedirectUrl(raw: string): string {

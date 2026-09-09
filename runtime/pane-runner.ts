@@ -597,9 +597,11 @@ export function childEnv(options: ChildRunOptions): Record<string, string> {
     PI_SIGMA_HOME: process.env.HOME ?? "",
     // Librarian egress trust is a *parent* decision: both explicit IPv4/IPv6
     // CIDRs and proxy mode are forwarded because `createChildTab` supplies an
-    // explicit env map. A child session therefore cannot widen its SSRF policy.
+    // explicit env map. Web credentials are likewise selected by the parent,
+    // sent only to librarians, and cannot be added by a child session itself.
     PI_SIGMA_TRUSTED_EGRESS_CIDRS: process.env.PI_SIGMA_TRUSTED_EGRESS_CIDRS ?? "",
     PI_SIGMA_EGRESS_TRUST: process.env.PI_SIGMA_EGRESS_TRUST ?? "",
+    ...(options.role === "librarian" ? { EXA_API_KEY: process.env.EXA_API_KEY ?? "" } : {}),
   };
 }
 

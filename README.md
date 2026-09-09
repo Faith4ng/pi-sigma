@@ -198,6 +198,21 @@ RFC1918、CGNAT、link-local、ULA、云 metadata 和 `198.18.0.0/15`。这在 C
 安全边界：信任某个 CIDR 等于"该网段内的任何 DNS 答案都放行"，所以只填你自己代理的伪造段；
 不要用 `0.0.0.0/0` 或 `::/0` 把整层 SSRF 防护关掉。
 
+### librarian 的 Exa 凭据（`EXA_API_KEY`）
+
+`web_search` 的主腿走 Exa 的 MCP 端点（`mcp.exa.ai/mcp`）。**不配 key 时**它用的是 keyless 共享端点，会周期性
+被免费额度限流——此时工具不会报错退出，而是自动回退到守卫版 DuckDuckGo，并在结果前插一行提示，例如
+`[Pi Sigma: Exa free quota is exhausted; configure EXA_API_KEY to remove the free-tier limit (rate_limit); ...]`。
+
+| 环境变量 | 默认 | 作用 |
+|---|---|---|
+| `EXA_API_KEY` | 空 | 有值时以 `Authorization: Bearer` 头发给 `mcp.exa.ai/mcp`（**不放 URL 查询参数**，避开代理/访问日志里的 key），解除免费额度限制 |
+
+- **只转发给 librarian**：`childEnv()` 仅在 `role === "librarian"` 时把该变量交给子会话，explorer/fixer 拿不到 web 凭据
+- key 不会出现在任何错误消息或回退提示里；`auth`（key 被拒 401）与 `rate_limit`（额度耗尽）是两个独立的失败分类，看提示就知道该改什么
+- 存放建议：`~/.config/zsh/secrets.zsh` + `chmod 600`；**不要**在交互式 shell 里直接 `export`，明文会留在 `.zsh_history`
+- 改完要重启 pi：子会话环境取自父进程 `process.env`，`/reload` 不生效
+
 ## 部署形态（有意为之，别踩）
 
 本仓库是一个 **pi package**（`package.json` 的 `pi.extensions` 声明入口为 `./runtime/main.ts`），

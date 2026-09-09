@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   assertSafeWebUrl,
+  createWebResearchProvider,
+  exaApiKey,
+  exaFallbackNotice,
   isBlockedIp,
   parseEgressTrustPolicy,
   WebFetchPolicyError,
@@ -9,6 +12,132 @@ import {
 } from "../runtime/child/librarian-tools.ts";
 
 const empty = (): EgressTrustPolicy => parseEgressTrustPolicy({});
+const publicResolver = async () => ["93.184.216.34"];
+
+function mcpResponse(result: unknown, session = false): Response {
+  return new Response(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: 1, result })}\n\n`, {
+    status: 200,
+    headers: session ? { "mcp-session-id": "offline-test-session" } : {},
+  });
+}
+
+function exaFetch(responses: Response[], captured: Headers[]): typeof fetch {
+  return (async (_input: string | URL | Request, init?: RequestInit) => {
+    captured.push(new Headers(init?.headers));
+    const response = responses.shift();
+    assert.ok(response, "unexpected MCP request");
+    return response;
+  }) as typeof fetch;
+}
+
+test("exaApiKey trims configured values and treats blank values as absent", () => {
+  assert.equal(exaApiKey({ EXA_API_KEY: "  test-key-not-real  " }), "test-key-not-real");
+  assert.equal(exaApiKey({ EXA_API_KEY: "   " }), "");
+  assert.equal(exaApiKey({}), "");
+});
+
+test("Exa initialize and tools/call both use the configured authorization header", async () => {
+  const captured: Headers[] = [];
+  const provider = createWebResearchProvider("exa", {
+    env: { EXA_API_KEY: " test-key-not-real " },
+    fetchImpl: exaFetch([
+      mcpResponse({ protocolVersion: "2025-03-26" }, true),
+      mcpResponse({ content: [{ type: "text", text: "Title: Pi Sigma\nURL: https://example.test/pi-sigma" }] }),
+    ], captured),
+    resolveHost: publicResolver,
+    policy: empty(),
+  });
+  assert.equal((await provider.search("pi-sigma", 2)).length, 1);
+  assert.equal(captured.length, 2);
+  for (const headers of captured) assert.equal(headers.get("authorization"), "Bearer test-key-not-real");
+});
+
+test("Exa initialize and tools/call omit authorization when no key is configured", async () => {
+  const captured: Headers[] = [];
+  const provider = createWebResearchProvider("exa", {
+    env: { EXA_API_KEY: "  " },
+    fetchImpl: exaFetch([
+      mcpResponse({ protocolVersion: "2025-03-26" }, true),
+      mcpResponse({ content: [{ type: "text", text: "Title: Result\nURL: https://example.test/result" }] }),
+    ], captured),
+    resolveHost: publicResolver,
+    policy: empty(),
+  });
+  await provider.search("result", 1);
+  assert.equal(captured.length, 2);
+  for (const headers of captured) assert.equal(headers.has("authorization"), false);
+});
+
+test("Exa rejects an invalid-key body as auth without exposing the configured key", async () => {
+  const fakeKey = "test-key-not-real";
+  const provider = createWebResearchProvider("exa", {
+    env: { EXA_API_KEY: fakeKey },
+    fetchImpl: exaFetch([
+      mcpResponse({ protocolVersion: "2025-03-26" }, true),
+      mcpResponse({ content: [{ type: "text", text: "web_search_exa error (401): Invalid API key" }], isError: true }),
+    ], []),
+    resolveHost: publicResolver,
+    policy: empty(),
+  });
+  await assert.rejects(provider.search("result", 1), (error: unknown) => {
+    const actual = error as Error & { category?: string };
+    assert.equal(actual.category, "auth");
+    assert.doesNotMatch(actual.message, new RegExp(fakeKey));
+    return true;
+  });
+});
+
+test("Exa recognizes MCP rateLimited metadata as rate_limit", async () => {
+  const provider = createWebResearchProvider("exa", {
+    env: {},
+    fetchImpl: exaFetch([
+      mcpResponse({ protocolVersion: "2025-03-26" }, true),
+      mcpResponse({ content: [{ type: "text", text: "No results" }], _meta: { "ai.exa/rateLimited": true } }),
+    ], []),
+    resolveHost: publicResolver,
+    policy: empty(),
+  });
+  await assert.rejects(provider.search("result", 1), (error: unknown) => {
+    assert.equal((error as { category?: string }).category, "rate_limit");
+    return true;
+  });
+});
+
+test("Exa keeps results whose own text mentions 401, unauthorized, or rate limits", async () => {
+  const body = [
+    "Title: Handling 401 Unauthorized responses",
+    "URL: https://example.test/401",
+    "Highlights:",
+    "Always return 401 unauthorized for missing credentials and apply a rate limit per client.",
+    "---",
+    "Title: Rate limit and quota design",
+    "URL: https://example.test/rate-limit",
+    "Highlights:",
+    "A quota or credits model must document its rate limit headers.",
+  ].join("\n");
+  const provider = createWebResearchProvider("exa", {
+    env: { EXA_API_KEY: "test-key-not-real" },
+    fetchImpl: exaFetch([
+      mcpResponse({ protocolVersion: "2025-03-26" }, true),
+      mcpResponse({ content: [{ type: "text", text: body }] }),
+    ], []),
+    resolveHost: publicResolver,
+    policy: empty(),
+  });
+  const results = await provider.search("401 unauthorized rate limit", 2);
+  assert.equal(results.length, 2);
+  assert.equal(results[0]?.url, "https://example.test/401");
+  assert.equal(results[1]?.url, "https://example.test/rate-limit");
+});
+
+test("Exa fallback notices identify auth and rate-limit remediation", () => {
+  const auth = exaFallbackNotice("auth");
+  assert.match(auth, /auth/);
+  assert.match(auth, /EXA_API_KEY.*(?:check|replace)/i);
+  const rate = exaFallbackNotice("rate_limit");
+  assert.match(rate, /rate_limit/);
+  assert.match(rate, /quota.*EXA_API_KEY/i);
+});
 
 test("default policy blocks private and fake-IP addresses in both families", () => {
   const policy = empty();

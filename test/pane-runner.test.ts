@@ -141,6 +141,24 @@ test("childEnv explicitly forwards the parent's egress trust mode", () => {
   }
 });
 
+test("childEnv forwards EXA_API_KEY only to librarians, including an absent-key empty value", () => {
+  const previous = process.env.EXA_API_KEY;
+  const options = (role: ChildRunOptions["role"]) => ({
+    role, taskId: "task", parentSessionPath: "parent", name: "child",
+  }) as ChildRunOptions;
+  try {
+    process.env.EXA_API_KEY = "test-key-not-real";
+    assert.equal(childEnv(options("librarian")).EXA_API_KEY, "test-key-not-real");
+    assert.equal("EXA_API_KEY" in childEnv(options("fixer")), false);
+    assert.equal("EXA_API_KEY" in childEnv(options("explorer")), false);
+    delete process.env.EXA_API_KEY;
+    assert.equal(childEnv(options("librarian")).EXA_API_KEY, "");
+  } finally {
+    if (previous === undefined) delete process.env.EXA_API_KEY;
+    else process.env.EXA_API_KEY = previous;
+  }
+});
+
 test("a fresh child names a new session, a resumed child continues the file (D16/D17)", () => {
   // A typed fixture, not `as never`: the cast disabled checking for this whole
   // call site (and made the spreads below illegal), which is precisely how the
