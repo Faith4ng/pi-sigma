@@ -25,6 +25,8 @@ import { removeTaskScratchRoot, resolveAccessRoot } from "../runtime/path-policy
 import { writeChildSessionHeader } from "../runtime/pane-runner.ts";
 import { TaskManager } from "../runtime/task-manager.ts";
 import { isRowVisibleInCurrentScope } from "../runtime/live-policy.ts";
+import { SigmaSessionPicker } from "../runtime/picker.ts";
+import type { SessionRow } from "../runtime/session-index.ts";
 import type {
   ChildRunOptions,
   ChildRunResult,
@@ -254,5 +256,63 @@ test("`/resume` current scope keeps children whose cwd is not the parent's", () 
   assert.equal(isRowVisibleInCurrentScope({ cwd: child }, parent), false);
   assert.equal(isRowVisibleInCurrentScope({ cwd: "/srv/parent/" }, parent), true);
   // A header with no cwd at all stays out (legacy/empty rows must not leak in).
+  // Assert it against the process cwd as well: `resolve("")` used to equal
+  // `process.cwd()`, so the old `{ cwd: "" }`/`parent` case only passed because
+  // this test process happens not to run in `/srv/parent`.
   assert.equal(isRowVisibleInCurrentScope({ cwd: "" }, parent), false);
+  assert.equal(isRowVisibleInCurrentScope({ cwd: "" }, process.cwd()), false);
+  assert.equal(isRowVisibleInCurrentScope({ cwd: "   " }, process.cwd()), false);
+});
+
+function pickerRow(path: string, cwd: string, title: string): SessionRow {
+  return {
+    path,
+    resolvedPath: path,
+    id: title,
+    cwd,
+    title,
+    firstMessage: title,
+    created: new Date(0),
+    modified: new Date(0),
+    messageCount: 1,
+    children: [],
+    orphanedParent: false,
+  };
+}
+
+test("`/resume` current scope hides empty/whitespace cwd rows that All sessions still lists", async () => {
+  const blank = pickerRow("/sessions/blank.jsonl", "", "Blank cwd session");
+  const whitespace = pickerRow("/sessions/whitespace.jsonl", "   ", "Whitespace cwd session");
+  const matching = pickerRow("/sessions/matching.jsonl", "/projects/current", "Matching cwd session");
+  const forest = { roots: [blank, whitespace, matching], rows: [blank, whitespace, matching] };
+  const picker = new SigmaSessionPicker({
+    cwd: "/projects/current",
+    load: async () => forest,
+    rename: async () => {},
+    deleteGroup: async () => [],
+    done: () => {},
+  }, {
+    fg: (_color: string, text: string) => text,
+  }, {
+    matches: () => false,
+  } as never, {
+    requestRender: () => {},
+  });
+
+  try {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const scoped = picker.render(160).join("\n");
+    assert.match(scoped, /Scope: Current folder/);
+    assert.match(scoped, /Matching cwd session/);
+    assert.doesNotMatch(scoped, /Blank cwd session/);
+    assert.doesNotMatch(scoped, /Whitespace cwd session/);
+
+    picker.handleInput("\t");
+    const all = picker.render(160).join("\n");
+    assert.match(all, /Scope: All sessions/);
+    assert.match(all, /Blank cwd session/);
+    assert.match(all, /Whitespace cwd session/);
+  } finally {
+    picker.dispose();
+  }
 });

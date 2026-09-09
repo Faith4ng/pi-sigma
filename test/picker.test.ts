@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { SigmaSessionPicker } from "../runtime/picker.ts";
-import type { SessionForest, SessionRow } from "../runtime/session-index.ts";
+import { loadSessionForest, type SessionForest, type SessionRow } from "../runtime/session-index.ts";
 
 function row(path: string, cwd: string, title: string): SessionRow {
   return {
@@ -24,9 +27,14 @@ function childOf(parent: SessionRow, child: SessionRow): void {
   parent.children.push(child);
 }
 
-function pickerFor(forest: SessionForest, cwd = "/projects/current"): SigmaSessionPicker {
+function forestOf(rows: SessionRow[]): SessionForest {
+  return { roots: rows.filter((row) => !row.parentPath), rows };
+}
+
+function pickerFor(forest: SessionForest, cwd = "/projects/current", currentSessionPath?: string): SigmaSessionPicker {
   return new SigmaSessionPicker({
     cwd,
+    currentSessionPath,
     load: async () => forest,
     rename: async () => {},
     deleteGroup: async () => [],
@@ -122,6 +130,140 @@ test("session picker defaults to the current project and Tab still reaches all s
     const afterTab = picker.render(160).join("\n");
     assert.match(afterTab, /Scope: All sessions/);
     assert.match(afterTab, /Unrelated project session/);
+  } finally {
+    picker.dispose();
+  }
+});
+
+test("fallback titles fold newlines into one line and leave firstMessage untouched", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-sigma-picker-title-"));
+  try {
+    const header = { type: "session", id: "newline-session", timestamp: "2026-01-01T00:00:00.000Z", cwd: "/projects/current" };
+    const message = {
+      type: "message",
+      timestamp: "2026-01-01T00:00:00.000Z",
+      message: { role: "user", content: [{ type: "text", text: "a\n\nb" }] },
+    };
+    await writeFile(join(dir, "newline-session.jsonl"), `${JSON.stringify(header)}\n${JSON.stringify(message)}\n`);
+
+    const forest = await loadSessionForest([], dir);
+    assert.equal(forest.rows.length, 1);
+    const loaded = forest.rows[0]!;
+    assert.equal(loaded.name, undefined);
+    assert.equal(loaded.title, "a b");
+    assert.equal(loaded.firstMessage, "a\n\nb");
+
+    const picker = pickerFor(forest);
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const lines = picker.render(160);
+      assert.ok(lines.every((line) => !line.includes("\n")), "no rendered line may carry an embedded newline");
+      const titleLine = lines.find((line) => line.includes("a b"));
+      assert.ok(titleLine, "the folded title must render");
+      assert.match(titleLine!, /\/projects\/current · \d{4}-\d{2}-\d{2} \d{2}:\d{2} · 1 msg/);
+      // Search reads `firstMessage`; sanitising the title must not touch it.
+      assert.equal(loaded.firstMessage, "a\n\nb");
+    } finally {
+      picker.dispose();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("session picker stars only the row whose path is the current session", async () => {
+  const a = row("/sessions/a.jsonl", "/projects/current", "Session A");
+  const b = row("/sessions/b.jsonl", "/projects/current", "Session B");
+  const forest = forestOf([a, b]);
+
+  const marked = pickerFor(forest, "/projects/current", "/sessions/b.jsonl");
+  try {
+    const rendered = await loadedRender(marked);
+    assert.match(rendered, /\* .*Session B/);
+    assert.doesNotMatch(rendered, /\* .*Session A/);
+  } finally {
+    marked.dispose();
+  }
+
+  const unmarked = pickerFor(forest, "/projects/current", "/sessions/elsewhere.jsonl");
+  try {
+    const rendered = await loadedRender(unmarked);
+    assert.doesNotMatch(rendered, /\* /);
+  } finally {
+    unmarked.dispose();
+  }
+});
+
+function sessionRows(count: number): SessionRow[] {
+  return Array.from({ length: count }, (_, index) =>
+    row(`/sessions/s${index}.jsonl`, "/projects/current", `Session ${String(index).padStart(2, "0")}`));
+}
+
+function renderedRowCount(rendered: string): number {
+  return rendered.split("\n").filter((line) => /· \d+ msg/.test(line)).length;
+}
+
+test("session picker footnotes a full page and shrinks the page below 100 columns", async () => {
+  const twenty = forestOf(sessionRows(20));
+
+  const wide = pickerFor(twenty);
+  try {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const rendered = wide.render(160).join("\n");
+    assert.match(rendered, /\(1\/20\)/);
+    // Wide pages render 18 rows; the only cap left is the floor of 5.
+    assert.equal(renderedRowCount(rendered), 18);
+  } finally {
+    wide.dispose();
+  }
+
+  const narrow = pickerFor(twenty);
+  try {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const rendered = narrow.render(100).join("\n");
+    assert.match(rendered, /\(1\/20\)/);
+    assert.equal(renderedRowCount(rendered), 12);
+  } finally {
+    narrow.dispose();
+  }
+
+  const fullPage = pickerFor(forestOf(sessionRows(18)));
+  try {
+    const rendered = await loadedRender(fullPage);
+    assert.doesNotMatch(rendered, /\(\d+\/\d+\)/);
+    assert.equal(renderedRowCount(rendered), 18);
+  } finally {
+    fullPage.dispose();
+  }
+
+  // The footnote threshold is the wide page size (18): a 19-row list paginates.
+  const nineteen = pickerFor(forestOf(sessionRows(19)));
+  try {
+    const rendered = await loadedRender(nineteen);
+    assert.match(rendered, /\(1\/19\)/);
+    assert.equal(renderedRowCount(rendered), 18);
+  } finally {
+    nineteen.dispose();
+  }
+});
+
+test("current scope keeps an out-of-scope ancestor of a matching child visible", async () => {
+  const root = row("/sessions/home.jsonl", "/home", "Home root");
+  const child = row("/sessions/home-proj.jsonl", "/home/proj", "Project child");
+  childOf(root, child);
+  const picker = pickerFor(forestOf([root, child]), "/home/proj");
+
+  try {
+    const initial = await loadedRender(picker);
+    // The root's own cwd is not in scope; ancestor compensation still renders it.
+    assert.match(initial, /Home root/);
+    // Default collapse hides the matching child until the parent is unfolded.
+    assert.doesNotMatch(initial, /Project child/);
+
+    picker.handleInput(" ");
+    const expanded = picker.render(160).join("\n");
+    assert.match(expanded, /Home root/);
+    assert.match(expanded, /Project child/);
   } finally {
     picker.dispose();
   }

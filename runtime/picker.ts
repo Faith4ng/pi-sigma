@@ -160,7 +160,7 @@ export class SigmaSessionPicker implements Component, Focusable {
     if (this.loading) lines.push(muted("Loading sessions…"));
     else if (this.visible.length === 0) lines.push(muted("No matching sessions"));
     else {
-      const maxVisible = Math.max(5, Math.min(15, width > 100 ? 18 : 12));
+      const maxVisible = Math.max(5, width > 100 ? 18 : 12);
       const start = Math.max(0, Math.min(this.selectedIndex - Math.floor(maxVisible / 2), this.visible.length - maxVisible));
       const end = Math.min(this.visible.length, start + maxVisible);
       for (let index = start; index < end; index += 1) {
@@ -257,7 +257,7 @@ export class SigmaSessionPicker implements Component, Focusable {
       : "  ";
     const icon = statusIcon(row.managedTask?.status);
     const current = this.options.currentSessionPath && resolve(this.options.currentSessionPath) === resolve(row.path) ? "* " : "  ";
-    const primary = `${current}${prefix}${icon} ${row.title}`;
+    const primary = `${current}${prefix}${icon} ${collapseWhitespace(row.title)}`;
     const secondary = this.showPath ? row.path : `${row.cwd || basename(row.path)} · ${formatDate(row.modified)} · ${row.messageCount} msg`;
     const line = selected ? this.theme.fg("accent", `› ${primary}`) : `  ${primary}`;
     return `${line} ${this.theme.fg("muted", secondary)}`;
@@ -552,6 +552,15 @@ function sortModified(a: SessionRow, b: SessionRow): number {
 
 function formatDate(date: Date): string {
   return date.toISOString().replace("T", " ").slice(0, 16);
+}
+
+/**
+ * Render-time guard for titles that bypass `session-index.ts`'s sanitiser:
+ * managed-task titles (`role: taskTitle`) and rename input can still carry
+ * newlines, and a row with an embedded newline prints as several lines.
+ */
+function collapseWhitespace(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
 }
 
 function statusIcon(status: string | undefined): string {

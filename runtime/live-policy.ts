@@ -113,5 +113,10 @@ export function isRowVisibleInCurrentScope(
   scopeCwd: string,
 ): boolean {
   if (row.managedTask !== undefined) return true;
-  return resolve(row.cwd || "") === resolve(scopeCwd);
+  // An empty/blank header cwd is not a directory. `resolve("")` collapses to
+  // `process.cwd()`, which would leak such rows into whatever scope happens to
+  // be the process directory.
+  const rowCwd = row.cwd?.trim();
+  if (!rowCwd) return false;
+  return resolve(rowCwd) === resolve(scopeCwd);
 }

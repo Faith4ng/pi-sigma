@@ -63,7 +63,9 @@ export async function loadSessionForest(tasks: readonly TaskRecord[] = [], sessi
       id: info.id,
       cwd: info.cwd,
       name: info.name,
-      title: managedTask ? `${managedTask.role}: ${managedTask.taskTitle}` : (info.name ?? (info.firstMessage || "Unnamed session")),
+      title: managedTask
+        ? `${managedTask.role}: ${managedTask.taskTitle}`
+        : (sanitizeTitle(info.name ?? info.firstMessage) || "Unnamed session"),
       firstMessage: info.firstMessage,
       created: info.created,
       modified: info.modified,
@@ -167,6 +169,16 @@ export function searchForest(forest: SessionForest, query: string): SessionRow[]
 
 function canonicalSessionPath(path: string): string {
   return canonicalExistingAncestor(resolve(path));
+}
+
+/**
+ * Display-only title. A transcript's first message keeps its newlines (the
+ * search haystack still needs the raw `firstMessage`), but a row title is one
+ * logical line: an embedded newline pushes the `cwd · date · N msg` segment
+ * off-screen and prints one row as several.
+ */
+function sanitizeTitle(text: string | undefined): string {
+  return (text ?? "").replace(/\s+/g, " ").trim();
 }
 
 async function listSessionInfosIncrementally(sessionDir?: string): Promise<SessionInfo[]> {
