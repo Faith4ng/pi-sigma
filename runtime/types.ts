@@ -19,9 +19,9 @@ export interface ModelTier {
 }
 /**
  * Resolved model chain for one task. `index` points at the tier the *next*
- * attempt must run on; Step 1 only ever writes it (0) — the runtime advance is
- * Step 2. `declared` is true iff there is more than one usable tier, i.e. iff a
- * runtime fallback is possible at all.
+ * attempt must run on; the attempt loop advances it at runtime (Step 2) on a
+ * classified provider failure. `declared` is true iff there is more than one
+ * usable tier, i.e. iff a runtime fallback is possible at all.
  */
 export interface ModelPlan {
   tiers: ModelTier[];
@@ -273,7 +273,7 @@ export interface TaskRecord {
    * before the feature existed. The manager never synthesizes one.
    */
   modelPlan?: ModelPlan;
-  /** Audit trail of runtime tier advances; written by Step 2, never by Step 1. */
+  /** Audit trail of runtime tier advances (design §9); appended by the attempt loop, never by dispatch. */
   modelAdvances?: ModelAdvanceRecord[];
   workspaceRoot?: string;
   authorizedPaths: string[];

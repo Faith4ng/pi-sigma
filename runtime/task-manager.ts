@@ -14,7 +14,7 @@ import {
   resolveAuthorizedRoots,
 } from "./path-policy.ts";
 import { CHILD_CONTEXT_SOURCES, createAttemptId, makeChildPrompt, makeChildSessionName, makeContinuationPrompt, makeRevivePrompt, makeSystemSnapshot } from "./child-prompt.ts";
-import { looksLikeProviderQuotaError } from "./model-chain.ts";
+import { looksLikeProviderQuotaError, classifyProviderFailure, nextModelTier } from "./model-chain.ts";
 import { loadRoleProfile } from "./role-profile.ts";
 import { findSessionFile } from "./pane-runner.ts";
 import { runPaneChild } from "./pane-runner.ts";
@@ -30,6 +30,7 @@ import type {
   CollectResult,
   FollowUpDelivery,
   FollowUpRecord,
+  ModelPlan,
   PendingRevive,
   ProgressUpdate,
   ReviveRequest,
@@ -42,7 +43,7 @@ import type {
   TaskResult,
   TaskStatusView,
 } from "./types.ts";
-import { DEFAULT_REUSE_CONFIG, MAX_ACTIVE_CHILDREN, MAX_ATTEMPTS, MAX_REVIVES } from "./types.ts";
+import { DEFAULT_REUSE_CONFIG, MAX_ACTIVE_CHILDREN, MAX_ATTEMPTS, MAX_MODEL_TIERS, MAX_REVIVES } from "./types.ts";
 
 /**
  * Compatibility re-export: `main.ts` and `test/revive-model.test.ts` import the
@@ -846,13 +847,21 @@ export class TaskManager {
     const requestedModel = request.model?.trim();
     if (requestedModel && requestedModel !== task.model) {
       task.model = requestedModel;
-      // An explicit override closes the chain (design §6.3): the revived task
-      // runs exactly the requested model, with no automatic fallback left.
-      task.modelPlan = {
-        tiers: [{ model: requestedModel, source: "requested", declared: requestedModel }],
-        index: 0,
-        declared: false,
-      };
+      // Q3 (2026-09-10): an override re-anchors the chain instead of closing
+      // it. The requested model becomes the new tier 1, and the not-yet-spent
+      // declared tiers follow (already-spent tiers are never re-offered),
+      // deduped by verbatim model string and capped at MAX_MODEL_TIERS — so a
+      // revived task can still auto-advance after another provider failure.
+      // With no override `plan.index` stays exactly as it was.
+      const plan = task.modelPlan;
+      const remaining = plan ? plan.tiers.slice(plan.index + 1) : [];
+      const tiers = [
+        { model: requestedModel, source: "requested" as const, declared: requestedModel },
+        ...remaining,
+      ]
+        .filter((tier, index, all) => all.findIndex((candidate) => candidate.model === tier.model) === index)
+        .slice(0, MAX_MODEL_TIERS);
+      task.modelPlan = { tiers, index: 0, declared: tiers.length > 1 };
       this.persist(task);
     }
 
@@ -1134,7 +1143,12 @@ export class TaskManager {
       attempts: [],
       timeoutSeconds,
       model: request.model,
-      modelPlan: request.modelPlan,
+      // The plan carries the mutable `index` the attempt loop advances in place,
+      // so it is stored as a private copy: a caller that ever reused one plan
+      // object across two tasks would otherwise share (and corrupt) the chain
+      // position. Dispatch builds a fresh plan today; this makes the guarantee
+      // structural instead of accidental.
+      modelPlan: request.modelPlan ? structuredClone(request.modelPlan) : undefined,
       workspaceRoot: request.workspaceRoot,
       authorizedPaths: request.authorizedPaths ?? [],
       objectiveHash: fingerprint.objectiveHash,
@@ -1438,6 +1452,69 @@ export class TaskManager {
       attempt.error = result.error ?? (result.stderr || `child exited with code ${result.exitCode}`);
       task.error = attempt.error;
       task.partialReport = result.report || task.partialReport;
+
+      // Step 2 of the model fallback chain (design §7): judge a provider-side
+      // failure BEFORE the legacy `canRetry` branch. A provider that died
+      // mid-attempt must not be retried on the same tier — that would be the
+      // retry storm §2 refuses — so a qualifying failure advances the chain
+      // and loops; everything else falls through to the untouched pre-fallback
+      // branches below (C12: no chain → byte-identical behaviour).
+      //
+      // The nine §7.1 conditions, all of which must hold:
+      //  1. the plan declares a chain with a next tier — `nextModelTier`;
+      //  2. the attempt produced no report and was not cancelled —
+      //     `classifyProviderFailure` refuses a non-empty report, and a
+      //     cancelled attempt returned from the cancellation branch above;
+      //  3. `failureKind` is in the whitelist and 4. the classifier hit —
+      //     both live inside `classifyProviderFailure` (design §8);
+      //  5. not a revive/continuation — `!isRevive`;
+      //  6. still inside the attempt budget — `runAttempt < maxRunAttempts`;
+      //  7. the next tier's model was never tried by this task (defense in
+      //     depth: plan construction already dedups, C3);
+      //  8. `PI_SIGMA_MODEL_FALLBACKS` is deliberately NOT re-read here:
+      //     dispatch already capped `plan.tiers` against the env, so the plan
+      //     length is the authoritative depth at runtime;
+      //  9. not aborted — `!signal.aborted`.
+      const verdict = classifyProviderFailure(result);
+      const nextTier = verdict ? nextModelTier(task.modelPlan) : undefined;
+      const nextTierAlreadyTried = nextTier !== undefined
+        && task.attempts.some((previous) => previous.model === nextTier.model);
+      if (
+        verdict
+        && nextTier
+        && !nextTierAlreadyTried
+        && !isRevive
+        && runAttempt < maxRunAttempts
+        && !signal.aborted
+      ) {
+        const plan = task.modelPlan!;
+        plan.index += 1;
+        task.modelAdvances = [
+          ...(task.modelAdvances ?? []),
+          {
+            at: new Date().toISOString(),
+            from: task.model ?? "",
+            to: nextTier.model,
+            class: verdict.class,
+            attemptId: attempt.attemptId,
+            reason: `${verdict.class} failure: ${verdict.evidence}`,
+          },
+        ];
+        task.model = nextTier.model;
+        task.currentPhase = `provider ${verdict.class} failure; advancing to model tier ${plan.index + 1}/${plan.tiers.length} (${nextTier.model})`;
+        task.updatedAt = new Date().toISOString();
+        // C7: the advance is persisted BEFORE any spawn or continue, and
+        // `plan.index` / `modelAdvances` travel in the same write — a crash
+        // after this point resumes from tier N+1 instead of re-advancing.
+        this.persist(task);
+        this.emitProgress(task, { phase: task.currentPhase }, submitOptions);
+        await delay(retryDelay(runAttempt), signal);
+        // New sibling: the loop starts a fresh attempt on the new model (new
+        // sessionId, same taskId, no transcript resume — the revived session
+        // is the only path that resumes, D16).
+        continue;
+      }
+
       const canRetry = !isRevive
         && result.infraFailure
         && result.retryable
@@ -1861,6 +1938,12 @@ function extractConclusion(report: string): string | undefined {
   return text.length > 600 ? `${text.slice(0, 597)}...` : text;
 }
 
+/** `tier i/n` label of one model string inside a plan, for the Model chain report section. */
+function tierLabel(plan: ModelPlan, model: string): string {
+  const index = plan.tiers.findIndex((tier) => tier.model === model);
+  return index >= 0 ? `tier ${index + 1}/${plan.tiers.length}` : "tier ?";
+}
+
 /** The most recent error text a settled task carries, for the heuristic above. */
 function latestErrorText(task: TaskRecord): string {
   return [task.error, ...[...task.attempts].reverse().map((attempt) => attempt.error)]
@@ -1869,13 +1952,19 @@ function latestErrorText(task: TaskRecord): string {
 }
 
 function failureReport(task: TaskRecord): string {
+  // C12: every annotation below is gated on the task actually carrying a
+  // declared chain (more than one tier). A no-fallback role — no plan, or a
+  // single-tier plan — keeps today's report byte for byte.
+  const plan = task.modelPlan;
+  const chained = plan !== undefined && plan.tiers.length > 1;
   const attempts = task.attempts.map((attempt, index) => {
     const error = attempt.error ?? "unknown child failure";
     const classification = attempt.failureKind
       ? `${attempt.failureKind}; retryable=${attempt.retryable === true ? "yes" : "no"}`
       : `unclassified; retryable=${attempt.retryable === true ? "yes" : "no"}`;
     const lineage = attempt.resumed ? `; revived from ${attempt.resumedFromAttemptId ?? "unknown attempt"}` : "";
-    return `${index + 1}. attempt \`${attempt.attemptId}\` / session \`${attempt.sessionId}\` [${classification}${lineage}]: ${error}`;
+    const model = chained ? `; model=${attempt.model ?? "unrecorded"}` : "";
+    return `${index + 1}. attempt \`${attempt.attemptId}\` / session \`${attempt.sessionId}\` [${classification}${lineage}${model}]: ${error}`;
   });
   const unackedFollowUps = (task.followUps ?? []).filter((followUp) => !followUp.ackedAt);
   const hasPreservedSession = [task.childSessionPath, ...task.attempts.map((attempt) => attempt.sessionPath)]
@@ -1901,6 +1990,18 @@ function failureReport(task: TaskRecord): string {
     `Wall timeout: ${task.timeoutSeconds}s (the only timeout backstop)`,
     `Follow-ups: ${task.followUps?.length ?? 0} total; ${unackedFollowUps.length} unacknowledged`,
     task.lastActivityAt ? `Last activity: ${task.lastActivityAt}` : "Last activity: none recorded",
+    ...(chained && plan
+      ? [
+        "",
+        "## Model chain",
+        "",
+        ...plan.tiers.map((tier, tierIndex) =>
+          `- tier ${tierIndex + 1}/${plan.tiers.length}: ${tier.model} (source ${tier.source}; declared ${tier.declared})`),
+        `- index: ${plan.index}${plan.index < plan.tiers.length ? ` (tier ${plan.index + 1}/${plan.tiers.length})` : " (exhausted)"}`,
+        ...(task.modelAdvances ?? []).map((advance) =>
+          `- advance ${advance.class}: ${tierLabel(plan, advance.from)} ${advance.from} → ${tierLabel(plan, advance.to)} ${advance.to} (attempt \`${advance.attemptId}\`): ${advance.reason}`),
+      ]
+      : []),
     "",
     "## Uncertainty and risks",
     "",

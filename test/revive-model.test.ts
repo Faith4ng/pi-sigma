@@ -86,6 +86,15 @@ interface HarnessOptions {
   failureError?: string;
   /** Failure kind of every child attempt. */
   failureKind?: ChildRunResult["failureKind"];
+  /**
+   * When set, a *revived* attempt (`runOptions.resumeSessionPath` set) reports
+   * this error text instead of `failureError`, so a revive can fail on a
+   * different shape than the original attempt (used by the C5 test: an
+   * ordinary first failure, then a provider-shaped revive failure).
+   */
+  reviveFailureError?: string;
+  /** Failure kind of revived attempts when `reviveFailureError` is set. */
+  reviveFailureKind?: ChildRunResult["failureKind"];
   /** When false (default) every attempt fails, keeping the task revive-able repeatedly. */
   succeedAfterFirst?: boolean;
 }
@@ -114,18 +123,25 @@ function createHarness(options: HarnessOptions = {}): Harness {
       runOptions.onStarted?.(4000 + calls, childSessionPath);
       const now = new Date().toISOString();
       const failed = options.succeedAfterFirst === true && calls > 1;
+      const revived = runOptions.resumeSessionPath !== undefined;
+      const errorText = revived && options.reviveFailureError !== undefined
+        ? options.reviveFailureError
+        : options.failureError ?? "child failed";
+      const failureKind = revived && options.reviveFailureError !== undefined
+        ? options.reviveFailureKind ?? "process_error"
+        : options.failureKind ?? "process_error";
       return {
         sessionId: runOptions.sessionId,
         sessionPath: childSessionPath,
         report: failed ? "revived complete report" : "",
-        stderr: failed ? "" : options.failureError ?? "child failed",
+        stderr: failed ? "" : errorText,
         exitCode: failed ? 0 : 1,
         cancelled: false,
         infraFailure: !failed,
         retryable: false,
-        ...(failed ? {} : { failureKind: options.failureKind ?? "process_error" }),
+        ...(failed ? {} : { failureKind }),
         promptAccepted: true,
-        ...(failed ? {} : { error: options.failureError ?? "child failed" }),
+        ...(failed ? {} : { error: errorText }),
         startedAt: now,
         finishedAt: now,
       };
@@ -403,24 +419,84 @@ test("a submitted modelPlan lands on the task record and each attempt records it
   }
 });
 
-test("a revive model override rewrites the plan to a single requested tier", async () => {
+test("a revive model override re-anchors the plan: requested leads, remaining tiers follow (Q3)", async () => {
   const harness = createHarness({ failureError: "child failed", succeedAfterFirst: true });
   try {
     const failed = await harness.manager.submit(
-      { ...spawnRequest(harness, "Override rewrites plan", DEAD_MODEL), modelPlan: FALLBACK_PLAN },
+      { ...spawnRequest(harness, "Override re-anchors plan", DEAD_MODEL), modelPlan: FALLBACK_PLAN },
       new AbortController().signal,
     );
     const revived = await harness.manager.revive(
-      { taskId: failed.task.taskId, message: "continue on a working model", model: WORKING_MODEL },
+      { taskId: failed.task.taskId, message: "continue on a working model", model: "other-provider/third-model" },
+      new AbortController().signal,
+    );
+    assert.equal(revived.task.model, "other-provider/third-model");
+    // The override becomes the new tier 1 and the not-yet-spent declared tiers
+    // follow it, so the chain can still auto-advance after another provider
+    // failure (Q3: an explicit model keeps the chain).
+    assert.deepEqual(revived.task.modelPlan, {
+      tiers: [
+        { model: "other-provider/third-model", source: "requested", declared: "other-provider/third-model" },
+        { model: WORKING_MODEL, source: "fallback", declared: WORKING_MODEL },
+      ],
+      index: 0,
+      declared: true,
+    });
+  } finally {
+    cleanup(harness);
+  }
+});
+
+test("an override naming the next declared tier collapses the duplicate (Q3 dedup)", async () => {
+  const harness = createHarness({ failureError: "child failed", succeedAfterFirst: true });
+  try {
+    const failed = await harness.manager.submit(
+      { ...spawnRequest(harness, "Override equals next tier", DEAD_MODEL), modelPlan: FALLBACK_PLAN },
+      new AbortController().signal,
+    );
+    const revived = await harness.manager.revive(
+      { taskId: failed.task.taskId, message: "continue on the declared fallback", model: WORKING_MODEL },
       new AbortController().signal,
     );
     assert.equal(revived.task.model, WORKING_MODEL);
-    // The explicit override closes the chain (design §6.3): one requested tier.
     assert.deepEqual(revived.task.modelPlan, {
       tiers: [{ model: WORKING_MODEL, source: "requested", declared: WORKING_MODEL }],
       index: 0,
       declared: false,
     });
+  } finally {
+    cleanup(harness);
+  }
+});
+
+test("a revived attempt never auto-advances on a provider failure (C5)", async () => {
+  const harness = createHarness({
+    failureError: "child failed",
+    failureKind: "process_error",
+    reviveFailureError: "Error: fetch failed",
+    reviveFailureKind: "missing_report",
+  });
+  try {
+    const failed = await harness.manager.submit(
+      { ...spawnRequest(harness, "Revive never auto-advances", DEAD_MODEL), modelPlan: FALLBACK_PLAN },
+      new AbortController().signal,
+    );
+    assert.equal(failed.task.status, "failed");
+    assert.deepEqual(harness.runnerModels, [DEAD_MODEL], "the non-provider first failure must not advance");
+
+    const revived = await harness.manager.revive(
+      { taskId: failed.task.taskId, message: "round two on the same dead provider" },
+      new AbortController().signal,
+    );
+    assert.equal(revived.task.status, "failed");
+    // A revive runs at most one attempt and never multiplies into a fallback
+    // sibling, even when the revived failure reads provider-shaped.
+    assert.deepEqual(harness.runnerModels, [DEAD_MODEL, DEAD_MODEL], "a revived attempt must never advance the chain");
+    assert.equal(revived.task.model, DEAD_MODEL);
+    assert.equal(revived.task.modelPlan?.index, 0);
+    assert.equal(revived.task.modelAdvances, undefined);
+    assert.equal(revived.task.attempts.length, 2);
+    assert.equal(revived.task.attempts[1]?.resumed, true);
   } finally {
     cleanup(harness);
   }

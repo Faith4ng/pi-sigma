@@ -427,6 +427,18 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
           return;
         }
         const task = result.task;
+        // Step 2 observability (design §12.2): every recorded tier advance is
+        // stated once, above the report body, so a pushed report says which
+        // model it actually ran on and why the switch happened. A task without
+        // advances gets no such line — the body stays byte-for-byte today's.
+        const fallbackLines = (task.modelAdvances ?? []).map((advance) => {
+          const plan = task.modelPlan;
+          const fromIndex = plan?.tiers.findIndex((tier) => tier.model === advance.from) ?? -1;
+          const toIndex = plan?.tiers.findIndex((tier) => tier.model === advance.to) ?? -1;
+          const from = fromIndex >= 0 ? `tier ${fromIndex + 1} ${advance.from}` : advance.from;
+          const to = toIndex >= 0 ? `tier ${toIndex + 1} ${advance.to}` : advance.to;
+          return `[model fallback] ${advance.reason} — ${from} → ${to}`;
+        });
         // Per-attempt, not per-task: a resumed child must not report the idle
         // time between its two rounds as if it had been working (measured: a
         // ~30s continuation pushed as `completed (51m01s)`).
@@ -439,7 +451,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         deliverPiMessage(
           {
             customType: RESULT_CUSTOM_TYPE,
-            content: `${head}\n\n${result.report || task.error || "(no report)"}${followUp}`,
+            content: `${head}\n\n${fallbackLines.length > 0 ? `${fallbackLines.join("\n")}\n\n` : ""}${result.report || task.error || "(no report)"}${followUp}`,
             display: true,
             details: {
               taskId: task.taskId,
@@ -681,11 +693,21 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
           const completed = await runtime.manager.awaitTerminal(taskId, waitSignal);
           if (completed) {
             runtime.manager.reconcile(completed.task.taskId);
+            // H3b known gap (TODO.md:113): the blocking branch never said which
+            // model the child ran on. Same sentence family as the dispatch
+            // text, and the same chain line — gated exactly like the dispatch
+            // text on `tiers.length > 1`. The notice keeps its position after
+            // the report body.
+            const modelLine = `Pi Sigma ${completed.task.role} task ${completed.task.taskId} ran on model ${completed.task.model ?? "<pi default>"}.`;
+            const chainLine = spawnContext.modelPlan.tiers.length > 1
+              ? `Model chain: tier 1/${spawnContext.modelPlan.tiers.length}; fallbacks: ${spawnContext.modelPlan.tiers.slice(1).map((tier) => tier.declared).join(" -> ")}.`
+              : "";
+            const preface = [modelLine, chainLine].filter((line) => line).join("\n\n");
             return {
               content: [
                 {
                   type: "text",
-                  text: spawnContext.modelNotice ? `${completed.report}\n\n${spawnContext.modelNotice}` : completed.report,
+                  text: [preface, completed.report, spawnContext.modelNotice].filter((line) => line).join("\n\n"),
                 },
               ],
               details: taskDetails(completed.task),

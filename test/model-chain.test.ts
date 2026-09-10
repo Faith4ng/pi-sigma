@@ -30,31 +30,61 @@ const PARENT = "qwen-token-plan-cn/qwen3.8-flash";
 
 // ────────────────────────────────────────────────────── resolveModelPlan ─────
 
-test("an explicit model closes the chain: verbatim, unvalidated, fallbacks never expanded", () => {
-  let probed = 0;
+test("an explicit model leads the chain: verbatim and unprobed, declared fallbacks still follow (Q3)", () => {
+  const probed: string[] = [];
   const result = resolveModelPlan({
     requested: "brand-new-provider/new-model",
     pinned: "opencode-go/omen-alpha",
     fallbacks: ["opencode-go/deepseek-v4-flash"],
     parent: PARENT,
-    isAvailable: () => {
-      probed += 1;
-      return false;
+    isAvailable: (provider, modelId) => {
+      probed.push(`${provider}/${modelId}`);
+      return AVAILABLE.has(`${provider}/${modelId}`);
     },
   });
-  assert.deepEqual(result, {
-    plan: {
-      tiers: [{ model: "brand-new-provider/new-model", source: "requested", declared: "brand-new-provider/new-model" }],
-      index: 0,
-      declared: false,
-    },
+  assert.deepEqual(result.plan.tiers, [
+    { model: "brand-new-provider/new-model", source: "requested", declared: "brand-new-provider/new-model" },
+    { model: "opencode-go/deepseek-v4-flash", source: "fallback", declared: "opencode-go/deepseek-v4-flash" },
+  ]);
+  assert.equal(result.plan.declared, true);
+  assert.equal(result.plan.index, 0);
+  // The requested model itself is never vetted; the declared fallback is.
+  assert.deepEqual(probed, ["opencode-go/deepseek-v4-flash"]);
+  // The requested path never grows the implicit parent tier: the parent safety
+  // net belongs to the dropped-pin case only, and a requested tier is never
+  // dropped (Q3).
+  assert.ok(!result.plan.tiers.some((tier) => tier.model === PARENT), "no implicit parent tier under an explicit model");
+  assert.equal(result.notice, undefined);
+
+  // No declared fallbacks: the explicit model still behaves exactly like today.
+  const alone = resolveModelPlan({
+    requested: "brand-new-provider/new-model",
+    pinned: "opencode-go/omen-alpha",
+    parent: PARENT,
+    isAvailable,
   });
-  assert.equal(probed, 0, "no candidate is vetted under an explicit model");
+  assert.deepEqual(alone.plan.tiers, [
+    { model: "brand-new-provider/new-model", source: "requested", declared: "brand-new-provider/new-model" },
+  ]);
+  assert.equal(alone.plan.declared, false);
+  assert.equal(alone.notice, undefined);
+
   // Whitespace-only requested is "not provided", so the chain still applies.
   assert.equal(
     resolveModelPlan({ requested: "  ", pinned: "opencode-go/omen-alpha", parent: PARENT, isAvailable }).plan.tiers[0]?.source,
     "profile",
   );
+
+  // A declared fallback duplicating the explicit model is still dropped.
+  const duplicate = resolveModelPlan({
+    requested: "opencode-go/deepseek-v4-flash",
+    fallbacks: ["opencode-go/deepseek-v4-flash"],
+    parent: PARENT,
+    isAvailable,
+  });
+  assert.deepEqual(duplicate.plan.tiers.map((tier) => tier.model), ["opencode-go/deepseek-v4-flash"]);
+  assert.equal(duplicate.plan.declared, false);
+  assert.match(duplicate.notice ?? "", /duplicate of an earlier tier/);
 });
 
 test("a working pin leads the chain and the declared fallbacks follow in profile order", () => {

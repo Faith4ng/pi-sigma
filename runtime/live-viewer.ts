@@ -465,12 +465,18 @@ export class SigmaLiveViewer implements Component, Focusable {
   private renderTask(task: TaskRecord, selected: boolean): string {
     const icon = statusIcon(task.status);
     const model = splitModelReference(task.model);
+    // Step 2: current tier position, only for tasks with a declared chain
+    // (`index` points at the tier the next attempt runs on). No-chain tasks
+    // keep today's row text.
+    const tier = task.modelPlan && task.modelPlan.tiers.length > 1
+      ? ` · tier ${Math.min(task.modelPlan.index + 1, task.modelPlan.tiers.length)}/${task.modelPlan.tiers.length}`
+      : "";
     const followUps = task.followUps?.length ?? 0;
     const unacked = task.followUps?.filter((followUp) => !followUp.ackedAt).length ?? 0;
     const revive = task.reviveCount ? ` · REVIVED ${task.reviveCount}/${MAX_REVIVES}` : "";
     const reusable = this.manager.reusable(task.taskId) ? " · REUSABLE" : "";
     const messages = followUps ? ` · FOLLOW-UPS ${followUps}${unacked ? ` (${unacked} unacked)` : ""}` : "";
-    const suffix = `${task.status}${isUnreconciled(task) ? " · UNRECONCILED" : ""}${revive}${reusable}${messages} · ${task.role} · ${model.provider}/${model.model} · ${formatElapsed(task.startedAt, task.finishedAt)} · attempt ${task.attemptNumber} · ${task.taskId.slice(0, 8)}`;
+    const suffix = `${task.status}${isUnreconciled(task) ? " · UNRECONCILED" : ""}${revive}${reusable}${messages} · ${task.role} · ${model.provider}/${model.model}${tier} · ${formatElapsed(task.startedAt, task.finishedAt)} · attempt ${task.attemptNumber} · ${task.taskId.slice(0, 8)}`;
     const text = `${icon} ${task.taskTitle}  ${suffix}`;
     return selected ? this.theme.fg("accent", `› ${text}`) : `  ${text}`;
   }

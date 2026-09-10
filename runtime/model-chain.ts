@@ -1,13 +1,13 @@
 /**
- * Provider/model fallback chain — Step 1 of
+ * Provider/model fallback chain — Step 1 + Step 2 of
  * `doc/pi-sigma-model-fallback-design.md`: dispatch-time plan resolution (§6),
- * the provider-failure classifier (§8) and the `PI_SIGMA_MODEL_FALLBACKS`
- * budget (§10 C11).
+ * the provider-failure classifier (§8), the `PI_SIGMA_MODEL_FALLBACKS`
+ * budget (§10 C11) and the runtime tier-advance predicate (`nextModelTier`,
+ * design §7 — the attempt loop itself lives in `task-manager.ts`).
  *
- * Pure functions only, no I/O. This module builds the plan and classifies
- * failures, but **nothing here reads `plan.index` to advance the chain at
- * runtime** — the advance logic is Step 2, and Step 1 must not ship advance
- * helpers with no callers.
+ * Pure functions only, no I/O. This module builds the plan, classifies
+ * failures and answers "is there a next tier", but never mutates
+ * `plan.index`: the advance *action* is Step 2 and lives in the manager.
  *
  * Dependency direction (one way only): `types.ts` / `model-default.ts` → here.
  * `model-default.ts` never imports back, so `resolveChildModel` and
@@ -26,7 +26,10 @@ import {
 } from "./types.ts";
 
 export interface ResolveModelPlanInput {
-  /** Explicit `model` argument from the tool call. Non-empty closes the chain. */
+  /**
+   * Explicit `model` argument from the tool call. Leads the chain verbatim and
+   * unprobed (H3b); the declared fallbacks still follow it (Q3, 2026-09-10).
+   */
   requested?: string;
   /** Role profile `model:` pin — the declared tier 1. */
   pinned?: string;
@@ -114,14 +117,16 @@ export function modelFallbackBudget(env: NodeJS.ProcessEnv = process.env): Model
 
 /**
  * Resolve the model chain for one dispatch. Construction order is the priority
- * order: an explicit `requested` closes the chain verbatim (H3b: unvalidated,
- * so resume can name a registry-unknown model); otherwise the declared pin —
- * or, with no pin at all, the parent session model, because omitting `model:`
+ * order: an explicit `requested` **leads** the chain verbatim (H3b:
+ * unvalidated, so resume can name a registry-unknown model) and the declared
+ * fallbacks still follow it (Q3); with no `requested`, the declared pin — or,
+ * with no pin at all, the parent session model, because omitting `model:`
  * means "inherit the parent model" (H3) and a fallback list must not silently
  * become the head of the chain — then each declared fallback (the `parent`
  * token expands to `input.parent`), and finally the parent model as a last
- * resort in exactly one case: the pin and every declared fallback were dropped.
- * A passing pin gets **no** implicit parent tier (design §4.2).
+ * resort in exactly one case: the pin and every declared fallback were
+ * dropped (a requested tier is never dropped, so the explicit path gets no
+ * parent tier). A passing pin gets **no** implicit parent tier (design §4.2).
  *
  * Dropped candidates do not occupy a slot: they accumulate notice lines. The
  * env cap cuts fallback-source tiers beyond `maxFallbacks`, dedup keeps the
@@ -130,15 +135,6 @@ export function modelFallbackBudget(env: NodeJS.ProcessEnv = process.env): Model
  */
 export function resolveModelPlan(input: ResolveModelPlanInput): ResolveModelPlanResult {
   const requested = input.requested?.trim();
-  if (requested) {
-    return {
-      plan: {
-        tiers: [{ model: requested, source: "requested", declared: requested }],
-        index: 0,
-        declared: false,
-      },
-    };
-  }
 
   const parent = input.parent?.trim() || undefined;
   const pinned = input.pinned?.trim() || undefined;
@@ -168,13 +164,17 @@ export function resolveModelPlan(input: ResolveModelPlanInput): ResolveModelPlan
     return true;
   };
 
-  // Tier 1: the declared pin, vetted exactly like today (`resolveChildModel`).
-  // With no `model:` key at all the parent session model is tier 1 and the
-  // declared fallbacks follow it: omitting the key keeps meaning "inherit the
-  // parent model" (H3), so the parent model heads the chain instead of being
-  // its last resort (design §5.2).
+  // Tier 1: an explicit `requested` model leads the chain verbatim and is
+  // never probed (H3b); the declared fallbacks still follow it (Q3). With no
+  // `requested`, the declared pin is tier 1, vetted exactly like today
+  // (`resolveChildModel`). With no `model:` key at all the parent session
+  // model is tier 1 and the declared fallbacks follow it: omitting the key
+  // keeps meaning "inherit the parent model" (H3), so the parent model heads
+  // the chain instead of being its last resort (design §5.2).
   let pinDropped: { pinned: string; reason: string } | undefined;
-  if (pinned) {
+  if (requested) {
+    append({ model: requested, source: "requested", declared: requested });
+  } else if (pinned) {
     const verdict = vetModelReference(pinned, input.isAvailable);
     if (verdict.ok) {
       append({ model: pinned, source: "profile", declared: pinned });
@@ -232,6 +232,9 @@ export function resolveModelPlan(input: ResolveModelPlanInput): ResolveModelPlan
     append({ model: parent, source: "parent", declared: parent });
   }
 
+  // The implicit parent last resort is only ever offered when a *pin* was
+  // dropped and no declared tier survived; a requested tier is never dropped,
+  // so the explicit path never grows a parent tier (Q3).
   if (pinDropped) {
     const next = tiers.find((tier) => tier.source === "fallback");
     if (next) {
@@ -252,6 +255,20 @@ export function resolveModelPlan(input: ResolveModelPlanInput): ResolveModelPlan
     plan: { tiers, index: 0, declared: tiers.length > 1 },
     ...(notice ? { notice } : {}),
   };
+}
+
+/**
+ * The tier the next attempt would run on if the chain advanced now, or
+ * `undefined` when there is nothing to advance to: no plan, no declared chain
+ * (`declared === false`), or the chain exhausted (`index` points at the last
+ * tier). The Step 2 attempt loop in `task-manager.ts` is the only caller; the
+ * advance *action* (bumping `index`, recording `modelAdvances`, persisting,
+ * spawning the sibling) stays in the manager.
+ */
+export function nextModelTier(plan: ModelPlan | undefined): ModelTier | undefined {
+  return plan && plan.declared && plan.index + 1 < plan.tiers.length
+    ? plan.tiers[plan.index + 1]
+    : undefined;
 }
 
 /** One line of a runner capture that may carry provider failure evidence. */
