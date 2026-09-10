@@ -50,6 +50,16 @@
 - **provider bridge 的 (a)/(b)**（约 0.5 天）：(a) 只桥形状、不桥凭据（`apiKey` 不进进程环境，推荐）/ (b) 删掉整条死管线；
   诊断与选项见 `doc/pi-sigma-model-fallback-design.md` 附录 B。
 
+已决定暂缓（保留设计、写明触发条件，别重新论证一遍）：
+- **bwrap 沙箱**（`doc/pi-sigma-run-sandbox-design.md`，1–2 天）：2026-09-10 拍板**现在不动工**。
+  理由：fixer 目前只跑本仓库/自有代码，触发路径不存在；而它的成本大头是固定的（wrap spawn + 证明本仓库 `npm test` 在沙箱内仍跑通 +
+  降级标注 + 7 个探针），另加长期税：每次 fixer 验证都从 namespace 过，多一类“工具坏了”式沉默故障——herdr socket 那次就是预告片。
+  **任一条件成立就开工**：① 出现常规的“让 fixer 改/验第三方仓库”任务；② fixer 任务必须以外部 issue/PR/网页文本为主输入；
+  ③ 任何一次真实越界（脚本写到 workspace 外、意外删除、报告带出敏感内容）。
+  开工前直接采用这组建议值（它把 §5 六条决策先答了，真开工时按实测调整）：默认断网（`PI_SIGMA_RUN_NETWORK=1` 才放行并标 `sandbox=net-on`）、
+  最小 bind、不 bind `/mnt/c`、缺 bwrap 时降级执行并在结果头标 `sandbox=unavailable`（`PI_SIGMA_RUN_SANDBOX=require` 则拒跑）、
+  ro-bind 只自动收集 workspace 符号链接、bwrap 放最外层。
+
 等外部条件（无法人为触发，遇到再验）：
 - **Step 4 模型链运行期推进的真机验收**：等一次真实 provider 快速失败（quota/auth/transport）；判据 = 台账
   `modelAdvances[0].class`、推送报告首行 `[model fallback]`、`attempts[].model`、`plan.index`；
@@ -80,6 +90,12 @@
   `server_not_running`；同时把 `herdr tab close` 从孩子的 argv 白名单里移除（裸 CLI 关 tab 会绕过
   `runtime/herdr.ts` 的 claim 围栏，而孩子不拥有 teardown）。
 - 本地 `rm` 禁用（只输出命令由用户执行）；`/home/oyxl/miniconda3` 只读；网页正文用 `websearch` / `agent-browser`，不用 curl
+- **但上面这三条只约束“模型手里的工具”，不约束 fixer 的 `run`**（2026-09-10 留档，它容易被当成“已加固”）：`run` 是 argv 白名单，可是 `npm run <任意 script>` 就是一次 shell
+  （全局 `AGENTS.md` 自己就记着这条旁路：`pretest` 会跑、npm 用 shell 解释脚本串；`node <自造脚本>` 能删写根外路径），
+  所以 **workspace 自带的测试脚本拿的是本用户的全部权限**：`miniconda3` 对它们不是只读、`auth.json`/`.ssh` 对它们不是禁读、
+  `rm` 对它们不是禁命令。这不是待修的 bug，是**已知边界**；要变成内核级约束得靠 bwrap（设计已留档，见 open list 的“暂缓”项）。
+- **fixer 不得只吃不可信文本执行任务**：外部 issue/PR/网页正文不得作为 fixer 任务的**唯一**输入，要碰就先拆成“先审后改”（搭子审查），
+  或等下面的沙箱到位。理由就是上一条：它的执行面等于我的执行面。
 - `git commit` 必须先经用户确认，message 用英文 conventional commits；**做完一条 TODO 就删该条，不留删除线**
 
 **五条已付费的教训（重读比重新踩便宜）**
