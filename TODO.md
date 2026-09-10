@@ -5,12 +5,12 @@
 ## 交接（从这里开始）
 
 **一分钟对齐**
-- 仓库 `/home/oyxl/Projects/pi-sigma` · 分支 `feat/phase-2-interaction-revive` ·
+- 仓库 `/home/oyxl/Projects/pi-sigma` · 分支 `main`（原 `feat/phase-2-interaction-revive` 已不在本地/远端，本地另留 `archive/phase-one`；上游 `origin/main`）·
   开工前先 `git status --short`（本文件自己就经常是脏的，“工作区干净”这种描述只对写下它的
   那一刻成立）
 - 领先量/备份量一律现算，别抄本文数字。**坑在本机踩过**：`origin/main..HEAD` 是“分支领先主干”，
   不是“未推送量”；本分支的未推送要对着自己的远端对应分支算
-  （`git rev-list --count origin/feat/phase-2-interaction-revive..HEAD`）——差点把 44 当成
+  （`git rev-list --count origin/main..HEAD`，现在上游就是 `origin/main`）——差点把 44 当成
   “44 笔没备份”，实际只有 2。tag 同理：`git ls-remote --tags` 对 annotated tag 每个出两行，
   数出来翻倍属正常。
 - 一级备份 = 私有远端 `origin`（`https://github.com/Faith4ng/pi-sigma`）：每个里程碑
@@ -18,36 +18,56 @@
 - 部署（细节见 §部署）：本仓库以 **pi path source 包**安装（`~/.pi/agent/settings.json` →
   `packages: ["../../Projects/pi-sigma"]`），入口 `runtime/main.ts`；pi 直接引用仓库目录、不复制。
   **含义：改 `runtime/` 立即是"新孩子"的代码，而"已加载的父会话"仍是旧模块——两者可以不同步**
-- 当前闸门（锚定到 `485d62f`，改动后请重跑而不是信数字）：
-  `npm test` **237/237** · typecheck 0 real / 0 expected · `npm run verify:test-temp-clean` **0 泄漏**（新增闸门）·
-  `npm run verify:install` 4/4 ok · `probe:pane` **20/20**（39.9s 重跑；含 `env tab reclaimed` 与
-  `no leftover sigma tabs` 两项，前者钉保留期回收、后者钉孤儿 tab 清扫在真 herdr 下成立）。
-  `probe:stalled` **7/7**（63.5s）· `probe:blocked` **23/23**（134.6s）——两者本轮已重跑：它们与 tab
-  回收共用 `onProgress`/`currentPhase` 入口（`task-manager.ts:1282-1305`），所以旧锚定值一度在本行
-  被标为不可信，现在用实测重新锁定。两项取证：stalled 在 24s 置位、孩子**未被杀**并在 62s 自行
-  完成；blocked 期间 herdr 抢跑了两次 `done`（`statuses=["idle","working","done"]`）而任务仍存活到
-  131s——这正是 `PI_SIGMA_DONE_GRACE_MS` 存在的理由，又一条现场证据。
+- 当前闸门（**重新锚定到 `0d03ce5`，2026-09-10 本机实测**；改动后请重跑而不是信数字）：
+  `npm test` **396/396** · typecheck **0 real / 0 expected** · `npm run verify:test-temp-clean` **0 泄漏** ·
+  `npm run verify:install` **4/4 ok** · `probe:pane` **20/20**（29.2s；含 `env tab reclaimed` 与
+  `no leftover sigma tabs` 两项，前者钉保留期回收、后者钉孤儿 tab 清扫在真 herdr 下成立）·
+  `probe:blocked` **23/23**（134.7s；`1s:idle -> 22s:working -> 23s:done -> 130s:done`，herdr 抢跑 `done`
+  而任务仍存活到 130s——`PI_SIGMA_DONE_GRACE_MS` 存在的理由）·
+  `probe:stalled` **7/7**（68.4s；`24s:stalled -> 34s:cured -> 66s:... -> 67s:child done`，孩子未被杀、
+  pid 不变、abort 未发、自行收尾）。**它曾静默脱节过一次**：裸“数到 1200”的 brief 被孩子当成
+  “纯输出、不属于只读检查角色”而拒绝（14.7s 交拒绝报告），20s 预算下从未出现长静默 → 4 条断言失败；
+  修法是把父代理意图写进 fixture（并保留该教训在 `scripts/probe-stalled.ts` 的 docstring 里）。
 
 **接手后前三个动作**
 1. `/reload`——磁盘 HEAD 含 H5 子侧桥接、V13 `done` 宽限、librarian 收窄边界，**以及本轮的孩子
    会话 cwd 同源化 + 基准自检**（`dc62597`/`b4f2615`）；父会话若停在旧模块，这几件事对它派生的
    孩子/监督器不生效——cwd 同源化恰好就是一条**只在父侧生效**的修复，混态下新派的孩子仍会拿到
-   旧 header（已知无害：守卫与工具读同一个基准，不会错位，只是 workspaceRoot 不发力）
+   旧 header（已知无害：守卫与工具读同一个基准，不会错位，只是 workspaceRoot 不发力）。
+   2026-09-10 又添四笔同样“父侧 reload 才生效”的改动：模型降级链 Step 1–3（`d104010`/`3ed50e3`/`64b9105`）、
+   herdr socket 转发 + 裸关 tab 移除（`8b24a87`）、`run` 的 git 计数旗标（`a87d2fd`）、bridge 守卫（`6c74178`）——
+   子侧每次 spawn 新加载所以改完即生效，已加载的父会话不是。
 2. 派一个极小 explorer 孩子，肉眼确认结果卡（折叠 = 头 + 5 行、tab 标签取 taskId **前 4 位**）
 3. 之后：改码先 `npm test`；碰 pane/herdr 通路再加 `probe:pane`；碰等待通路加 `probe:blocked`
 
-**open list 已收口（无可排期的实现工作；以下全是决策记录或等外部条件，别当待办读）**
+**open list（2026-09-10 重写）**——旧版这里写“已收口、无可排期的实现工作”，那句话漏了两条**只存在于 `doc/`**
+的实现线，正是本次排查暴露的问题；以下按“能不能现在就开工”分区，别再把整节当“无事可做”读。
+
+可排期（有设计、有判据）：
+- **bwrap 沙箱**（`doc/pi-sigma-run-sandbox-design.md`，估 1–2 天）：是 hardening P0#4“收紧 fixer `run`”的唯一诚实收口
+  （审 npm script 串 / 加 script 白名单已被该文 §1.1 论证为装饰性）。**开工前需拍板 §5 六条开放决策**；
+  验收守门人是 S5（本仓库 `npm test` 在最小 bind 沙箱内跑通，`node_modules/@earendil-works/*` 是符号链接、必须补 ro-bind）。
+- **provider bridge 的 (a)/(b)**（约 0.5 天）：(a) 只桥形状、不桥凭据（`apiKey` 不进进程环境，推荐）/ (b) 删掉整条死管线；
+  诊断与选项见 `doc/pi-sigma-model-fallback-design.md` 附录 B。
+
+等外部条件（无法人为触发，遇到再验）：
+- **Step 4 模型链运行期推进的真机验收**：等一次真实 provider 快速失败（quota/auth/transport）；判据 = 台账
+  `modelAdvances[0].class`、推送报告首行 `[model fallback]`、`attempts[].model`、`plan.index`；
+  三次探针为何都没触发，见 `doc/pi-sigma-model-fallback-design.md` 附录 A.3。
+- **Exa 主腿一次真机冒烟**：管道已在（`pane-runner.ts:607-608` 把 `EXA_API_KEY`/`TAVILY_API_KEY` 递进孩子，
+  见 `cee45f6`/`0c2307e`），只差一次 librarian 派发观察走的是哪条腿。
 
 上一里程碑（pi 0.85 升级审计 + 孩子会话 cwd 同源化 + 基准自检）已闭环：
 `dc62597` / `b4f2615` + 验收一笔，`npm test` 216/216、`probe:pane` 20/20、真派发路径已复验。
-结论与理由全部写进 §决策留档，本节不再挂可执行项。
+结论与理由全部写进 §决策留档。
+
+其余为决策记录（以各自章节为准）：
 - §未验证：V4b（socket 断线重连/事件丢失）、V11（超长报告 jsonl）、V12（`blocked-bridge` 只测过 `confirm`；
   它引用的上游 dist 快照已在 0.85.0 重验通过，见 §决策留档）
 - §P3：H4（`⏸` 该不该在 `/live` 里优先跳转——纯体验，需先拍设计）
 - §围栏的已知残余窗口：spawn→claim 落盘之间、台账在共享 `/tmp`（**礼仪而非访问控制**）、
   `openSessionTab` 的 `|| process.cwd()` 兜底（`pane-runner.ts:738`，view-only 无写面）、全局清单非空但
   不完整时 prune 可能误判消失（取舍），均为故意保留
-- 外部依赖一次：Exa 主腿未验（上次 librarian 冒烟只验到 DuckDuckGo 回退腿）
 
 **环境硬约束（违反就是浪费下一位的时间）**
 - bash 工具 120s 硬顶（`bash-timeout-guard` 扩展注入）。跑测试/探针一律
