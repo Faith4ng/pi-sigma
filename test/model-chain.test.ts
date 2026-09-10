@@ -439,3 +439,120 @@ test("looksLikeProviderQuotaError keeps its exact pre-move behaviour", () => {
     assert.equal(looksLikeProviderQuotaError(text), false, `must not be read as a provider failure: ${text ?? "<undefined>"}`);
   }
 });
+
+// ─────────────────────────────── child usability (design appendix B) ─────────
+
+/**
+ * A provider an extension registered in this session exists only in the parent
+ * process, and the provider bridge that would carry it to a child is never
+ * delivered — so a declared tier on it must be dropped loudly at dispatch
+ * instead of launching a child into a guaranteed first-request 401 (exit 0).
+ */
+const EXTENSION_PROVIDER = "ext/custom-model";
+const childUsable = (provider: string) => provider === "ext"
+  ? { ok: false, reason: `provider "${provider}" is registered by an extension in this session, and children load no extensions` }
+  : { ok: true };
+
+test("a declared pin on an extension-registered provider is dropped, and the next tier leads", () => {
+  const result = resolveModelPlan({
+    pinned: EXTENSION_PROVIDER,
+    fallbacks: ["opencode-go/omen-alpha"],
+    parent: PARENT,
+    isAvailable: () => true,
+    isChildUsable: childUsable,
+  });
+  assert.deepEqual(result.plan.tiers, [
+    { model: "opencode-go/omen-alpha", source: "fallback", declared: "opencode-go/omen-alpha" },
+  ]);
+  assert.match(result.notice ?? "", /pin was dropped/);
+  assert.match(result.notice ?? "", /registered by an extension in this session/);
+});
+
+test("a declared fallback on an extension-registered provider is dropped with its own notice", () => {
+  const result = resolveModelPlan({
+    pinned: "opencode-go/omen-alpha",
+    fallbacks: [EXTENSION_PROVIDER, "opencode-go/deepseek-v4-flash"],
+    parent: PARENT,
+    isAvailable: () => true,
+    isChildUsable: childUsable,
+  });
+  assert.deepEqual(result.plan.tiers.map((tier) => tier.model), [
+    "opencode-go/omen-alpha",
+    "opencode-go/deepseek-v4-flash",
+  ]);
+  assert.match(result.notice ?? "", /dropped role profile fallback "ext\/custom-model"/);
+  assert.match(result.notice ?? "", /registered by an extension in this session/);
+});
+
+test("an inherited parent model on an extension-registered provider is dropped rather than promised", () => {
+  const result = resolveModelPlan({
+    fallbacks: ["opencode-go/omen-alpha"],
+    parent: EXTENSION_PROVIDER,
+    isAvailable: () => true,
+    isChildUsable: childUsable,
+  });
+  assert.deepEqual(result.plan.tiers, [
+    { model: "opencode-go/omen-alpha", source: "fallback", declared: "opencode-go/omen-alpha" },
+  ]);
+  assert.match(result.notice ?? "", /dropped the inherited parent session model/);
+
+  // Nothing else to run on: the plan is empty and the notice says so instead of
+  // claiming an inheritance that cannot happen.
+  const bare = resolveModelPlan({ parent: EXTENSION_PROVIDER, isAvailable: () => true, isChildUsable: childUsable });
+  assert.deepEqual(bare.plan.tiers, []);
+  assert.match(bare.notice ?? "", /dropped the inherited parent session model/);
+
+  // Pin dropped *and* the parent fallback unusable: the shared sentence takes its
+  // "pi's own default" branch rather than claiming the parent model was inherited.
+  const pinned = resolveModelPlan({
+    pinned: "opencode-go/gone-model",
+    parent: EXTENSION_PROVIDER,
+    isAvailable,
+    isChildUsable: childUsable,
+  });
+  assert.deepEqual(pinned.plan.tiers, []);
+  assert.match(pinned.notice ?? "", /uses pi's own default/);
+});
+
+test("an explicitly requested model is never dropped, only warned about", () => {
+  const result = resolveModelPlan({
+    requested: EXTENSION_PROVIDER,
+    pinned: "opencode-go/omen-alpha",
+    parent: PARENT,
+    isAvailable: () => true,
+    isChildUsable: childUsable,
+  });
+  // H3b: the operator's model is forwarded verbatim — but the dispatch result
+  // says out loud that this provider cannot be resolved by a child.
+  assert.equal(result.plan.tiers[0]?.model, EXTENSION_PROVIDER);
+  assert.equal(result.plan.tiers[0]?.source, "requested");
+  assert.match(result.notice ?? "", /explicitly requested model ext\/custom-model/);
+  assert.match(result.notice ?? "", /most likely fail on its first request/);
+});
+
+test("an unprobeable capability check drops the tier loudly instead of guessing", () => {
+  const result = resolveModelPlan({
+    pinned: "opencode-go/omen-alpha",
+    parent: PARENT,
+    isAvailable: () => true,
+    // Only the pinned provider's probe fails: the parent fallback is separate.
+    isChildUsable: (provider) => {
+      if (provider === "opencode-go") throw new Error("registry not ready");
+      return { ok: true };
+    },
+  });
+  assert.deepEqual(result.plan.tiers.map((tier) => tier.model), [PARENT]);
+  assert.match(result.notice ?? "", /could not be probed for child usability/);
+});
+
+test("without the capability probe nothing is filtered (historical behaviour)", () => {
+  const result = resolveModelPlan({
+    pinned: EXTENSION_PROVIDER,
+    parent: PARENT,
+    isAvailable: () => true,
+  });
+  assert.deepEqual(result.plan.tiers, [
+    { model: EXTENSION_PROVIDER, source: "profile", declared: EXTENSION_PROVIDER },
+  ]);
+  assert.equal(result.notice, undefined);
+});

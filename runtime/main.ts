@@ -151,6 +151,45 @@ function isModelAvailable(ctx: ExtensionContext, provider: string, modelId: stri
   }
 }
 
+/**
+ * Can a *child* run on this provider at all?
+ *
+ * A provider an extension registered in this session exists only in this
+ * process's memory: the child is launched with `--no-extensions`, and the
+ * provider bridge meant to carry the static config across that boundary is not
+ * delivered (nothing ever writes `PI_SIGMA_PROVIDER_BRIDGE` into the child env,
+ * and the reader extension is not in the child's loadout — design appendix B).
+ * Handing such a provider to a child produces exactly the failure H3b and the
+ * fallback design refuse to leave silent: the child starts, then dies on its
+ * first request with a 401 while still exiting 0.
+ *
+ * So declared tiers on such a provider are dropped loudly at dispatch, and an
+ * unprobeable registry counts as "not child-usable": a dropped tier degrades to
+ * the next declared one, which beats a silent 401.
+ */
+function isChildUsableProvider(ctx: ExtensionContext, provider: string): { ok: boolean; reason?: string } {
+  try {
+    const registry = ctx.modelRegistry as typeof ctx.modelRegistry & {
+      getRegisteredProviderConfig?: (providerName: string) => unknown;
+      getRegisteredNativeProvider?: (providerName: string) => unknown;
+    };
+    const extensionRegistered = registry.getRegisteredProviderConfig?.(provider) !== undefined
+      || registry.getRegisteredNativeProvider?.(provider) !== undefined;
+    return extensionRegistered
+      ? {
+        ok: false,
+        reason: `provider "${provider}" is registered by an extension in this session, and children load no extensions`
+          + ` (the provider bridge is not delivered — design appendix B)`,
+      }
+      : { ok: true };
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `provider "${provider}" could not be probed for child usability (${error instanceof Error ? error.message : String(error)})`,
+    };
+  }
+}
+
 async function resolveSpawnContext(ctx: ExtensionContext, params: SpawnParams): Promise<SpawnContext> {
   const workspaceRoot = params.role === "fixer"
     ? resolveWorkspaceRoot(params.workspaceRoot, ctx.cwd)
@@ -177,6 +216,7 @@ async function resolveSpawnContext(ctx: ExtensionContext, params: SpawnParams): 
     parent: parentModel,
     maxFallbacks: budget.cap,
     isAvailable: (provider, modelId) => isModelAvailable(ctx, provider, modelId),
+    isChildUsable: (provider) => isChildUsableProvider(ctx, provider),
   });
   const plan = resolution.plan;
   const model = plan.tiers[0]?.model;

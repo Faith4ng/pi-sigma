@@ -1290,7 +1290,10 @@ export class TaskManager {
         ...CHILD_CONTEXT_SOURCES,
         ...(pendingRevive?.kind === "continuation" ? ["pi-sigma:continuation-envelope"] : []),
         ...(pendingRevive && pendingRevive.kind !== "continuation" ? ["pi-sigma:revive-envelope"] : []),
-        ...(submitOptions.providerBridge ? ["pi-sigma:provider-bridge"] : []),
+        // No `pi-sigma:provider-bridge` source here: the bridge is captured and
+        // threaded but never delivered to a child, and a provenance label that
+        // claims otherwise is worse than none (design appendix B). Reported as
+        // a dropped tier at dispatch instead.
       ]);
       attempt.status = "running";
       attempt.startedAt = new Date().toISOString();

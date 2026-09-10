@@ -203,8 +203,11 @@ export function resolveModelPlan(input: ResolveModelPlanInput): ResolveModelPlan
    - `expand("parent")` → 派发期的 `ctx.model` 的 `provider/id`；`ctx.model` 为空 → 丢弃该顺位并记 notice。
    - 其余条目走 `splitThinkingSuffix` + `splitModelRef` + 注入探针，与今天 pin 的校验完全一致。
 3. 丢弃的顺位**不占位**：被判不可用的候选直接剔除，`plan.tiers` 只留可执行的顺位，`plan.index = 0`。
-4. 若 `plan.tiers` 为空 → 按现有语义返回 `{ source: "none" }`（交给 pi 自己决定）。
-5. `notice` 汇总每个被丢弃的顺位（沿用 H3b"不静默降级"文案骨架）：
+4. 每个候选还要过一道**孩子可用性**探针 `isChildUsable(provider, modelId)`（附录 B）：由扩展在本进程注册的 provider
+   孩子根本无法解析（它不加载扩展，而 bridge 未投递），声明型顺位（pin / fallback / 继承来的父模型）探针不过就丢弃并记 notice，
+   **显式 `requested` 例外**——它永不丢弃，只加一行“很可能在孩子首个请求上失败”的警告（H3b 契约）。探针缺席时零过滤。
+5. 若 `plan.tiers` 为空 → 按现有语义返回 `{ source: "none" }`（交给 pi 自己决定）。
+6. `notice` 汇总每个被丢弃的顺位（沿用 H3b"不静默降级"文案骨架）：
    `Pi Sigma role profile pins X, but the pin was dropped: <reason>; the child starts on the next declared tier Y (tier 2/3). Fix "model:" in runtime/agents/<role>.md, or pass `model` explicitly.`
 
 ### 6.3 显式 `model` 领链（**Q3 = 留**）
@@ -585,18 +588,42 @@ message: 上一轮中断原因是 provider 侧网络故障（openai-codex 连续
 
 ---
 
-## 附录 B：相邻发现（不在本设计范围，但会影响顺位选择）
+## 附录 B：provider bridge 从未送达孩子 —— 已用守卫收口（2026-09-10）
+
+### B.1 诊断
 
 **provider bridge 从未真正送达孩子。** `captureProviderBridge`（`main.ts:954-967`）把 provider 的静态配置打包成
-`ChildProviderBridge`，沿 `main.ts:630 → task-manager.ts:108/1288 → ChildRunOptions.providerBridge` 一路传下去，
+`ChildProviderBridge`，沿 `main.ts:630 → task-manager.ts → ChildRunOptions.providerBridge` 一路传下去，
 `runtime/child/provider-bridge.ts:41` 从 `process.env.PI_SIGMA_PROVIDER_BRIDGE` 读取并注册——但**全仓没有任何地方写这个环境变量**
-（`childEnv()` 的字段清单见 `pane-runner.ts:579-611`，没有它；`grep -rn "PROVIDER_BRIDGE" runtime/ test/` 只有读取端一处）。
+（`childEnv()` 的字段清单里没有它），而且那个读取端扩展也**不在**孩子的加载清单里（`childExtensions()` 里没有它）。
+即两处断口：投递没写、读取端没加载；唯一可见痕是一句 `systemSnapshot` 的上下文来源标签 `pi-sigma:provider-bridge`，
+而它依据的是“捕获到了对象”而非“投递成功”——是个假标签。
 
-影响：`modelFallbacks` 若指向一个**由扩展注册的自定义 provider**，孩子侧拿不到该 provider 的静态配置，可能连不上。
-本设计的 P1 范围内所有顺位（`openai-codex/*`、`opencode-go/*`、`deepseek/*`、父模型）都是 pi 内置 provider，不受影响；
-但 Step 4 的真机探针若想用"自定义 provider + 坏 baseUrl"就必须先补这条投递，或改成别的故障注入方式（见 §14 Step 4 的替代方案：
-把 `model:` 指向一个已配置但端点不可达的内置 provider）。
+为什么会这样（代码事实 + 推断）：孩子刻意用 `--no-extensions` 启动且扩展清单由代码钦定（`role-profile.ts` 头注释：档案只能塑软面，
+硬面归代码），而 `STATIC_PROVIDER_KEYS` 里含 `apiKey`——与“凭据不过进程边界”的成文原则（`PI_SIGMA_RUN_ENV_ALLOW` 拒收
+credential 名、README 写明不能用它转交 credentials）直接冲突，**推断**最后一段是在这个决定前停下的；再加上今天所有在用的 pin
+都是内置 provider（`getRegisteredProviderConfig` 对它们返回 `undefined`），整条路径完全惰性、没有消费者，于是没人发现。
 
-建议：作为独立缺陷记录（不进本设计的验收），修复方式是在 `childEnv()` 里补
-`PI_SIGMA_PROVIDER_BRIDGE: options.providerBridge ? JSON.stringify(options.providerBridge) : ""`——注意该值可能含密钥，
-而 `childEnv` 的返回值会进入 herdr 的进程环境（`pane-runner.ts:1236`），需要与既有"env allowlist / 密钥不外传"原则一起评审。
+### B.2 已选的处置：不许静默（选项 c，已落地）
+
+不去打通密钥边界，而是把“派发成功、孩子首个请求 401、退出码仍为 0”这个最坏的失败形态换成**派发期的响亮降级**：
+
+- `resolveModelPlan` 新增可选的注入探针 `isChildUsable(provider, modelId)`（纯函数，不传即无过滤 = 历史行为逐字不变）。
+  **声明型顺位**（`model:` / `modelFallbacks` / 继承来的父模型）探针不过就**丢弃**，理由进 notice（与 pin 被丢同一套语义）；
+  **显式 `requested` 永不丢**（H3b：操作者指令 verbatim 透传，也是 resume 救火的唯一通路），只加一行警告。
+  探针抛异常按“无法证明可用”处理 → 丢弃并说明（宁可换一档，不要静默 401）。
+- `main.ts` 的 `isChildUsableProvider` 查两个地方：`getRegisteredProviderConfig`（= pi 的 `extensionProviders`）与
+  `getRegisteredNativeProvider`（= `nativeExtensionProviders`）——两者都是**本进程内存专属**，孩子永远看不到。
+  对内置/配置型 provider 两者都返回 `undefined`，所以守卫不会误杀（已对照 pi dist 核验）。
+- `task-manager.ts` 的 `systemSnapshot` **删掉** `pi-sigma:provider-bridge` 标签：投递既然不发生，就不该有一句声称它发生了的痕迹。
+- 测试：`test/model-chain.test.ts` 新增 6 例（pin 被丢、fallback 被丢、父模型被丢含“不再声称继承”、requested 只警告、
+  探针抛异常、探针缺席时零过滤）。
+
+### B.3 尚未决定的未来选项
+
+- **(a) 真接通（建议形状：只桥形状、不桥凭据）**：把 bridge 拆成两半——只送 `baseUrl`/`api`/`models`/`headers`，
+  `apiKey` 不进任何进程环境，让孩子用自己（同 HOME）的 `auth.json` 解凭据。这比原设计的“整包 JSON 写 env”更符合仓库的凭据原则；
+  需要同时改 `childEnv()`（写 env）与 `childExtensions()`（加载读取端），两道都是硬面，得单独评审。
+- **(b) 删掉整条死管线**：`captureProviderBridge` / `ChildProviderBridge` / `child/provider-bridge.ts` / 三处透传。
+  符合“不留死代码”的取向。目前保留它，是因为 (a) 还活在上面的选项里。
+

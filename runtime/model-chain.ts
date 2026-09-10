@@ -14,7 +14,7 @@
  * `resolveModelPlan` share `vetModelReference` / `pinDroppedNotice` without a
  * cycle: the tier-1 judgement and its notice wording exist in one copy each.
  */
-import { pinDroppedNotice, vetModelReference } from "./model-default.ts";
+import { pinDroppedNotice, splitModelRef, splitThinkingSuffix, vetModelReference } from "./model-default.ts";
 import {
   MAX_MODEL_FALLBACKS,
   MAX_MODEL_TIERS,
@@ -42,6 +42,17 @@ export interface ResolveModelPlanInput {
    * only shrink the declared chain. Defaults to `MAX_MODEL_FALLBACKS`.
    */
   maxFallbacks?: number;
+  /**
+   * Optional parent-side capability probe: can a *child* resolve this provider
+   * at all? A child loads no extensions, so a provider an extension registered
+   * in this process exists only in this process's memory — and the provider
+   * bridge meant to carry it has never been delivered (design appendix B).
+   * Declared tiers that fail this probe are dropped like any other unusable
+   * tier; the explicit `requested` tier is never dropped (that contract is
+   * verbatim forwarding, H3b) and collects a warning line instead. Absent ⇒ no
+   * filtering, i.e. the historical behaviour, byte for byte.
+   */
+  isChildUsable?: (provider: string, modelId: string) => { ok: boolean; reason?: string };
   /** Registry probe: is this provider+model pair usable right now (existence + resolved auth)? */
   isAvailable: (provider: string, modelId: string) => boolean;
 }
@@ -116,6 +127,34 @@ export function modelFallbackBudget(env: NodeJS.ProcessEnv = process.env): Model
 }
 
 /**
+ * Ask the injected capability probe whether a child could run on this model.
+ *
+ * A probe that throws counts as "cannot be proven usable" — the same posture as
+ * `isAvailable` (dispatch never fails because of a probe), and the tier is then
+ * dropped loudly instead of being launched into a guaranteed first-request 401
+ * with exit code 0 (the failure H3b and this design both refuse to leave silent).
+ *
+ * Shape note: like `ModelReferenceVerdict`, `reason` is optional rather than a
+ * discriminated union — this tree type-checks with `strict: false`, where truthiness
+ * does not narrow unions, so the callers read `reason ?? ""` instead.
+ */
+function childUsable(
+  isChildUsable: ResolveModelPlanInput["isChildUsable"],
+  model: string,
+): { ok: boolean; reason?: string } {
+  if (!isChildUsable) return { ok: true };
+  const parts = splitModelRef(splitThinkingSuffix(model).base);
+  if (!parts) return { ok: true };
+  try {
+    const verdict = isChildUsable(parts.provider, parts.modelId);
+    if (verdict?.ok !== false) return { ok: true };
+    return { ok: false, reason: verdict.reason ?? `provider "${parts.provider}" cannot be used by a child` };
+  } catch {
+    return { ok: false, reason: `provider "${parts.provider}" could not be probed for child usability` };
+  }
+}
+
+/**
  * Resolve the model chain for one dispatch. Construction order is the priority
  * order: an explicit `requested` **leads** the chain verbatim (H3b:
  * unvalidated, so resume can name a registry-unknown model) and the declared
@@ -174,15 +213,34 @@ export function resolveModelPlan(input: ResolveModelPlanInput): ResolveModelPlan
   let pinDropped: { pinned: string; reason: string } | undefined;
   if (requested) {
     append({ model: requested, source: "requested", declared: requested });
+    // Never dropped (H3b: the operator's model is forwarded verbatim, which is
+    // also how a resume carry a session onto a model this registry never listed),
+    // but a provider the child cannot even resolve is worth saying out loud.
+    const capability = childUsable(input.isChildUsable, requested);
+    if (!capability.ok) {
+      lines.push(
+        `Pi Sigma is launching the child with the explicitly requested model ${requested}, but ${capability.reason ?? ""};`
+        + ` it will most likely fail on its first request.`,
+      );
+    }
   } else if (pinned) {
     const verdict = vetModelReference(pinned, input.isAvailable);
-    if (verdict.ok) {
-      append({ model: pinned, source: "profile", declared: pinned });
-    } else {
+    if (!verdict.ok) {
       pinDropped = { pinned, reason: verdict.reason ?? "" };
+    } else {
+      const capability = childUsable(input.isChildUsable, pinned);
+      if (capability.ok) append({ model: pinned, source: "profile", declared: pinned });
+      else pinDropped = { pinned, reason: capability.reason ?? `provider "${pinned}" cannot be used by a child` };
     }
   } else if (parent) {
-    append({ model: parent, source: "parent", declared: parent });
+    const capability = childUsable(input.isChildUsable, parent);
+    if (capability.ok) append({ model: parent, source: "parent", declared: parent });
+    else {
+      lines.push(
+        `Pi Sigma dropped the inherited parent session model ${parent}: ${capability.reason ?? ""};`
+        + ` the child continues with the remaining tiers.`,
+      );
+    }
   }
 
   // Tiers 2..N: the declared fallbacks, in profile order. `parent` is a
@@ -202,6 +260,14 @@ export function resolveModelPlan(input: ResolveModelPlanInput): ResolveModelPlan
         lines.push(`PI_SIGMA_MODEL_FALLBACKS=${maxFallbacks} dropped role profile fallback "${declared}".`);
         continue;
       }
+      const capability = childUsable(input.isChildUsable, parent);
+      if (!capability.ok) {
+        lines.push(
+          `Pi Sigma dropped role profile fallback "${declared}": ${capability.reason ?? ""};`
+          + ` the child continues with the remaining tiers.`,
+        );
+        continue;
+      }
       if (!append({ model: parent, source: "fallback", declared })) {
         lines.push(`Pi Sigma dropped role profile fallback "${declared}": duplicate of an earlier tier; the child continues with the remaining tiers.`);
       }
@@ -211,6 +277,13 @@ export function resolveModelPlan(input: ResolveModelPlanInput): ResolveModelPlan
     if (!verdict.ok) {
       lines.push(
         `Pi Sigma dropped role profile fallback "${declared}": ${verdict.reason ?? ""}; the child continues with the remaining tiers.`,
+      );
+      continue;
+    }
+    const capability = childUsable(input.isChildUsable, declared);
+    if (!capability.ok) {
+      lines.push(
+        `Pi Sigma dropped role profile fallback "${declared}": ${capability.reason ?? ""}; the child continues with the remaining tiers.`,
       );
       continue;
     }
@@ -229,7 +302,14 @@ export function resolveModelPlan(input: ResolveModelPlanInput): ResolveModelPlan
     // `resolveChildModel`: the pin and every declared fallback were dropped, so
     // the child inherits the parent model. A passing pin — and a surviving
     // declared tier — gets no parent tier (design §4.2).
-    append({ model: parent, source: "parent", declared: parent });
+    const capability = childUsable(input.isChildUsable, parent);
+    if (capability.ok) append({ model: parent, source: "parent", declared: parent });
+    else {
+      lines.push(
+        `Pi Sigma dropped the inherited parent session model ${parent}: ${capability.reason ?? ""};`
+        + ` the child uses pi's own default.`,
+      );
+    }
   }
 
   // The implicit parent last resort is only ever offered when a *pin* was
@@ -237,16 +317,23 @@ export function resolveModelPlan(input: ResolveModelPlanInput): ResolveModelPlan
   // so the explicit path never grows a parent tier (Q3).
   if (pinDropped) {
     const next = tiers.find((tier) => tier.source === "fallback");
+    const parentTierUsed = tiers.some((tier) => tier.source === "parent");
     if (next) {
       lines.push(
         `Pi Sigma role profile pins ${pinDropped.pinned}, but the pin was dropped: ${pinDropped.reason};`
         + ` the child starts on the next declared tier ${next.declared} (tier 2/${1 + fallbacks.length}).`
         + ` Fix the "model:" line in runtime/agents/<role>.md, or pass \`model\` explicitly.`,
       );
-    } else {
+    } else if (parentTierUsed) {
       // Every declared candidate was dropped and the child landed on the parent
       // model: reuse today's verbatim sentence, from the one copy that exists.
       lines.push(pinDroppedNotice(pinDropped.pinned, pinDropped.reason, parent));
+    } else {
+      // The parent model is unusable for children too: the same single copy of
+      // the sentence, taking its "pi's own default" branch — claiming an
+      // inheritance that did not happen is exactly the silent degradation this
+      // module keeps refusing.
+      lines.push(pinDroppedNotice(pinDropped.pinned, pinDropped.reason, undefined));
     }
   }
 
