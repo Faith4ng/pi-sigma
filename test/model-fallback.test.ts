@@ -404,7 +404,6 @@ test("an advance changes nothing but the model identity: permissions, prompt and
       "childPrompt",
       "profile",
       "timeoutSeconds",
-      "providerBridge",
       "resumeSessionPath",
     ] as const;
     for (const key of identical) {

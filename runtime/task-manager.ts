@@ -23,7 +23,6 @@ import type {
   AttemptRecord,
   ChildFollowUpResult,
   ChildFollowUpSender,
-  ChildProviderBridge,
   ChildRunOptions,
   ChildRunResult,
   CollectItem,
@@ -115,12 +114,10 @@ export const STALLED_TICK_MS = Math.max(250, positiveMs(process.env.PI_SIGMA_STA
 interface SubmitOptions {
   allowedReadRoots?: string[];
   allowedWriteRoots?: string[];
-  providerBridge?: ChildProviderBridge;
   onUpdate?: (task: TaskRecord, update: ProgressUpdate) => void;
 }
 
 interface ReviveOptions {
-  providerBridge?: ChildProviderBridge;
   onUpdate?: (task: TaskRecord, update: ProgressUpdate) => void;
 }
 
@@ -941,7 +938,6 @@ export class TaskManager {
     this.taskOptions.set(task.taskId, {
       allowedReadRoots: permissionRoots.readRoots,
       allowedWriteRoots: permissionRoots.writeRoots,
-      providerBridge: reviveOptions.providerBridge,
       onUpdate: reviveOptions.onUpdate,
     });
     this.persist(task);
@@ -1323,7 +1319,6 @@ export class TaskManager {
         attemptId: attempt.attemptId,
         resumeSessionPath: pendingRevive?.sessionPath,
         model: task.model,
-        providerBridge: submitOptions.providerBridge,
         allowedReadRoots,
         // Normalized, never the raw request string: the runner forwards this to
         // herdr's `--cwd` and to `PI_SIGMA_WORKSPACE_ROOT`, neither of which

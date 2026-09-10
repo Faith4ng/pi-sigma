@@ -4,7 +4,6 @@ import { Box, Text } from "@earendil-works/pi-tui";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { installAutoName } from "./auto-name.ts";
-import { createProviderBridge } from "./child/provider-bridge.ts";
 import { installSessionCompatibility, uninstallSessionCompatibility } from "./compatibility.ts";
 import { modelFallbackBudget, resolveModelPlan } from "./model-chain.ts";
 import { loadRoleProfile, profileFallbackNotice } from "./role-profile.ts";
@@ -44,7 +43,6 @@ import { Herdr, detectContext } from "./herdr.ts";
 import { StateStore } from "./storage.ts";
 import { TaskManager, attemptDurationSeconds, isStalled, looksLikeProviderQuotaError, stalledForSeconds, stalledPhase } from "./task-manager.ts";
 import { ROLES, type ModelPlan, type ModelTierSource, type SigmaRole, type TaskRecord } from "./types.ts";
-import type { ChildProviderBridge } from "./types.ts";
 
 /**
  * H2: the terminal (`sigma_result`) and stalled (`sigma_stalled`) pushes render
@@ -131,7 +129,6 @@ interface SpawnContext {
    * be read at all. Must be shown, not swallowed.
    */
   modelNotice: string | undefined;
-  providerBridge: ChildProviderBridge | undefined;
 }
 
 /**
@@ -155,10 +152,8 @@ function isModelAvailable(ctx: ExtensionContext, provider: string, modelId: stri
  * Can a *child* run on this provider at all?
  *
  * A provider an extension registered in this session exists only in this
- * process's memory: the child is launched with `--no-extensions`, and the
- * provider bridge meant to carry the static config across that boundary is not
- * delivered (nothing ever writes `PI_SIGMA_PROVIDER_BRIDGE` into the child env,
- * and the reader extension is not in the child's loadout — design appendix B).
+ * process's memory: the child is launched with `--no-extensions`, and static
+ * provider config is not carried across that boundary (design appendix B).
  * Handing such a provider to a child produces exactly the failure H3b and the
  * fallback design refuse to leave silent: the child starts, then dies on its
  * first request with a 401 while still exiting 0.
@@ -179,7 +174,7 @@ function isChildUsableProvider(ctx: ExtensionContext, provider: string): { ok: b
       ? {
         ok: false,
         reason: `provider "${provider}" is registered by an extension in this session, and children load no extensions`
-          + ` (the provider bridge is not delivered — design appendix B)`,
+          + ` (extension-only config cannot reach a child — design appendix B)`,
       }
       : { ok: true };
   } catch (error) {
@@ -238,7 +233,6 @@ async function resolveSpawnContext(ctx: ExtensionContext, params: SpawnParams): 
     modelSource: plan.tiers[0]?.source ?? "none",
     modelNotice: notices.length > 0 ? notices.join("\n") : undefined,
     modelPlan: plan,
-    providerBridge: captureProviderBridge(ctx, model),
   };
 }
 
@@ -250,8 +244,7 @@ interface RuntimeEntry {
 export default function registerPiSigma(pi: ExtensionAPI): void {
   // Explicitly prevent the parent toolkit from being registered in a child.
   // Child roles are loaded with --no-extensions and receive only their narrow
-  // role extension plus an optional static provider bridge. This guard also
-  // protects accidental direct loading.
+  // role extension. This guard also protects accidental direct loading.
   if (process.env.PI_SIGMA_CHILD === "1") return;
 
   // Queue cleanup at extension registration rather than waiting for a future
@@ -625,8 +618,8 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         }
         const resumeSignal = signal ?? new AbortController().signal;
         // The override is applied by `revive` onto the task record; the effective
-        // model is what the next attempt actually runs on, and the provider bridge
-        // must be captured for *that* model, never for the one being replaced.
+        // model is what the next attempt actually runs on, and re-anchoring the
+        // chain (design §7) must key off *that* model, never the one replaced.
         const resumeModel = params.model?.trim() || undefined;
         const effectiveModel = resumeModel ?? target.model;
         const continuing = runtime.manager.revive(
@@ -638,7 +631,6 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
           },
           resumeSignal,
           {
-            providerBridge: captureProviderBridge(ctx, effectiveModel),
             onUpdate: (task, update) => {
               ctx.ui.setStatus("pi-sigma", `${task.status} · resumed ${task.role} · ${update.phase} · /live`);
             },
@@ -697,7 +689,6 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       const permissionOptions = {
         allowedReadRoots: spawnContext.authorizedReadRoots,
         allowedWriteRoots: spawnContext.authorizedWriteRoots,
-        providerBridge: spawnContext.providerBridge,
       };
 
       // Blocking mode: keep the historical semantics (report inline, abort
@@ -1032,18 +1023,6 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       if (ctx.hasUI) ctx.ui.setStatus("pi-sigma", "compatibility hook unavailable; use native /resume");
     });
   }
-}
-
-function captureProviderBridge(ctx: ExtensionContext, modelReference: string | undefined) {
-  const provider = modelReference?.includes("/")
-    ? modelReference.slice(0, modelReference.indexOf("/"))
-    : ctx.model?.provider;
-  if (!provider) return undefined;
-
-  const registry = ctx.modelRegistry as typeof ctx.modelRegistry & {
-    getRegisteredProviderConfig?: (providerName: string) => unknown;
-  };
-  return createProviderBridge(provider, registry.getRegisteredProviderConfig?.(provider));
 }
 
 async function authorizeChildPaths(

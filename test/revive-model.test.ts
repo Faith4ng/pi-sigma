@@ -4,8 +4,9 @@
  * so a task killed by an exhausted quota would otherwise be revived onto the
  * same dead model forever.
  *
- * `captureProviderBridge` lives in `runtime/main.ts` and the tests do not import
- * `main.ts`, so only the manager side of the fix is covered here.
+ * The provider guard (`isChildUsableProvider`) lives in `runtime/main.ts` and the
+ * tests do not import `main.ts`, so only the manager side of the fix is covered
+ * here.
  */
 import assert from "node:assert/strict";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";

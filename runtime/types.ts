@@ -174,12 +174,6 @@ export interface SystemSnapshot {
   sources: string[];
 }
 
-/** Static provider registration data passed to a child without touching disk. */
-export interface ChildProviderBridge {
-  provider: string;
-  config: Record<string, unknown>;
-}
-
 export interface TaskRecord {
   taskId: string;
   parentSessionPath: string;
@@ -503,7 +497,6 @@ export interface ChildRunOptions {
   /** Transcript path the child is launched with, pre-created by the runner (D21). */
   sessionLaunchPath?: string;
   model?: string;
-  providerBridge?: ChildProviderBridge;
   workspaceRoot?: string;
   scratchRoot?: string;
   childPrompt?: string;

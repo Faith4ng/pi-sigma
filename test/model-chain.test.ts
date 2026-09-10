@@ -444,9 +444,9 @@ test("looksLikeProviderQuotaError keeps its exact pre-move behaviour", () => {
 
 /**
  * A provider an extension registered in this session exists only in the parent
- * process, and the provider bridge that would carry it to a child is never
- * delivered — so a declared tier on it must be dropped loudly at dispatch
- * instead of launching a child into a guaranteed first-request 401 (exit 0).
+ * process, and nothing carries that config across the process boundary — so a
+ * declared tier on it must be dropped loudly at dispatch instead of launching a
+ * child into a guaranteed first-request 401 (exit 0).
  */
 const EXTENSION_PROVIDER = "ext/custom-model";
 const childUsable = (provider: string) => provider === "ext"
