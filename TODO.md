@@ -55,10 +55,10 @@
 - 派子代理必须显式给 `workspaceRoot`（cwd 常在 `~`，会被拒；**`resume` 同样要传**）+ `timeoutSeconds`。
   模型不再是“不要钉”：H3b/H3c 已让角色档案钉默认模型并支持 `modelFallbacks`，显式 `model` 领链但不关链（Q3=留，
   见 §决策留档 H3c）；实测 `opencode-go/glm-5.3` 不可用且是**挂起**而不是报错（会吃满墙钟，2026-09-10）。
-- fixer 的 `run` 里 **herdr 读数是死的**：`run` 把 `HOME` 重定向到 scratch，herdr 于是在
-  `<scratch>/run-home/.config/herdr/herdr.sock` 找 server 而报 `server_not_running`，而档案与
-  `runtime/agents/*.md` 承诺了“herdr status reads”。
-  要么转发真实 socket 路径（需过 env allowlist 评审），要么从契约里撤下这句；不能指望孩子能看到 pane 页脚（2026-09-10 实测）。
+- fixer 的 `run` 里 herdr 读数已修（2026-09-10）：`run` 把 `HERDR_SOCKET_PATH` **只**转给它自己启动的 `herdr`
+  （`npm`/`node` 拿不到），否则沙箱 HOME 让客户端去 `<scratch>/run-home/.config/herdr/herdr.sock` 找、报
+  `server_not_running`；同时把 `herdr tab close` 从孩子的 argv 白名单里移除（裸 CLI 关 tab 会绕过
+  `runtime/herdr.ts` 的 claim 围栏，而孩子不拥有 teardown）。
 - 本地 `rm` 禁用（只输出命令由用户执行）；`/home/oyxl/miniconda3` 只读；网页正文用 `websearch` / `agent-browser`，不用 curl
 - `git commit` 必须先经用户确认，message 用英文 conventional commits；**做完一条 TODO 就删该条，不留删除线**
 

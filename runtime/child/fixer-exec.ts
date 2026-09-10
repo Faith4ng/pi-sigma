@@ -55,7 +55,7 @@ export function runTmp(home = runHome()): string {
 }
 
 /** Build a fail-closed child environment from the parent at spawn time. */
-export function buildRunEnvironment(home = runHome()): NodeJS.ProcessEnv {
+export function buildRunEnvironment(home = runHome(), program?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(process.env)) {
     if (value !== undefined && (RUN_ENV_PASSTHROUGH.has(name) || name.startsWith("LC_"))) env[name] = value;
@@ -93,7 +93,27 @@ export function buildRunEnvironment(home = runHome()): NodeJS.ProcessEnv {
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_TERMINAL_PROMPT: "0",
     npm_config_update_notifier: "false",
+    ...herdrClientEnv(program),
   };
+}
+
+/**
+ * The one herdr variable the sandbox has to give back for `herdr` reads to work.
+ *
+ * herdr's client resolves its socket from `HERDR_SOCKET_PATH` (the pane inherits
+ * it from the session that launched it), so under the sandbox HOME it looks in
+ * `<scratch>/run-home/.config/herdr/herdr.sock` instead and every allowlisted
+ * read dies with `server_not_running` (measured 2026-09-10: `herdr agent list`
+ * from a fixer child). Forwarding it is scoped to the herdr program itself, so
+ * no `npm test` / `node` invocation inherits a handle it never had — and hiding
+ * it would buy nothing anyway, because the absolute socket path is derivable
+ * from `PI_SIGMA_HOME`; what keeps a child read-only here is the argv allowlist
+ * (no `tab close`, no pane commands, no nested agents), not an unreachable socket.
+ */
+function herdrClientEnv(program: string | undefined): NodeJS.ProcessEnv {
+  if (program !== "herdr") return {};
+  const socketPath = process.env.HERDR_SOCKET_PATH?.trim();
+  return socketPath ? { HERDR_SOCKET_PATH: socketPath } : {};
 }
 
 export interface TrackedProcess {
@@ -160,7 +180,7 @@ const parameters = Type.Object({
     minItems: 1,
     maxItems: 32,
     description:
-      'argv array, never a shell string. Allowed programs: ["npm","test"], ["npm","run",<any package.json script>], ["node",<workspace .ts/.js, no flags>], read-only git (status/diff/log/show/… incl. --check/--cached), ["pkg-config",…] and ["shellcheck",…] (read-only), herdr reads (tab list, pane read, agent list, …) and ["herdr","tab","close",<id>]',
+      'argv array, never a shell string. Allowed programs: ["npm","test"], ["npm","run",<any package.json script>], ["node",<workspace .ts/.js, no flags>], read-only git (status/diff/log/show/… incl. --check/--cached and count flags like -3), ["pkg-config",…] and ["shellcheck",…] (read-only), and herdr reads (status, tab/pane/agent list|get, pane read)',
   }),
   timeoutSeconds: Type.Optional(Type.Number({ description: `Wall limit, default ${DEFAULT_TIMEOUT_SECONDS}s, max ${MAX_TIMEOUT_SECONDS}s` })),
 });
@@ -221,7 +241,7 @@ export const runTool = defineTool({
     const [program, ...args] = decision.argv as [string, ...string[]];
     let childEnv: NodeJS.ProcessEnv;
     try {
-      childEnv = buildRunEnvironment();
+      childEnv = buildRunEnvironment(runHome(), program);
     } catch (error) {
       if (!(error instanceof WorkspacePolicyError)) throw error;
       return {

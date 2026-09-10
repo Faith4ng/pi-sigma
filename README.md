@@ -72,6 +72,12 @@ home**；那属于单独的 sandbox 设计，而不是 `HOME` 隔离能提供的
 必须是 string array；名称命中 `KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|COOKIE|AUTH` 时一律拒绝，不能用此
 入口转交 credentials。
 
+`run` 会把 `HERDR_SOCKET_PATH` 转发给它自己启动的 `herdr` 命令（**只给 herdr**，`npm`/`node` 拿不到）：herdr 客户端按这个变量找
+socket，而沙箱 HOME 会让它去 `<scratch>/run-home/.config/herdr/herdr.sock` 找，于是所有 herdr 读数都报
+`server_not_running`（2026-09-10 实测：fixer 孩子用 `herdr agent list` 想读自己的 pane 页脚时撞到）。转发的是**路径**不是权限——
+孩子的 herdr 能力仍由 argv 白名单决定（只读 verb；`herdr tab close` 已从孩子白名单里移除：裸 CLI 关 tab 会绕过
+`runtime/herdr.ts` 的 claim 围栏，而孩子本来也不拥有 teardown）。
+
 #### 孩子的默认模型：`model:` 钉住
 
 frontmatter 还可以写一个可选的 `model:`，表示**这个角色的默认模型**（当前 `explorer`/`librarian` 钉在

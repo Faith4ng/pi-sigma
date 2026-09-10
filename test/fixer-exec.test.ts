@@ -90,7 +90,10 @@ test("verification verbs the fixer actually needs are allowed", () => {
   assert.deepEqual([...allow("git", "diff", "--stat")], ["git", "diff", "--stat"]);
   assert.deepEqual([...allow("herdr", "tab", "list", "--workspace", "wA")], ["herdr", "tab", "list", "--workspace", "wA"]);
   assert.deepEqual([...allow("herdr", "pane", "read", "--pane", "wA:p1")], ["herdr", "pane", "read", "--pane", "wA:p1"]);
-  assert.deepEqual([...allow("herdr", "tab", "close", "wA:t9")], ["herdr", "tab", "close", "wA:t9"]);
+  // 2026-09-10: `tab close` left the child allowlist. A child never owns teardown,
+  // and a bare CLI close bypasses the claim fence in `runtime/herdr.ts` (the same
+  // bypass the parent closed by routing its own calls through `closeTabViaCli()`).
+  assert.match(deny(["herdr", "tab", "close", "wA:t9"]), /herdr tab "close" is not allowed/);
   // P1 widening (2026-09): workspace-defined scripts and pure-read queries.
   assert.deepEqual([...allow("npm", "run", "build")], ["npm", "run", "build"]);
   assert.deepEqual([...allow("node", "src/gen.ts")], ["node", "src/gen.ts"]);
@@ -264,6 +267,31 @@ test("run env drops parent secrets and installs a private scratch HOME", async (
     }
   } finally {
     for (const [name, value] of previous) restoreEnv(name, value);
+  }
+});
+
+test("herdr's socket is forwarded to herdr invocations only", () => {
+  // Measured 2026-09-10: without this, every allowlisted herdr read dies with
+  // `server_not_running` because the client resolves the socket under the
+  // sandbox HOME. Scoped to the herdr program so no repo script inherits it.
+  const previousSocket = process.env.HERDR_SOCKET_PATH;
+  process.env.HERDR_SOCKET_PATH = "/tmp/herdr-test.sock";
+  try {
+    assert.equal(buildRunEnvironment(undefined, "herdr").HERDR_SOCKET_PATH, "/tmp/herdr-test.sock");
+    assert.equal(buildRunEnvironment(undefined, "npm").HERDR_SOCKET_PATH, undefined);
+    assert.equal(buildRunEnvironment(undefined, "node").HERDR_SOCKET_PATH, undefined);
+    assert.equal(buildRunEnvironment().HERDR_SOCKET_PATH, undefined);
+  } finally {
+    restoreEnv("HERDR_SOCKET_PATH", previousSocket);
+  }
+
+  // No socket in the parent environment: nothing to forward, nothing to break.
+  const previousAbsent = process.env.HERDR_SOCKET_PATH;
+  delete process.env.HERDR_SOCKET_PATH;
+  try {
+    assert.equal(buildRunEnvironment(undefined, "herdr").HERDR_SOCKET_PATH, undefined);
+  } finally {
+    restoreEnv("HERDR_SOCKET_PATH", previousAbsent);
   }
 });
 

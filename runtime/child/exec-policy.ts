@@ -133,7 +133,16 @@ const HERDR_READ_ONLY = new Set([
   "version",
   "capabilities",
 ]);
-const HERDR_TAB_SAFE = new Set(["list", "get", "close"]);
+/**
+ * Read-only herdr verbs. `close` was deliberately removed from the tab set (2026-09-10):
+ * a child never owns teardown (the parent runner retires its own tab), and a bare
+ * `herdr tab close` bypasses the claim fence in `runtime/herdr.ts` that exists to
+ * stop one parent's cleanup from killing another parent's tab — a bypass that was
+ * only unreachable because the sandbox HOME hid the socket. Now that the socket is
+ * forwarded to herdr invocations, the argv allowlist is the only thing holding
+ * that line, so the capability goes away instead of the fence.
+ */
+const HERDR_TAB_SAFE = new Set(["list", "get"]);
 const HERDR_PANE_SAFE = new Set([
   "list",
   "get",
@@ -238,7 +247,15 @@ function checkHerdr(args: readonly string[]): ExecDecision {
   if (!group) return deny("herdr needs a subcommand", "herdr");
   if (HERDR_READ_ONLY.has(group)) return allow(["herdr", ...args]);
   if (group === "tab") {
-    if (!HERDR_TAB_SAFE.has(verb ?? "")) return deny(`herdr tab "${verb ?? ""}" is not allowed (focus would move the human's screen)`, "herdr");
+    if (!HERDR_TAB_SAFE.has(verb ?? "")) {
+      // Two distinct reasons, because they are two distinct boundaries: `close`
+      // is the ownership fence (removed 2026-09-10, see HERDR_TAB_SAFE), every
+      // other verb here is about not hijacking the human's screen.
+      const reason = verb === "close"
+        ? "children read tabs; closing a tab belongs to the parent's fence"
+        : "focus would move the human's screen";
+      return deny(`herdr tab "${verb ?? ""}" is not allowed (${reason})`, "herdr");
+    }
     return allow(["herdr", "tab", ...(args.slice(1) as string[])]);
   }
   if (group === "pane") {
