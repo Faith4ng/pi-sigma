@@ -64,7 +64,16 @@ test("everything the probe types at a child is free of shell syntax", () => {
   // And the brief really is one long quiet turn: no tools, so nothing writes the
   // transcript while the model streams, which is the silence under test.
   assert.match(COUNT_TASK, /不要调用任何工具/);
-  assert.match(COUNT_TASK, /1200/);
+  // The target is the duration knob: it must keep one turn running past the
+  // probe's 15-25s budget window, so if the child model speeds up this number
+  // goes up too (see the fixture docstring for the measured basis).
+  assert.match(COUNT_TASK, /4200/);
+  // The framing is load-bearing, not decoration (2026-09-10 drift): without it the
+  // child read the counting brief as "outside the explorer role", answered with a
+  // refusal report and never produced the quiet turn — the probe then failed for a
+  // reason that looks like a supervision bug but is not.
+  assert.match(COUNT_TASK, /父代理指定/);
+  assert.match(COUNT_TASK, /不要因为不属于只读检查角色而早停/);
 });
 
 test("only this run's own tab can ever be reclaimed", () => {

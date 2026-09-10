@@ -83,8 +83,23 @@ export const TICK_MS = 500;
  * case the mtime rescue is supposed to survive. Deliberately free of shell
  * metacharacters: the pane's shell is a real shell and the task text is typed
  * into it.
+ *
+ * 2026-09-10 drift, worth remembering before rewriting this string: a bare
+ * "count to 1200" brief (no framing) got read as "pure output generation, which
+ * is not the explorer role" — the child answered with a refusal report in 14.7s
+ * and never went quiet, so the marker could not be raised and checks 1/1b/2/3
+ * failed for a reason that had nothing to do with supervision. Child-facing text
+ * is part of this fixture's contract, so it now says out loud that the parent
+ * asked for this task, that no report sections are wanted, and that a role
+ * boundary is not a reason to stop: this probe measures silence, not compliance.
+ * The count target is a duration knob, not a correctness check — it has to keep
+ * one turn running longer than `stalledBudgetMs()`, so a faster child model means
+ * a bigger number here. Measured basis (2026-09-10, fixture child): 1200 numbers
+ * ≈ 19s, i.e. ~63/s — right at the 20s window, which is why it is 4200 now
+ * (≈ 70s expected, still > budget at twice that speed, and the probe's settle
+ * wait is 150s).
  */
-export const COUNT_TASK = "本题只考输出，不要调用任何工具，不要读文件，不要提问。从 1 开始，每行只写一个整数，一直数到 1200 才允许停，中途不要解释、不要总结、不要写章节标题。";
+export const COUNT_TASK = "本题是父代理指定的通路探针任务，只考输出，不需要报告小节，也不要因为不属于只读检查角色而早停或改写成报告。不要调用任何工具，不要读文件，不要提问，直接从 1 开始，每行只写一个整数，一直数到 4200 才允许停，中途不要解释、不要总结、不要写标题。";
 export const FOLLOW_UP_CONTINUE = "父侧确认：继续往下数，不要停，也不要回复任何解释文字。";
 export const FOLLOW_UP_STOP = "父侧收尾：立刻停止数数，只回复一行 STALLED-PROBE-END";
 
@@ -351,6 +366,9 @@ async function main(): Promise<void> {
   const raised = await waitFor(() => task.stalled === true, budgetMs + 150_000, "stalled marker raised by the tick");
   const boardEntry = manager.board().active.find((entry) => entry.taskId === taskId);
   const silenceSeconds = Math.round((Date.now() - Date.parse(task.lastActivityAt ?? task.createdAt)) / 1000);
+  const earlySettle = task.status === "running"
+    ? ""
+    : ` — the child already settled (status=${task.status}) before the window elapsed, so no long quiet turn existed to observe; that is a fixture problem, not a supervision one (last transition: ${transitions[transitions.length - 1] ?? "none"})`;
   check(
     "1 real child is marked stalled while it is working normally",
     Boolean(raised.ok
@@ -360,9 +378,9 @@ async function main(): Promise<void> {
       && boardEntry.status === "running"
       && /^stalled:/.test(boardEntry.phase ?? "")
       && stallReports.length === 1),
-    boardEntry
+    (boardEntry
       ? `stalled=${boardEntry.stalled} for=${boardEntry.stalledForSeconds}s budget=${boardEntry.stalledAfterSeconds}s phase=${JSON.stringify(boardEntry.phase)} status=${boardEntry.status} reports=${stallReports.length} silence=${silenceSeconds}s ${raised.detail}`
-      : `no board entry (${raised.detail})`,
+      : `no board entry (${raised.detail})`) + earlySettle,
   );
 
   // Snapshot the child *as the verdict lands*: everything check 3 asserts later
