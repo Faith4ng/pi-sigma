@@ -121,6 +121,33 @@ test("git stays read-only and cannot be reconfigured per-invocation", () => {
   assert.match(deny(["git", "status", "--output=/tmp/x"]), /flag/);
 });
 
+test("git log count limits (-<n>, -n) pass as the read-only queries they are", () => {
+  // The machine-found gap: `git log -1` was always allowed via the explicit
+  // `-1` entry, but `-3`/`-n 3` were denied — read-only count limits the
+  // public "read-only git" contract already promises.
+  assert.deepEqual([...allow("git", "log", "--oneline", "-3")], ["git", "log", "--oneline", "-3"]);
+  assert.deepEqual([...allow("git", "log", "-n", "3")], ["git", "log", "-n", "3"]);
+  assert.deepEqual([...allow("git", "log", "-5", "--stat")], ["git", "log", "-5", "--stat"]);
+  // Same count semantics on the other scoped history-display subcommands.
+  assert.deepEqual([...allow("git", "show", "-3")], ["git", "show", "-3"]);
+  assert.deepEqual([...allow("git", "log", "-n3", "--oneline")], ["git", "log", "-n3", "--oneline"]);
+});
+
+test("git count-limit widening stays scoped and smuggles no writer through", () => {
+  // Scoped: only log/show/diff get -<n>/-n; every other read-only subcommand
+  // keeps its loud deny instead of a pass-through to git's usage error.
+  assert.match(deny(["git", "status", "-3"]), /git flag "-3" is not allowed/);
+  assert.match(deny(["git", "rev-parse", "-n", "3"]), /git flag "-n" is not allowed/);
+  // Config/global injection, pager, and path writers keep their denies — the
+  // exact shapes the widening must not have opened.
+  assert.match(deny(["git", "log", "-c", "core.pager=sh"]), /git flag "-c" is not allowed/);
+  assert.match(deny(["git", "log", "--exec-path", "/tmp/x"]), /git flag "--exec-path" is not allowed/);
+  assert.match(deny(["git", "log", "-p"]), /git flag "-p" is not allowed/);
+  assert.match(deny(["git", "log", "--paginate"]), /git flag "--paginate" is not allowed/);
+  assert.match(deny(["git", "log", "--upload-pack", "/tmp/x"]), /git flag "--upload-pack" is not allowed/);
+  assert.match(deny(["git", "log", "--output=/tmp/x"]), /git flag "--output=\/tmp\/x" is not allowed/);
+});
+
 test("nothing the child does may hijack the human or nest an agent", () => {
   assert.match(deny(["herdr", "tab", "focus", "wA:t1"]), /focus would move the human/);
   assert.match(deny(["herdr", "agent", "start", "evil"]), /no nested agents/);

@@ -104,6 +104,28 @@ const GIT_SAFE_FLAGS = new Set([
   "--unified",
 ]);
 
+/**
+ * Count-limit flags (`git log -3`, `git log -n 3`): `-<n>`/`-n <n>` cap how
+ * many commits git prints — the exact read-only semantics the `-1` entry in
+ * GIT_SAFE_FLAGS already grants, which is why `git log -1` passing while
+ * `git log -3` was denied was a whitelist gap (a real bug found on the
+ * machine), not a boundary. Scoped to the history-display subcommands that
+ * define them (log/show/diff) instead of blanket-safe for every read-only
+ * subcommand: `git status -3` staying a loud policy deny is more honest than
+ * passing it through to git's usage error. This cannot widen into a write: a
+ * bare `-<digits>`/`-n<digits>` is a count on every git subcommand that knows
+ * it, the forbidden set is still checked first (`-c`/`-C` keep their deny),
+ * and `--output=`/`--upload-pack=` style `=<path>` forms never match, so
+ * their bare names keep failing GIT_SAFE_FLAGS and stay rejected.
+ */
+const GIT_COUNT_SUBCOMMANDS = new Set(["log", "show", "diff"]);
+const GIT_COUNT_FLAG = /^(-\d+|-n\d*)$/;
+
+/** True when a flag is a pure-read count limit on this subcommand. */
+function isGitCountFlag(sub: string, flag: string): boolean {
+  return GIT_COUNT_SUBCOMMANDS.has(sub) && GIT_COUNT_FLAG.test(flag);
+}
+
 /** herdr reads and child-tab cleanup; never focus, never a nested agent. */
 const HERDR_READ_ONLY = new Set([
   "status",
@@ -187,7 +209,8 @@ function checkGit(args: readonly string[]): ExecDecision {
   for (const arg of args.slice(1)) {
     if (arg.startsWith("-")) {
       const bare = arg.split("=")[0];
-      if (GIT_FORBIDDEN_FLAGS.has(bare) || !GIT_SAFE_FLAGS.has(bare)) {
+      // Forbidden stays forbidden; a display flag or a scoped count limit passes.
+      if (GIT_FORBIDDEN_FLAGS.has(bare) || (!GIT_SAFE_FLAGS.has(bare) && !isGitCountFlag(sub, bare))) {
         return deny(`git flag "${arg}" is not allowed`, "git");
       }
     }
