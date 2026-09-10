@@ -207,11 +207,14 @@ export function resolveModelPlan(input: ResolveModelPlanInput): ResolveModelPlan
 5. `notice` 汇总每个被丢弃的顺位（沿用 H3b"不静默降级"文案骨架）：
    `Pi Sigma role profile pins X, but the pin was dropped: <reason>; the child starts on the next declared tier Y (tier 2/3). Fix "model:" in runtime/agents/<role>.md, or pass `model` explicitly.`
 
-### 6.3 显式 `model` 关闭链
+### 6.3 显式 `model` 领链（**Q3 = 留**）
 
-`model` 参数是操作者的直接指令（H3b：verbatim、不校验、resume 换模型的唯一通路）。
-因此显式参数存在时 `declared=false`，运行期**不推进**——想自动降级就让它按档案走。
-（替代方案「显式参数作为 tier 1、其余保留」见 §16 未决问题 Q3。）
+`model` 参数是操作者的直接指令（H3b：verbatim、不校验、resume 换模型的唯一通路），
+因此它成为 **tier 1**，而**档案声明的 `modelFallbacks` 仍然排在后面**——人工救火之后仍能自动降级。
+
+- requested 路径**不**追隐式父模型 tier：想要"X → 父模型"就显式声明 `modelFallbacks: [parent]`（操作者的覆盖已经取代了档案里的隐式默认，不能再从档案里偷偷长出一条顺位）。
+- 因此：显式 `model` + 未声明 fallback → 单条 tier（`declared=false`，逐字同今天）；显式 `model` + 声明了 fallback → `[requested, ...declared]` 且可推进。
+- `resume` 的 `model` 覆盖 = **重新锚定**而不是折叠：`requested` 成为新的 tier 1，`plan.index` 之后尚未用过的声明顺位依次跟在其后（逐字去重、截断到 `MAX_MODEL_TIERS`、`index` 归 0）；**已用过的档不回退**。无覆盖时 `plan.index` 原样保留（§9）。
 
 ### 6.4 派发结果与 Job Board
 
@@ -314,7 +317,7 @@ export function classifyProviderFailure(result: {
 
 | 禁止 | 理由 |
 |---|---|
-| `wall_timeout` | 孩子在正常干活，超时是任务预算问题，换模型不解决 |
+| `wall_timeout` | 孩子在正常干活，超时是任务预算问题，换模型不解决。2026-09-10 实测补充：**provider 挂起也落在这一行**——`opencode-go/glm-5.3` 7 分钟不产出、被墙钟杀掉，链正确地**没有**推进（抢下去只会换个模型继续等） |
 | `startup_timeout` / `spawn_error` | 基础设施抖动，已有 `canRetry` 的同类重试 |
 | 任何 `cancelled` | 父代理主动取消 |
 | 长静默（stall 上报） | stall 是"活跃度退化"的**上报**、不是失败分类：2026-09-10 实测一次 `max` thinking 回合静默 300s+ 后产出 39k token。分类器不参与，现有"只报不杀"策略正是对的做法 |
@@ -372,7 +375,7 @@ export interface TaskRecord {
 - `AttemptRecord.model` 在 attempt 构造时写入（`task-manager.ts` 的 attempt 构造点），用途有三：失败报告逐 attempt 列模型、
   事后审计不再靠正则扒 argv、`runnerModels`（测试 harness）与落库值可对账。
 - `plan` 与 `model` 必须**同一次 persist 写下去**，且**在 spawn 之前**（C7）：崩溃恢复后不会重复推进同一顺位。
-- `resume` 的 `model` 覆盖：写 `task.model`（现有行为）+ `plan = { tiers: [{model, source: "requested"}], index: 0, declared: false }`（§6.3）。
+- `resume` 的 `model` 覆盖：写 `task.model`（现有行为）+ **重新锚定** plan：`tiers = [requested, ...plan.tiers.slice(plan.index + 1)]`（逐字去重、`slice(0, MAX_MODEL_TIERS)`），`index = 0`，`declared = tiers.length > 1`（§6.3）。
 - 旧记录（无 `modelPlan`）：`plan.declared` 视为 false，行为与今天一致；`StateStore.load()` 无需特殊处理（`storage.ts` 里的 `LEGACY_FAILURE_KIND_MAP` / `normalizeLoadedTask` 只碰 `failureKind`，不动新字段）。
 - `revive` 不重置 `plan.index`：一个已经降到 tier 2 的任务，revive 后仍从 tier 2 起跑（否则会退回已知会挂的 pin）。
 
@@ -394,7 +397,7 @@ export interface TaskRecord {
 | C7 | 推进必须先落库再 spawn | 骨架里 `persist(task)` 在 `continue` 之前；`plan.index` 与 `modelAdvances` 同写 | 单测：TrackingStore（`test/revive-model.test.ts` 已有）断言 persist 顺序与内容 |
 | C8 | 派发期解析永不因配置失败 | 探针抛异常 = 不可用（沿用 `probeAvailable` 的 try/catch 语义）；`modelFallbacks` 非法只在解析期 throw（配置错误），运行期只降级 | `test/model-default.test.ts` 风格：探针 throw → 落到下一顺位 + notice |
 | C9 | 换模型不得改变权限/工具/prompt | 推进只改 `task.model` 与 `modelPlan`；`allowedReadRoots/allowedWriteRoots/tools/profile` 均从 task 读、与 attempt 无关 | 单测：tier 1 与 tier 2 的 `runChild` options（除 model 外）deep-equal |
-| C10 | 显式 `model` 覆盖关闭链 | `plan.declared=false`；提交与 revive 两条路径都要设 | 单测：显式 model + provider 文本 → 不推进 |
+| C10 | 显式 `model` 保留声明 fallback（Q3 = 留） | 提交与服务/revive 两条路径都按 §6.3 锚定；requested 路径不追隐式父模型 | 单测：(a) 显式 model + 未声明 fallback → 不推进；(b) 显式 model + 已声明 fallback → 应当推进 |
 | C11 | env 只能收紧，不能放宽 | `PI_SIGMA_MODEL_FALLBACKS` 解析为 `0..2` 的**上限**，与档案链长取 min；非法值 → 视为未设 + 一次性 stderr + 派发结果 notice（**不 throw**） | 单测：`=9` 不越界；`=off` 彻底关闭 |
 | C12 | 没有 `modelFallbacks` 的角色行为逐字不变 | 条件 1 为假 → 全部走原分支 | 既有全部测试必须原样通过（不做断言改写）；另加一条"无 fallback 的 provider 文本失败 → 与今天同终态"的对照用例 |
 
@@ -432,11 +435,12 @@ export interface TaskRecord {
 
 ## 13. 测试计划
 
-> **Step 1 已落地（2026-09-10）**：`npm test` **371 pass / 0 fail**（基线 342，新增 29）。
+> **Step 1 + Step 2 已落地（2026-09-10）**：`npm test` **387 pass / 0 fail**（Step 1 前基线 342）。
 > 已存在：`test/model-chain.test.ts`（plan 解析 / 分类器真机 fixture / 无-fallback 差分回归网 / env cap）、
+> `test/model-fallback.test.ts`（推进正例、反例矩阵、C2/C7/C9 witness、C12 逐字守卫）、
 > `test/role-profile.test.ts`（`modelFallbacks` 双写法与 5 类报错）、`test/model-default.test.ts`（`vetModelReference` 直接用例）、
-> `test/revive-model.test.ts`（plan 落库 + `attempts[0].model` + revive 覆盖关闭链）。
-> 下列仍在 Step 2 待做：推进判定的 9 条触发条件、C2/C7/C9 witness。
+> `test/revive-model.test.ts`（plan 落库 + `attempts[0].model` + revive 覆盖重新锚定）。
+> Step 3 的内容（三角色 `modelFallbacks: parent` + README/TODO 同步）已随本次完成；仍待做：Step 4 真机验收。
 
 **纯函数层（新增 `test/model-chain.test.ts`）**
 
@@ -451,7 +455,7 @@ export interface TaskRecord {
 
 **派发层（扩展 `test/model-default.test.ts` 或新文件）**
 
-- `resolveModelPlan` 的各顺位组合；显式 `model` 关闭链；`source`/`declared` 取值。
+- `resolveModelPlan` 的各顺位组合；显式 `model` 领链（声明 fallback 仍跟在其后）；`source`/`declared` 取值。
 
 **manager 层（新增 `test/model-fallback.test.ts`，复用 `test/revive-model.test.ts` 的 harness）**
 
@@ -473,9 +477,9 @@ export interface TaskRecord {
 | Step | 内容 | 可独立验证的产物 |
 |---|---|---|
 | 1 | ✅ **已落地**：`model-chain.ts` + 解析器 + 分类器 + 纯函数测试；派发期生成 `plan` 并落库，但**运行期不推进** | `npm test` 371/371；无 fallback 声明的角色行为不变（差分回归网）；分类器覆盖真机 fixture |
-| 2 | 推进判定接入 attempt 循环 + 可观测性 + 报告/台账字段 + manager witness 测试 | 无 fallback 声明时行为逐字不变（C12）；witness 正例与反例矩阵全绿 |
+| 2 | ✅ **已落地**：推进判定接入 attempt 循环 + 可观测性 + 报告/台账字段 + manager witness 测试 | 无 fallback 声明时行为逐字不变（C12）；witness 正例与反例矩阵全绿 |
 | 3 | 内容落地：`fixer.md` 两行 opt-in；README H3b 段与 TODO 决策留档更新（引用本设计 + 09-09 台账证据） | 派发结果文本出现 `tier 1/2; fallbacks: parent -> …` |
-| 4 | **真机验收（需用户执行）**：临时把 `fixer.md` 的 `model:` 指到一个"registry 认得、端点不可达"的 provider（自定义 provider + 坏 `baseUrl`），派一个 fixer 任务，观察 child 报 fetch 失败后自动换到 `parent` 并完成 | 台账出现 `modelAdvances[0].class === "transport"`；`runnerModels` 长度 2；任务以 completed 收尾且报告首行有 `[model fallback]` |
+| 4 | ⚠️ **部分验证**：三次真机探针均未观察到运行期推进（原因各不相同，见附录 A.3）——链本身、派发期 plan、失败报告的 `model=`/`## Model chain` 均在真机确认；**运行期推进待下一次真实 provider 故障自然验收**（证据不在时就标未验证，不人为制造故障） | 已确认：`Model chain: tier 1/N` 出现在派发文案、`modelPlan` 落库、Step 2 报告段在 reload 后生效；待观察：`modelAdvances[0].class` 与推送报告的 `[model fallback]` 首行 |
 
 长构建/长命令不进子会话（`AGENTS.md` 的既有规矩）：Step 4 的探针命令由本 agent 输出、用户执行；其余步骤都是秒级 `npm test`。
 
@@ -499,10 +503,22 @@ export interface TaskRecord {
 | # | 问题 | 选项 | 建议 |
 |---|---|---|---|
 | Q1 | `PI_SIGMA_MODEL_FALLBACKS` 默认值 | `2`（跟随档案）/ `1`（更保守） | **已定：`2`**（Step 1 落地；非法值/空串视同未设 + notice，不 throw） |
-| Q2 | explorer / librarian 是否也加 `modelFallbacks: parent` | 只 fixer / 三角色都加 | 先只 `fixer`（证据来自 fixer）；`librarian` 的 pin 是 `opencode-go/…`，其配额风险已有 TODO 记录，可作为 Step 3 的第二个可选内容 |
-| Q3 | 显式 `model` 是否保留链（而非关闭） | 关闭 / 作为 tier 1 保留后续顺位 | 关闭（确定性优先）；若希望人工换模型后仍能自动降级，需要再定义"操作者覆盖 vs 档案意图"的优先级 |
+| Q2 | explorer / librarian 是否也加 `modelFallbacks: parent` | 只 fixer / 三角色都加 | **已定：三角色都加**（Step 3 落地，`runtime/agents/*.md` 各加两行） |
+| Q3 | 显式 `model` 是否保留链（而非关闭） | 关闭 / 作为 tier 1 保留后续顺位 | **已定：留**（tier 1 = requested，声明 fallback 跟在后面；revive 覆盖为“重新锚定”，不回退已用过的档） |
 | Q4 | `parent` 命名 | `parent` / `inherit` / `session` | **已定：`parent`**（Step 1 落地为 `PARENT_MODEL_TOKEN`，只接受一种拼写） |
-| Q5 | 是否需要第二顺位的**显式**强模型（如 `opencode-go/deepseek-v4-pro`） | 仅 `parent` / `parent` + 显式模型 | 先 `parent`（= 09-09 真机路径）；实测后再决定是否加第二级 |
+| Q5 | 是否需要第二顺位的**显式**强模型（如 `opencode-go/deepseek-v4-pro`） | 仅 `parent` / `parent` + 显式模型 | **已定：仅 `parent`**（不加第二级；实测后再谈） |
+
+### 16.1 Step 2 审查后接受的取舍（2026-09-10）
+
+- **plan 存私有副本**：`createTask` 用 `structuredClone` 存储——plan 里带着 attempt 循环会就地推进的 `index`，
+  将来任何“复用一个 plan 对象提交两个任务”的路径都会串位；派发今天每次新建，但这条保证从此是结构性的。
+- **推进 persist 时 `task.status` 仍为 `running`**（按 §7.3 骨架）：若在 persist 与 sibling spawn 之间崩溃，
+  `recoverStaleTasks` 会把它 orphan——与今天任何 attempt 中途崩溃的恢复语义一致，不另设新状态。
+- **`wait=true` 分支文案对所有阻塞调用多出 `ran on model X`**：这正是 H3b 缺口的修复，属**有意的可观测文案变化**
+  （README 与 TODO 已同步），不当作 C12 的“逐字不变”范围。
+- **C9 实测修正**：两次 attempt 之间真正必然不同的键只有 `model` / `attemptId` / `sessionId`；
+  `name`（短标题时只含 role+title）实测稳定，`sessionLaunchPath` 不在 manager 签发的 options 里（由 pane runner 按
+  `sessionId` 派生，真 runner 中逐 attempt 不同），`resumeSessionPath` 两边都是 undefined（新 sibling 永不 resume）。
 
 ---
 
@@ -555,6 +571,17 @@ message: 上一轮中断原因是 provider 侧网络故障（openai-codex 连续
 | 3（同一 session，17m46s） | 长静默（stall 误报） | 单个 `max` thinking 回合静默 300s+：footer 计数 T0 `↓3.2k` → 90s 后 T1 `↓39k`（R425k→576k），transcript mtime 推进 | **不得命中**（§8.2 新增行）→ 现有“只报不杀”策略保住了这一轮 |
 
 两次同一 provider 的运输层失败（距今 24h 内两次）是本设计最直接的动机；同时 A.2 的后两行把“**什么叫不是 provider 故障**”钉成了可测的例子。
+
+### A.3 2026-09-10 三次 Step 4 真机探针（均未触发推进，原因各异）
+
+| # | 任务 | 打到了哪个环节 | 台账事实 | 结论 |
+|---|---|---|---|---|
+| 1 | `5bc63c20`（codex 仍挂） | 派发期 plan 正确、`attempts[0].model` 正确；但**当前进程里加载的还是 Step 1 代码**（报告里没有 `model=`，也没有 `## Model chain`） | `modelPlan` = `[codex, parent(deepseek/deepseek-flash)]`、`index 0`、`modelAdvances: null` | 环境快照过期，非代码缺陷；后续 `/reload` 后 Step 2 代码已在真机生效（#3 的报告段为证） |
+| 2 | `982ee90d`（codex 已恢复） | 无失败可判：attempt 1 在 pin 上直接 completed | `advances: null`、单 attempt | 链未被验证（无故障），但探针副产品发现两个 `run` 真机缺口 |
+| 3 | `a3084c89`（受控注入：显式 `model: opencode-go/glm-5.3` + 档案 `parent`） | provider **挂起**而非报错 → `wall_timeout`（420s） | 报告含 `model=opencode-go/glm-5.3` 与 `## Model chain`（Step 2 已生效）；`advances: null` | 这是 §8.2 白名单的**正向验证**：wall_timeout 不该换模型，链确实没换 |
+
+副产品（已单独修复，不属于本设计）：`run` 白名单误拒 `git log -3`（`runtime/child/exec-policy.ts`）。
+仍未验证：运行期推进的真实触发（需一次真 provider quota/auth/transport 失败）。该场景在本机约每天出现两次，链已武装，等自然验收。
 
 ---
 

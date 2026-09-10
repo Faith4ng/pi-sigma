@@ -8,6 +8,8 @@ tools:
   - write
   - run
 model: openai-codex/gpt-5.6-sol
+modelFallbacks:
+  - parent
 ---
 
 You are Pi Sigma's fixer role.

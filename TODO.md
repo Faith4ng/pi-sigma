@@ -52,8 +52,13 @@
 **环境硬约束（违反就是浪费下一位的时间）**
 - bash 工具 120s 硬顶（`bash-timeout-guard` 扩展注入）。跑测试/探针一律
   `~/Tools/scripts/idle-run <idle> <max> -- cmd`，**两个数都要显式传**（脚本里 `MAX` 省略即 `0` = 无墙钟上限）
-- 派子代理必须显式给 `workspaceRoot`（cwd 常在 `~`，会被拒）+ `timeoutSeconds` + `idleTimeoutSeconds`；
-  **不要钉 `model`**（默认继承父会话；`opencode-go/glm-5.3` 月配额已耗尽）
+- 派子代理必须显式给 `workspaceRoot`（cwd 常在 `~`，会被拒；**`resume` 同样要传**）+ `timeoutSeconds`。
+  模型不再是“不要钉”：H3b/H3c 已让角色档案钉默认模型并支持 `modelFallbacks`，显式 `model` 领链但不关链（Q3=留，
+  见 §决策留档 H3c）；实测 `opencode-go/glm-5.3` 不可用且是**挂起**而不是报错（会吃满墙钟，2026-09-10）。
+- fixer 的 `run` 里 **herdr 读数是死的**：`run` 把 `HOME` 重定向到 scratch，herdr 于是在
+  `<scratch>/run-home/.config/herdr/herdr.sock` 找 server 而报 `server_not_running`，而档案与
+  `runtime/agents/*.md` 承诺了“herdr status reads”。
+  要么转发真实 socket 路径（需过 env allowlist 评审），要么从契约里撤下这句；不能指望孩子能看到 pane 页脚（2026-09-10 实测）。
 - 本地 `rm` 禁用（只输出命令由用户执行）；`/home/oyxl/miniconda3` 只读；网页正文用 `websearch` / `agent-browser`，不用 curl
 - `git commit` 必须先经用户确认，message 用英文 conventional commits；**做完一条 TODO 就删该条，不留删除线**
 
@@ -110,7 +115,18 @@ H3b 角色默认模型已落地：档案新增可选 `model:`（必须全限定 
 事后拿不到失败信号，只能事前查；自动的运行时故障回落（provider 当场挂/配额耗尽）故意**不做**——信号不可靠且易重试风暴，
 沿用 `resume` + `model` 的人工换模型路径。已端到端实测（嵌套会话，父 qwen3.8-flash）：孩子 transcript 记
 `model_change opencode-go/omen-alpha`；改坏 pin 后返回体明确报 "pin was dropped … inherits the parent model"。
-已知缺口：`wait=true` 分支返回报告正文，正向情况不显示 "on model X"（仅 pin 被丢弃时附 notice）。
+已知缺口：`wait=true` 分支返回报告正文，正向情况不显示 "on model X"（仅 pin 被丢弃时附 notice）——**H3c 已补齐**：
+阻塞分支现在也输出 `ran on model X`，多顺位时附同一句 chain 行。
+H3c 模型降级链已落地（Step 1+2，2026-09-10，`npm test` 387/387）：规格、逐文件实现与全部测试见
+`doc/pi-sigma-model-fallback-design.md`。触发重议 H3b 里“自动的运行时故障回落故意不做”的是硬证据：
+`openai-codex` 端点在 24h 内两次以 `Error: fetch failed` ×4 + `Retry failed after 3 attempts` 挂掉
+（09-09 `f6d7a03e`、09-10 `ba6e8ada`，后者 0 token 产出）；当时的恢复全靠人工 `resume` + `model` 覆盖，
+而“为什么换、换成什么”没有任何落痕。重议后旧论据被收口成硬约束：信号不再靠猜——失败文本由 runner
+自己捕获（`pane-runner.ts:1692` 的屏幕尾），分类器只扫 `Error:` 前缀行且**报告非空即不分类**；
+风暴被三条挡住：顺位 ≤3、一次推进消耗同一 attempt 预算、revive 永不自动推进。已拍板：三角色都写
+`modelFallbacks: parent`（Q2=yes）；显式 `model` 领链但**不**关闭链（Q3=留），`resume` 覆盖按“重新锚定”
+处理；不加显式第二强模型（Q5=no）。未做：Step 4 真机验收（需“registry 认得、端点不可达”的故障注入，
+见设计 §14）；设计附录 B 的 provider bridge 从未送达孩子（独立缺陷，`PI_SIGMA_PROVIDER_BRIDGE` 只有读端）。
 **rpc 后端已彻底删除**（pane 是唯一后端）：无 herdr 环境时 subagent 派发直接返回清晰拒绝
 （`subagentDispatchBlocker()`，`runtime/pane-runner.ts`），不再有 headless rpc 自动 fallback；
 `idle_timeout` 失败类别随之移除（旧台账由 `StateStore.load()` 宽容映射/丢弃），

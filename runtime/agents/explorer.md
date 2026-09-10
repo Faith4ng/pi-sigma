@@ -5,6 +5,8 @@ tools:
   - find
   - ls
 model: opencode-go/deepseek-v4-flash:high
+modelFallbacks:
+  - parent
 ---
 
 You are Pi Sigma's explorer role.

@@ -92,6 +92,33 @@ frontmatter 还可以写一个可选的 `model:`，表示**这个角色的默认
 - 每次派发都重读档案、无缓存：**改这一行 + 下次派发即生效，不用 `/reload`**（新增 `model:` 这个键本身
   属于代码改动，需要 `/reload`）。
 
+#### 运行期降级链：`modelFallbacks:`
+
+pin 只在**派发前**查表校验；provider 当场挂或配额耗尽发生在运行期，pin 拦不住。现状是 `pi` 会因为
+`Error: fetch failed` 重试 3 次后放弃、**进程退出码仍是 0**，孩子最终以 `missing_report` 终态化——
+本机 24h 内撞了两次（见 `TODO.md` §决策留档 H3c）。所以档案还可以写一个可选的 `modelFallbacks:`
+列表（最多 2 条，与 `tools:` 一样支持块列表与内联两种写法）。三个角色当前都是：
+
+```yaml
+model: openai-codex/gpt-5.6-sol
+modelFallbacks:
+  - parent          # 符号：父会话当前模型，派发期解析成具体 provider/id
+```
+
+- **顺位总数硬上限 3**（`model:` 一条 + 最多 2 条 fallback）；`PI_SIGMA_MODEL_FALLBACKS=off|0|1|2` 只能**收紧**不能放宽。
+- 派发期就把整条链解析完：每个显式条目过与 pin 同一套查表校验，`parent` 不查表（父会话正在用它），
+  不可用的条目不占位但会在派发结果里**逐条明说被丢弃**；结果里会打印 `Model chain: tier 1/N; fallbacks: …`。
+- **运行期只在很窄的条件下推进**：该 attempt **没有产出任何报告**、失败类别是 `missing_report|premature_exit|process_error`、
+  失败文本里有以 `Error:` 开头的 provider 特征行（quota / auth / transport）。孩子的报告正文**永不参与判定**
+  （它引用的任何 `429 quota exceeded` 都不会换模型）；长静默（stall）与丢 pane 也不算 provider 故障。
+- 一次推进消耗的是**同一个** `MAX_ATTEMPTS=3` attempt 预算（换模型 ≠ 多给重试）；换过不再回头，
+  `revive`/continuation 里从不自动推进。
+- 留痕：`task.modelAdvances` / `attempts[].model` / phase 文本 / 推送报告首行 `[model fallback] …` /
+  终态报告的 `## Model chain` 段。
+- **显式 `model` 参数领链但不关闭链**：它成为 tier 1，档案声明的 fallback 仍然跟在后面；`resume` 带 `model`
+  覆盖时按“重新锚定”处理（覆盖成为新 tier 1，尚未用过的声明顺位跟在后面，已用过的档不回退）。
+- 没写 `modelFallbacks:` 的角色行为与之前**逐字相同**（派发文案、报告、phase 都不变）。
+
 ### 文件边界的硬规则（踩过再来读）
 
 1. **孩子的相对路径以它自己的 `workspaceRoot` 为基准**，不是父会话目录，也不是 pane 起在哪。pi 把
