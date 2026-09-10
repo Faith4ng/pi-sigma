@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { resolveChildModel, splitModelRef, splitThinkingSuffix } from "../runtime/model-default.ts";
+import { resolveChildModel, splitModelRef, splitThinkingSuffix, vetModelReference } from "../runtime/model-default.ts";
 
 const AVAILABLE = new Set([
   "opencode-go/omen-alpha",
@@ -167,4 +167,26 @@ test("a registry probe that throws counts as unavailable and never breaks dispat
   });
   assert.equal(resolved.model, PARENT);
   assert.match(resolved.notice ?? "", /dropped/);
+});
+
+// ────────────────────────────────────────────────── vetModelReference ─────────
+
+test("vetModelReference accepts valid pins and reports the two verbatim reasons", () => {
+  assert.deepEqual(vetModelReference("opencode-go/omen-alpha", isAvailable), { ok: true });
+  assert.deepEqual(vetModelReference("opencode-go/deepseek-v4-flash:high", isAvailable), { ok: true });
+  assert.deepEqual(vetModelReference("omen-alpha", isAvailable), {
+    ok: false,
+    reason: 'it is not a fully qualified "provider/model[:thinking]" reference',
+  });
+  assert.deepEqual(vetModelReference("opencode-go/gone-model", isAvailable), {
+    ok: false,
+    reason: 'provider "opencode-go" model "gone-model" is not available (unknown id, or no resolved credentials)',
+  });
+  // A throwing probe is "unavailable", never a crash.
+  assert.equal(
+    vetModelReference("opencode-go/omen-alpha", () => {
+      throw new Error("registry not ready");
+    }).ok,
+    false,
+  );
 });

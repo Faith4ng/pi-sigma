@@ -105,7 +105,67 @@ function probeAvailable(isAvailable: ChildModelInput["isAvailable"], provider: s
   }
 }
 
-/** Decide the child's model. Pure: the registry probe is injected. */
+/**
+ * Result of vetting one declared model reference against the registry probe.
+ * Exported because `runtime/model-chain.ts` reuses this single definition for
+ * its fallback tiers: the pin check and the fallback check must never drift
+ * into two copies.
+ */
+export interface ModelReferenceVerdict {
+  ok: boolean;
+  /** Why the reference cannot be used; absent when `ok` is true. */
+  reason?: string;
+}
+
+/**
+ * Vet one model reference: split the thinking suffix, require a fully
+ * qualified `provider/model[:thinking]` shape, and probe the registry. A probe
+ * that throws counts as unavailable (same guarantee as `resolveChildModel`).
+ * The two failure wordings are part of the public notice contract and must not
+ * change without updating `test/model-default.test.ts`.
+ */
+export function vetModelReference(
+  ref: string,
+  isAvailable: (provider: string, modelId: string) => boolean,
+): ModelReferenceVerdict {
+  // The full reference is forwarded verbatim to `pi --model`; only its base is a
+  // registry key. Pi's strict model parsing remains the authority on bad suffixes.
+  const { base } = splitThinkingSuffix(ref);
+  const parts = splitModelRef(base);
+  if (!parts) {
+    return { ok: false, reason: `it is not a fully qualified "provider/model[:thinking]" reference` };
+  }
+  if (!probeAvailable(isAvailable, parts.provider, parts.modelId)) {
+    return {
+      ok: false,
+      reason: `provider "${parts.provider}" model "${parts.modelId}" is not available (unknown id, or no resolved credentials)`,
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * The verbatim "a declared pin was dropped" sentence, exported so
+ * `runtime/model-chain.ts` reuses this one copy when every declared tier is
+ * dropped and the child lands on the parent model — the two modules must never
+ * be able to phrase the same degradation differently.
+ */
+export function pinDroppedNotice(pinned: string, reason: string, parent: string | undefined): string {
+  const fallback = parent ? ` the child inherits the parent model ${parent}` : " the child uses pi's own default";
+  return (
+    `Pi Sigma role profile pins ${pinned}, but the pin was dropped: ${reason};`
+    + `${fallback}. Fix the "model:" line in runtime/agents/<role>.md, or pass \`model\` explicitly.`
+  );
+}
+
+/**
+ * Decide the child's model. Pure: the registry probe is injected.
+ *
+ * Thin wrapper over the no-declared-fallbacks case of `resolveModelPlan`
+ * (`runtime/model-chain.ts`): the two share `vetModelReference` and
+ * `pinDroppedNotice`, so the tier-1 judgement and its notice wording exist in
+ * exactly one place each.
+ */
 export function resolveChildModel(input: ChildModelInput): ChildModelResolution {
   const requested = input.requested?.trim();
   if (requested) return { model: requested, source: "requested" };
@@ -116,25 +176,15 @@ export function resolveChildModel(input: ChildModelInput): ChildModelResolution 
     return parent ? { model: parent, source: "parent" } : { source: "none" };
   }
 
-  // The full pin is forwarded verbatim to `pi --model`; only its base is a
-  // registry key. Pi's strict model parsing remains the authority on bad suffixes.
-  const { base } = splitThinkingSuffix(pinned);
-  const parts = splitModelRef(base);
-  const reason = !parts
-    ? `it is not a fully qualified "provider/model[:thinking]" reference`
-    : !probeAvailable(input.isAvailable, parts.provider, parts.modelId)
-      ? `provider "${parts.provider}" model "${parts.modelId}" is not available (unknown id, or no resolved credentials)`
-      : undefined;
-  if (!reason) {
-    return { model: pinned, source: "profile" };
-  }
+  const verdict = vetModelReference(pinned, input.isAvailable);
+  if (verdict.ok) return { model: pinned, source: "profile" };
 
-  const fallback = parent ? ` the child inherits the parent model ${parent}` : " the child uses pi's own default";
+  const model = parent || undefined;
   return {
-    model: parent || undefined,
+    // `source: "none"` must carry no `model` key at all (the tests assert
+    // `deepEqual(..., { source: "none" })`), so the key is conditional.
+    ...(model ? { model } : {}),
     source: parent ? "parent" : "none",
-    notice:
-      `Pi Sigma role profile pins ${pinned}, but the pin was dropped: ${reason};`
-      + `${fallback}. Fix the "model:" line in runtime/agents/<role>.md, or pass \`model\` explicitly.`,
+    notice: pinDroppedNotice(pinned, verdict.reason ?? "", parent),
   };
 }

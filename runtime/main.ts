@@ -6,7 +6,7 @@ import { resolve } from "node:path";
 import { installAutoName } from "./auto-name.ts";
 import { createProviderBridge } from "./child/provider-bridge.ts";
 import { installSessionCompatibility, uninstallSessionCompatibility } from "./compatibility.ts";
-import { resolveChildModel, type ModelSource } from "./model-default.ts";
+import { modelFallbackBudget, resolveModelPlan } from "./model-chain.ts";
 import { loadRoleProfile, profileFallbackNotice } from "./role-profile.ts";
 import {
   RESULT_CUSTOM_TYPE,
@@ -43,7 +43,7 @@ import { BlockedWaitNotifier, SuppressedPushNotifier } from "./push-notify.ts";
 import { Herdr, detectContext } from "./herdr.ts";
 import { StateStore } from "./storage.ts";
 import { TaskManager, attemptDurationSeconds, isStalled, looksLikeProviderQuotaError, stalledForSeconds, stalledPhase } from "./task-manager.ts";
-import { ROLES, type SigmaRole, type TaskRecord } from "./types.ts";
+import { ROLES, type ModelPlan, type ModelTierSource, type SigmaRole, type TaskRecord } from "./types.ts";
 import type { ChildProviderBridge } from "./types.ts";
 
 /**
@@ -118,8 +118,14 @@ interface SpawnContext {
   authorizedReadRoots?: string[];
   authorizedWriteRoots?: string[];
   model: string | undefined;
-  /** Which tier produced `model` (explicit argument, role pin, or parent session). */
-  modelSource: ModelSource;
+  /**
+   * Which tier produced `model`: explicit argument, role pin, a declared
+   * profile fallback (only possible when the pin was dropped), or parent
+   * session. `"none"` when the plan is empty.
+   */
+  modelSource: ModelTierSource;
+  /** Dispatch-time chain for the task record (Step 1: built and stored here; the runtime advance is Step 2). */
+  modelPlan: ModelPlan;
   /**
    * Present when a role profile pin was dropped, or when the profile could not
    * be read at all. Must be shown, not swallowed.
@@ -160,27 +166,38 @@ async function resolveSpawnContext(ctx: ExtensionContext, params: SpawnParams): 
   // before the task record is built, and the pin is role configuration, so the
   // profile file stays the single source of truth (no cache, edit + respawn).
   const profile = loadRoleProfile(params.role);
-  const resolution = resolveChildModel({
+  // Step 1 of the fallback chain (design §6): resolve the whole plan at
+  // dispatch and hand it to the manager for the record. The runtime advance
+  // (reading `plan.index`) is Step 2 and deliberately absent here.
+  const budget = modelFallbackBudget();
+  const resolution = resolveModelPlan({
     requested: params.model,
     pinned: profile.model,
+    fallbacks: profile.modelFallbacks,
     parent: parentModel,
+    maxFallbacks: budget.cap,
     isAvailable: (provider, modelId) => isModelAvailable(ctx, provider, modelId),
   });
-  const model = resolution.model;
-  // Two independent degradations, both surfaced. The resolver only reports a pin
-  // it read and then dropped; a profile it never saw looks to it exactly like a
-  // role that declares no pin, so the unreadable case is reported here.
+  const plan = resolution.plan;
+  const model = plan.tiers[0]?.model;
+  // Every independent degradation is surfaced, in order: chain tiers the plan
+  // read and then dropped, a profile file it never saw, and an invalid
+  // PI_SIGMA_MODEL_FALLBACKS value. The plan only reports tiers it dropped; a
+  // profile it never saw looks to it exactly like a role that declares no
+  // fallbacks, so the unreadable case is reported here.
   const notices = [
     resolution.notice,
     profileFallbackNotice(params.role, profile, model),
+    budget.notice,
   ].filter((notice): notice is string => !!notice);
   return {
     workspaceRoot,
     authorizedReadRoots,
     authorizedWriteRoots,
     model,
-    modelSource: resolution.source,
+    modelSource: plan.tiers[0]?.source ?? "none",
     modelNotice: notices.length > 0 ? notices.join("\n") : undefined,
+    modelPlan: plan,
     providerBridge: captureProviderBridge(ctx, model),
   };
 }
@@ -620,6 +637,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         title: params.title,
         timeoutSeconds: params.timeoutSeconds,
         model: spawnContext.model,
+        modelPlan: spawnContext.modelPlan,
         workspaceRoot: spawnContext.workspaceRoot,
         authorizedPaths: params.authorizedPaths ?? [],
         allowDuplicate: params.allowDuplicate,
@@ -707,6 +725,9 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
               `Spawned ${params.role} child ${spawned.task.taskId} on model ${spawned.task.model ?? "<pi default>"}. `
               + `It runs in the background and its complete report will be delivered to you automatically `
               + `when it settles. Do not poll for it; either end your turn or do other independent work.`
+              + (spawnContext.modelPlan.tiers.length > 1
+                ? ` Model chain: tier 1/${spawnContext.modelPlan.tiers.length}; fallbacks: ${spawnContext.modelPlan.tiers.slice(1).map((tier) => tier.declared).join(" -> ")}.`
+                : "")
               + (spawnContext.modelNotice ? `\n\n${spawnContext.modelNotice}` : ""),
           },
         ],

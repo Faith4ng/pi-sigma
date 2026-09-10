@@ -1,0 +1,411 @@
+/**
+ * Model fallback chain — Step 1 scope (doc/pi-sigma-model-fallback-design.md):
+ * `resolveModelPlan` (§6), `classifyProviderFailure` (§8) and the
+ * `PI_SIGMA_MODEL_FALLBACKS` budget (§10 C11). Step 1 never advances
+ * `plan.index`; the runtime advance is Step 2.
+ *
+ * The transport fixture is the real-machine capture from design appendix A
+ * (2026-09-09 fixer task f6d7a03e): four `Error: fetch failed` lines plus
+ * `Error: Retry failed after 3 attempts: fetch failed`, as captured by
+ * `pane-runner.ts` and stored in the attempt's `error` text.
+ */
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { resolveChildModel } from "../runtime/model-default.ts";
+import {
+  classifyProviderFailure,
+  looksLikeProviderQuotaError,
+  modelFallbackBudget,
+  resolveModelPlan,
+} from "../runtime/model-chain.ts";
+import { MAX_MODEL_FALLBACKS, MAX_MODEL_TIERS } from "../runtime/types.ts";
+
+const AVAILABLE = new Set([
+  "opencode-go/omen-alpha",
+  "opencode-go/deepseek-v4-flash",
+  "qwen-token-plan-cn/qwen3.8-flash",
+]);
+const isAvailable = (provider: string, modelId: string) => AVAILABLE.has(`${provider}/${modelId}`);
+const PARENT = "qwen-token-plan-cn/qwen3.8-flash";
+
+// ────────────────────────────────────────────────────── resolveModelPlan ─────
+
+test("an explicit model closes the chain: verbatim, unvalidated, fallbacks never expanded", () => {
+  let probed = 0;
+  const result = resolveModelPlan({
+    requested: "brand-new-provider/new-model",
+    pinned: "opencode-go/omen-alpha",
+    fallbacks: ["opencode-go/deepseek-v4-flash"],
+    parent: PARENT,
+    isAvailable: () => {
+      probed += 1;
+      return false;
+    },
+  });
+  assert.deepEqual(result, {
+    plan: {
+      tiers: [{ model: "brand-new-provider/new-model", source: "requested", declared: "brand-new-provider/new-model" }],
+      index: 0,
+      declared: false,
+    },
+  });
+  assert.equal(probed, 0, "no candidate is vetted under an explicit model");
+  // Whitespace-only requested is "not provided", so the chain still applies.
+  assert.equal(
+    resolveModelPlan({ requested: "  ", pinned: "opencode-go/omen-alpha", parent: PARENT, isAvailable }).plan.tiers[0]?.source,
+    "profile",
+  );
+});
+
+test("a working pin leads the chain and the declared fallbacks follow in profile order", () => {
+  const result = resolveModelPlan({
+    pinned: "opencode-go/omen-alpha",
+    fallbacks: ["parent", "opencode-go/deepseek-v4-flash"],
+    parent: PARENT,
+    isAvailable,
+  });
+  assert.deepEqual(result.plan.tiers, [
+    { model: "opencode-go/omen-alpha", source: "profile", declared: "opencode-go/omen-alpha" },
+    { model: PARENT, source: "fallback", declared: "parent" },
+    { model: "opencode-go/deepseek-v4-flash", source: "fallback", declared: "opencode-go/deepseek-v4-flash" },
+  ]);
+  assert.equal(result.plan.declared, true);
+  assert.equal(result.plan.index, 0);
+  assert.equal(result.notice, undefined, "a fully honoured chain stays quiet");
+});
+
+test("a dropped pin makes the first usable declared fallback tier 1, with a notice line", () => {
+  const result = resolveModelPlan({
+    pinned: "opencode-go/gone-model",
+    fallbacks: ["opencode-go/not-there-either", "opencode-go/deepseek-v4-flash", "opencode-go/omen-alpha"],
+    parent: PARENT,
+    isAvailable,
+  });
+  assert.equal(result.plan.tiers[0]?.model, "opencode-go/deepseek-v4-flash");
+  assert.equal(result.plan.tiers[0]?.source, "fallback");
+  assert.equal(result.plan.tiers.length, 2);
+  assert.equal(result.plan.declared, true);
+  assert.match(result.notice ?? "", /dropped role profile fallback "opencode-go\/not-there-either"/);
+  assert.match(result.notice ?? "", /pin was dropped/);
+  assert.match(result.notice ?? "", /starts on the next declared tier opencode-go\/deepseek-v4-flash/);
+});
+
+test("a dropped pin with no declared fallback inherits the parent model with today's verbatim notice", () => {
+  const planned = resolveModelPlan({ pinned: "opencode-go/gone-model", parent: PARENT, isAvailable });
+  const classic = resolveChildModel({ pinned: "opencode-go/gone-model", parent: PARENT, isAvailable });
+  assert.deepEqual(planned.plan.tiers, [{ model: PARENT, source: "parent", declared: PARENT }]);
+  assert.equal(planned.notice, classic.notice, "the sentence must be the one shared copy, verbatim");
+  // With no parent model either, the same degradation, pi's own default.
+  const noParent = resolveModelPlan({ pinned: "opencode-go/gone-model", isAvailable });
+  assert.deepEqual(noParent.plan.tiers, []);
+  assert.equal(noParent.notice, resolveChildModel({ pinned: "opencode-go/gone-model", isAvailable }).notice);
+});
+
+test("a parent token without a parent session model is dropped with a notice line", () => {
+  const result = resolveModelPlan({
+    pinned: "opencode-go/omen-alpha",
+    fallbacks: ["parent"],
+    isAvailable,
+  });
+  assert.deepEqual(result.plan.tiers.map((tier) => tier.model), ["opencode-go/omen-alpha"]);
+  assert.equal(result.plan.declared, false);
+  assert.match(result.notice ?? "", /dropped role profile fallback "parent"/);
+  assert.match(result.notice ?? "", /parent session has no model/);
+});
+
+test("declaring fallbacks without a pin keeps the parent model as the chain head", () => {
+  // `model:` omitted means "inherit the parent model": a declared fallback list
+  // must not silently become the head of the chain (design §5.2).
+  const result = resolveModelPlan({
+    fallbacks: ["opencode-go/omen-alpha"],
+    parent: PARENT,
+    isAvailable,
+  });
+  assert.deepEqual(result.plan.tiers, [
+    { model: PARENT, source: "parent", declared: PARENT },
+    { model: "opencode-go/omen-alpha", source: "fallback", declared: "opencode-go/omen-alpha" },
+  ]);
+  assert.equal(result.plan.declared, true);
+  assert.equal(result.notice, undefined, "a fully honoured chain stays quiet");
+
+  // No parent model to inherit and no pin: the declared fallback is all there is.
+  const orphan = resolveModelPlan({ fallbacks: ["opencode-go/omen-alpha"], isAvailable });
+  assert.deepEqual(orphan.plan.tiers, [
+    { model: "opencode-go/omen-alpha", source: "fallback", declared: "opencode-go/omen-alpha" },
+  ]);
+  assert.equal(orphan.plan.declared, false);
+});
+
+test("a registry probe that throws counts as unavailable and never breaks plan resolution", () => {
+  const result = resolveModelPlan({
+    pinned: "opencode-go/omen-alpha",
+    fallbacks: ["opencode-go/deepseek-v4-flash"],
+    parent: PARENT,
+    isAvailable: () => {
+      throw new Error("registry not ready");
+    },
+  });
+  assert.deepEqual(result.plan.tiers, [{ model: PARENT, source: "parent", declared: PARENT }]);
+  assert.match(result.notice ?? "", /dropped/);
+});
+
+test("duplicate tiers are kept once, by verbatim model string (C3 dedup)", () => {
+  // No pin: the parent model is tier 1 (omitting `model:` keeps meaning
+  // "inherit the parent model"), so the redundant declared fallback is the
+  // duplicate — only the first occurrence survives, and with one tier the chain
+  // is not declared.
+  const deduped = resolveModelPlan({ fallbacks: [PARENT], parent: PARENT, isAvailable });
+  assert.deepEqual(deduped.plan.tiers, [{ model: PARENT, source: "parent", declared: PARENT }]);
+  assert.equal(deduped.plan.declared, false);
+  assert.match(deduped.notice ?? "", /duplicate of an earlier tier/);
+
+  // A thinking suffix is part of the verbatim string: both tiers survive.
+  const suffixed = resolveModelPlan({
+    pinned: "opencode-go/deepseek-v4-flash",
+    fallbacks: ["opencode-go/deepseek-v4-flash:high"],
+    parent: PARENT,
+    isAvailable,
+  });
+  assert.equal(suffixed.plan.tiers.length, 2);
+  assert.equal(suffixed.plan.declared, true);
+
+  // A duplicate declared fallback is dropped with a notice, not silently.
+  const duplicate = resolveModelPlan({
+    pinned: "opencode-go/omen-alpha",
+    fallbacks: ["opencode-go/deepseek-v4-flash", "opencode-go/deepseek-v4-flash"],
+    parent: PARENT,
+    isAvailable,
+  });
+  assert.equal(duplicate.plan.tiers.length, 2);
+  assert.match(duplicate.notice ?? "", /duplicate of an earlier tier/);
+});
+
+test("maxFallbacks 0 drops every declared fallback but keeps the parent safety net", () => {
+  const result = resolveModelPlan({
+    pinned: "opencode-go/gone-model",
+    fallbacks: ["opencode-go/deepseek-v4-flash", "opencode-go/omen-alpha"],
+    parent: PARENT,
+    maxFallbacks: 0,
+    isAvailable,
+  });
+  assert.deepEqual(result.plan.tiers, [{ model: PARENT, source: "parent", declared: PARENT }]);
+  assert.match(result.notice ?? "", /PI_SIGMA_MODEL_FALLBACKS=0 dropped role profile fallback "opencode-go\/deepseek-v4-flash"/);
+  assert.match(result.notice ?? "", /PI_SIGMA_MODEL_FALLBACKS=0 dropped role profile fallback "opencode-go\/omen-alpha"/);
+  assert.match(result.notice ?? "", /pin was dropped/);
+});
+
+test("the chain stops at MAX_MODEL_TIERS with a notice (defense in depth)", () => {
+  const result = resolveModelPlan({
+    pinned: "opencode-go/omen-alpha",
+    fallbacks: [
+      "opencode-go/deepseek-v4-flash",
+      "qwen-token-plan-cn/qwen3.8-flash",
+      "qwen-token-plan-cn/qwen3.8-flash:max",
+    ],
+    parent: PARENT,
+    maxFallbacks: MAX_MODEL_FALLBACKS + 1,
+    isAvailable,
+  });
+  assert.equal(result.plan.tiers.length, MAX_MODEL_TIERS);
+  assert.match(result.notice ?? "", /hard cap of 3 tiers/);
+});
+
+test("without declared fallbacks the plan equals resolveChildModel exactly (regression net)", () => {
+  const cases: Array<{ name: string; input: Parameters<typeof resolveChildModel>[0] }> = [
+    { name: "no pin, parent present", input: { parent: PARENT, isAvailable } },
+    { name: "no pin, no parent", input: { isAvailable } },
+    { name: "working pin, parent present", input: { pinned: "opencode-go/omen-alpha", parent: PARENT, isAvailable } },
+    { name: "working suffixed pin", input: { pinned: "opencode-go/deepseek-v4-flash:high", parent: PARENT, isAvailable } },
+    { name: "unavailable pin, parent present", input: { pinned: "opencode-go/gone-model", parent: PARENT, isAvailable } },
+    { name: "unavailable pin, no parent", input: { pinned: "opencode-go/gone-model", isAvailable } },
+    { name: "malformed pin, parent present", input: { pinned: "omen-alpha", parent: PARENT, isAvailable } },
+    { name: "whitespace-only pin", input: { pinned: "   ", parent: PARENT, isAvailable } },
+    {
+      name: "registry probe throws",
+      input: {
+        pinned: "opencode-go/omen-alpha",
+        parent: PARENT,
+        isAvailable: () => {
+          throw new Error("registry not ready");
+        },
+      },
+    },
+    {
+      name: "explicit model wins",
+      input: { requested: "brand-new-provider/new-model", pinned: "opencode-go/gone-model", parent: PARENT, isAvailable },
+    },
+  ];
+  for (const { name, input } of cases) {
+    const classic = resolveChildModel(input);
+    const planned = resolveModelPlan(input);
+    const tier = planned.plan.tiers[0];
+    assert.deepEqual(
+      { model: tier?.model, source: tier?.source ?? "none" },
+      { model: classic.model, source: classic.source },
+      `${name}: model/source`,
+    );
+    assert.deepEqual(planned.notice, classic.notice, `${name}: notice`);
+  }
+});
+
+// ──────────────────────────────────────────────────── classifyProviderFailure ──
+
+test("the real-machine transport fixture classifies as transport (design appendix A)", () => {
+  const fixture = [
+    " Error: fetch failed",
+    " Error: fetch failed",
+    " Error: fetch failed",
+    " Error: fetch failed",
+    " Error: Retry failed after 3 attempts: fetch failed",
+  ].join("\n");
+  const verdict = classifyProviderFailure({ failureKind: "missing_report", report: "", stderr: fixture });
+  assert.equal(verdict?.class, "transport");
+  assert.match(verdict?.reason ?? "", /transport/);
+  assert.match(verdict?.evidence ?? "", /Error: (fetch failed|Retry failed after 3 attempts: fetch failed)/);
+  // Each real line hits on its own, through both eligible failure kinds.
+  for (const line of ["Error: fetch failed", "Error: Retry failed after 3 attempts: fetch failed"]) {
+    assert.equal(classifyProviderFailure({ failureKind: "process_error", report: "", stderr: line })?.class, "transport");
+    assert.equal(classifyProviderFailure({ failureKind: "premature_exit", report: "", stderr: line })?.class, "transport");
+  }
+});
+
+test("quota lines classify as quota (the same string table as test/revive-model.test.ts)", () => {
+  for (const text of [
+    "429 Monthly usage limit reached",
+    "provider rejected the request: You exceeded your current quota",
+    "Rate limit exceeded, please retry later",
+    "rate-limited by the upstream provider",
+    "Too Many Requests",
+    "insufficient credits for this provider",
+    "HTTP 503: monthly limit on the account",
+  ]) {
+    const verdict = classifyProviderFailure({ failureKind: "process_error", report: "", stderr: `Error: ${text}` });
+    assert.equal(verdict?.class, "quota", text);
+    assert.match(verdict?.reason ?? "", /quota/);
+  }
+});
+
+test("auth lines classify as auth", () => {
+  for (const text of [
+    "Error: 401 Unauthorized",
+    "Error: 403 Forbidden",
+    "Error: invalid api key",
+    "Error: API key not valid",
+    "Error: no credentials provided",
+    "Error: authentication failed",
+    "Error: token expired",
+    "Error: token invalid",
+  ]) {
+    const verdict = classifyProviderFailure({ failureKind: "premature_exit", report: "", stderr: text });
+    assert.equal(verdict?.class, "auth", text);
+    assert.match(verdict?.reason ?? "", /authentication/);
+  }
+});
+
+test("class priority is quota over auth over transport on the same line", () => {
+  assert.equal(
+    classifyProviderFailure({ failureKind: "process_error", report: "", stderr: "Error: 429 authentication failed" })?.class,
+    "quota",
+  );
+  assert.equal(
+    classifyProviderFailure({ failureKind: "process_error", report: "", stderr: "Error: 401 fetch failed" })?.class,
+    "auth",
+  );
+});
+
+test("the classifier refuses everything outside its narrow admission window", () => {
+  const refuse = (input: Parameters<typeof classifyProviderFailure>[0], why: string) =>
+    assert.equal(classifyProviderFailure(input), undefined, why);
+  // A non-empty report body never participates, even when it names the failure.
+  refuse(
+    { failureKind: "missing_report", report: "the provider answered 429 quota exceeded", stderr: "Error: fetch failed" },
+    "report body must never be judged",
+  );
+  // Failure kinds outside the whitelist.
+  refuse({ failureKind: "wall_timeout", report: "", stderr: "Error: fetch failed" }, "wall_timeout");
+  refuse({ failureKind: "startup_timeout", report: "", stderr: "Error: fetch failed" }, "startup_timeout");
+  refuse({ failureKind: "spawn_error", report: "", stderr: "Error: fetch failed" }, "spawn_error");
+  // No failure kind at all.
+  refuse({ report: "", stderr: "Error: fetch failed" }, "missing failureKind");
+  // A child-side TypeError is not a provider failure.
+  refuse({ failureKind: "process_error", report: "", stderr: "TypeError: opts.map is not a function" }, "bare TypeError");
+  refuse(
+    { failureKind: "process_error", report: "", stderr: "Error: TypeError: opts.map is not a function" },
+    "Error:-prefixed TypeError",
+  );
+  // Quota text without the Error: line prefix is invisible to the classifier.
+  refuse({ failureKind: "process_error", report: "", stderr: "429 token plan exhausted" }, "quota line without Error:");
+});
+
+test("evidence is the matched line, trimmed and capped at 200 characters", () => {
+  const long = `Error: fetch failed ${"x".repeat(300)}`;
+  const verdict = classifyProviderFailure({ failureKind: "missing_report", report: "", stderr: `  ${long}  ` });
+  assert.equal(verdict?.class, "transport");
+  assert.ok(verdict && verdict.evidence.length <= 200, "evidence must be capped");
+  assert.ok(verdict?.evidence.startsWith("Error: fetch failed"), "evidence must be the matching line, trimmed");
+});
+
+// ────────────────────────────────────────────────────── modelFallbackBudget ───
+
+test("modelFallbackBudget parses the env cap: unset/off/0/1/2/9/junk", () => {
+  assert.deepEqual(modelFallbackBudget({}), { cap: MAX_MODEL_FALLBACKS });
+  assert.deepEqual(modelFallbackBudget({ PI_SIGMA_MODEL_FALLBACKS: undefined }), { cap: MAX_MODEL_FALLBACKS });
+  assert.deepEqual(modelFallbackBudget({ PI_SIGMA_MODEL_FALLBACKS: "" }), { cap: MAX_MODEL_FALLBACKS });
+  for (const value of ["off", "0"]) {
+    assert.deepEqual(modelFallbackBudget({ PI_SIGMA_MODEL_FALLBACKS: value }), { cap: 0 }, value);
+  }
+  assert.deepEqual(modelFallbackBudget({ PI_SIGMA_MODEL_FALLBACKS: "1" }), { cap: 1 });
+  assert.deepEqual(modelFallbackBudget({ PI_SIGMA_MODEL_FALLBACKS: "2" }), { cap: 2 });
+  for (const value of ["9", "junk"]) {
+    const budget = modelFallbackBudget({ PI_SIGMA_MODEL_FALLBACKS: value });
+    assert.equal(budget.cap, MAX_MODEL_FALLBACKS, `${value}: cap never exceeds the declared chain`);
+    assert.equal(
+      budget.notice,
+      `PI_SIGMA_MODEL_FALLBACKS=${value} is not one of off|0|1|2; the declared fallback chain is used unchanged.`,
+    );
+  }
+});
+
+test("an invalid env cap reports to stderr once per value, never more", () => {
+  const stderr: string[] = [];
+  const original = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((chunk: any) => {
+    stderr.push(String(chunk));
+    return true;
+  }) as typeof process.stderr.write;
+  try {
+    for (let round = 0; round < 3; round += 1) {
+      modelFallbackBudget({ PI_SIGMA_MODEL_FALLBACKS: "bogus-once" });
+    }
+  } finally {
+    process.stderr.write = original;
+  }
+  assert.equal(stderr.length, 1, `expected exactly one stderr note, got ${stderr.length}`);
+  assert.match(stderr[0], /PI_SIGMA_MODEL_FALLBACKS=bogus-once is not one of off\|0\|1\|2/);
+});
+
+test("looksLikeProviderQuotaError keeps its exact pre-move behaviour", () => {
+  for (const text of [
+    "429 Monthly usage limit reached",
+    "provider rejected the request: You exceeded your current quota",
+    "Rate limit exceeded, please retry later",
+    "rate-limited by the upstream provider",
+    "Too Many Requests",
+    "insufficient credits for this provider",
+    "HTTP 503: monthly limit on the account",
+  ]) {
+    assert.equal(looksLikeProviderQuotaError(text), true, `expected a provider-shaped error: ${text}`);
+  }
+  for (const text of [
+    "child exited with code 1: TypeError: opts.map is not a function",
+    "child exceeded wall clock",
+    "no preserved child session to revive",
+    "task reached the revive limit (3)",
+    "permission envelope no longer matches its original fingerprint",
+    "ENOENT: no such file or directory, open '/tmp/missing.jsonl'",
+    "",
+    undefined,
+  ]) {
+    assert.equal(looksLikeProviderQuotaError(text), false, `must not be read as a provider failure: ${text ?? "<undefined>"}`);
+  }
+});

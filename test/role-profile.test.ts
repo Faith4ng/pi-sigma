@@ -89,6 +89,71 @@ test("an unknown tool in a file profile is rejected at load, not silently droppe
   assert.throws(() => loadRoleProfileFrom(dir, "fixer"), /role "fixer" declares unknown tool "sudo"/);
 });
 
+// ──────────────────────────────────────────────── modelFallbacks frontmatter ──
+
+test("modelFallbacks parses in both block-list and inline forms", () => {
+  const block = parseRoleProfile(
+    "explorer",
+    ["---", "tools: read", "model: opencode-go/omen-alpha", "modelFallbacks:", "  - parent", "  - opencode-go/deepseek-v4-flash:high", "---", "body"].join("\n"),
+    "test:block-fallbacks",
+  );
+  assert.deepEqual(block.modelFallbacks, ["parent", "opencode-go/deepseek-v4-flash:high"]);
+
+  const inline = parseRoleProfile(
+    "explorer",
+    "---\ntools: read\nmodel: opencode-go/omen-alpha\nmodelFallbacks: parent, opencode-go/deepseek-v4-flash\n---\nbody\n",
+    "test:inline-fallbacks",
+  );
+  assert.deepEqual(inline.modelFallbacks, ["parent", "opencode-go/deepseek-v4-flash"]);
+
+  // Absent stays undefined: no fallback chain is declared.
+  assert.equal(parseRoleProfile("explorer", "---\ntools: read\nmodel: a/b\n---\nbody\n", "test:no-fallbacks").modelFallbacks, undefined);
+
+  // A declared chain without a "model:" pin is legal (tier 1 is the implicit parent).
+  const noModel = parseRoleProfile("explorer", "---\ntools: read\nmodelFallbacks: parent\n---\nbody\n", "test:fallbacks-no-model");
+  assert.deepEqual(noModel.modelFallbacks, ["parent"]);
+  assert.equal(noModel.model, undefined);
+});
+
+test("modelFallbacks corruption shapes all throw with role, origin and a fix", () => {
+  const corrupt: Array<[string, string, RegExp]> = [
+    ["empty list", "---\ntools: read\nmodelFallbacks:\n---\nbody", /"modelFallbacks" list for role "explorer" is empty \(omit the key to disable runtime fallback\)/],
+    ["whitespace-only list", "---\ntools: read\nmodelFallbacks:\n  -   \n---\nbody", /"modelFallbacks" list for role "explorer" is empty/],
+    ["duplicate key", "---\ntools: read\nmodelFallbacks: parent\nmodelFallbacks: parent\n---\nbody", /duplicate "modelFallbacks" key for role "explorer"/],
+    ["three entries", "---\ntools: read\nmodelFallbacks: a/b, c/d, e/f\n---\nbody", /at most 2 fallback tiers are supported \(3 tiers total including "model:"\)/],
+    ["bare id", "---\ntools: read\nmodelFallbacks: parent, deepseek-v4-flash\n---\nbody", /"modelFallbacks" entry for role "explorer" must be "parent" or a fully qualified "provider\/model\[:thinking\]" reference/],
+    ["parent as model pin", "---\ntools: read\nmodel: parent\n---\nbody", /fully qualified "provider\/model\[:thinking\]" reference/],
+    ["same as model", "---\ntools: read\nmodel: opencode-go/omen-alpha\nmodelFallbacks: opencode-go/omen-alpha\n---\nbody", /is the same as the "model:" pin/],
+  ];
+  for (const [name, text, reason] of corrupt) {
+    assert.throws(() => parseRoleProfile("explorer", text, `test:${name}`), reason, name);
+  }
+});
+
+test("the unknown-key error names the new supported key", () => {
+  assert.throws(
+    () => parseRoleProfile("explorer", "---\ntheme: dark\ntools: read\n---\nbody\n", "test:unknown-key"),
+    /supported keys: tools, model, modelFallbacks/,
+  );
+});
+
+test("the built-in fallback profile declares no modelFallbacks (pre-fallback behaviour verbatim)", () => {
+  assert.equal(builtinRoleProfile("explorer").modelFallbacks, undefined);
+  assert.equal("modelFallbacks" in builtinRoleProfile("explorer"), false);
+});
+
+test("a file profile's modelFallbacks pass through loadRoleProfileFrom", () => {
+  const dir = tempDir("sigma-profile-fallbacks-");
+  writeFileSync(
+    join(dir, "explorer.md"),
+    "---\ntools: read\nmodel: opencode-go/omen-alpha\nmodelFallbacks: parent\n---\nbody\n",
+    "utf8",
+  );
+  const profile = loadRoleProfileFrom(dir, "explorer");
+  assert.equal(profile.source, "file");
+  assert.deepEqual(profile.modelFallbacks, ["parent"]);
+});
+
 // ────────────────────────────────────────────────── missing-file fallback ─────
 
 test("a missing profile file falls back to the built-ins with a one-time stderr note", () => {

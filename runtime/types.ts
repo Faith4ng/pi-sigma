@@ -3,6 +3,43 @@ export const MAX_ACTIVE_CHILDREN = 3 as const;
 export const MAX_ATTEMPTS = 3 as const;
 export const MAX_REVIVES = 3 as const;
 
+export const MAX_MODEL_TIERS = 3 as const;
+export const MAX_MODEL_FALLBACKS = 2 as const;
+/** Symbolic fallback entry: resolved at dispatch to the parent session's provider/id. */
+export const PARENT_MODEL_TOKEN = "parent" as const;
+
+export const MODEL_TIER_SOURCES = ["requested", "profile", "fallback", "parent", "none"] as const;
+export type ModelTierSource = (typeof MODEL_TIER_SOURCES)[number];
+
+export interface ModelTier {
+  model: string;
+  source: ModelTierSource;
+  /** The declared profile text that produced this tier (the literal "parent" for the symbolic entry). */
+  declared: string;
+}
+/**
+ * Resolved model chain for one task. `index` points at the tier the *next*
+ * attempt must run on; Step 1 only ever writes it (0) — the runtime advance is
+ * Step 2. `declared` is true iff there is more than one usable tier, i.e. iff a
+ * runtime fallback is possible at all.
+ */
+export interface ModelPlan {
+  tiers: ModelTier[];
+  index: number;
+  declared: boolean;
+}
+
+export const PROVIDER_FAILURE_CLASSES = ["quota", "auth", "transport"] as const;
+export type ProviderFailureClass = (typeof PROVIDER_FAILURE_CLASSES)[number];
+export interface ModelAdvanceRecord {
+  at: string;
+  from: string;
+  to: string;
+  class: ProviderFailureClass;
+  attemptId: string;
+  reason: string;
+}
+
 export const ROLES = ["explorer", "librarian", "fixer"] as const;
 export type SigmaRole = (typeof ROLES)[number];
 
@@ -67,6 +104,13 @@ export interface AttemptRecord {
   resumedFromAttemptId?: string;
   securityWarnings?: string[];
   exitCode?: number;
+  /**
+   * The model this attempt actually ran on. Today that fact lives only inside
+   * the pane argv embedded in the attempt's `error` text (see the design doc,
+   * appendix A); recording it makes per-attempt audit possible without regexing
+   * argv dumps.
+   */
+  model?: string;
 }
 
 export interface FollowUpRecord {
@@ -223,6 +267,14 @@ export interface TaskRecord {
   attempts: AttemptRecord[];
   timeoutSeconds: number;
   model?: string;
+  /**
+   * Dispatch-time model chain (design: doc/pi-sigma-model-fallback-design.md
+   * §6/§9). Absent on pre-chain records: "no chain", behaviour exactly as
+   * before the feature existed. The manager never synthesizes one.
+   */
+  modelPlan?: ModelPlan;
+  /** Audit trail of runtime tier advances; written by Step 2, never by Step 1. */
+  modelAdvances?: ModelAdvanceRecord[];
   workspaceRoot?: string;
   authorizedPaths: string[];
   /** Canonical read roots captured for this task, including workspace and /tmp. */
@@ -249,6 +301,12 @@ export interface TaskRequest {
   workspaceRoot?: string;
   authorizedPaths?: string[];
   model?: string;
+  /**
+   * The dispatch-computed model chain for this task (Step 1). The manager
+   * stores it verbatim and never synthesizes one: `undefined` means "no chain",
+   * which is exactly today's behaviour.
+   */
+  modelPlan?: ModelPlan;
   /** Explicitly allow an otherwise identical unreconciled terminal task. */
   allowDuplicate?: boolean;
 }

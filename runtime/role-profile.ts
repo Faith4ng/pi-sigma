@@ -46,7 +46,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ROLE_INSTRUCTIONS } from "./child-prompt.ts";
 import { splitModelRef } from "./model-default.ts";
-import { ROLES, ROLE_TOOLS, type SigmaRole } from "./types.ts";
+import { MAX_MODEL_FALLBACKS, PARENT_MODEL_TOKEN, ROLES, ROLE_TOOLS, type SigmaRole } from "./types.ts";
 
 /** A resolved role profile: the boundary plus the wording, and where they came from. */
 export interface RoleProfile {
@@ -60,6 +60,14 @@ export interface RoleProfile {
    * behaviour exactly, which is "inherit the parent session model".
    */
   model?: string;
+  /**
+   * Declared provider/model fallback chain for this role (design:
+   * doc/pi-sigma-model-fallback-design.md §5): at most `MAX_MODEL_FALLBACKS`
+   * entries, each a fully qualified `provider/model[:thinking]` or the symbolic
+   * `parent` entry. Absent = no runtime fallback: the pre-fallback behaviour
+   * is preserved verbatim.
+   */
+  modelFallbacks?: readonly string[];
   /** `"file"` = parsed from `runtime/agents/<role>.md`; `"builtin"` = built-in fallback. */
   source: "file" | "builtin";
 }
@@ -92,7 +100,7 @@ export function parseRoleProfile(
   role: SigmaRole,
   text: string,
   origin: string,
-): { tools: string[]; instructions: string; model?: string } {
+): { tools: string[]; instructions: string; model?: string; modelFallbacks?: string[] } {
   const lines = text.split(/\r?\n/);
   if (lines[0]?.trim() !== "---") {
     throw new Error(
@@ -110,13 +118,17 @@ export function parseRoleProfile(
     throw new Error(`${origin}: frontmatter for role "${role}" is never closed with a second "---" line`);
   }
 
-  // Two keys are supported, `tools` (required) and `model` (optional).
+  // Three keys are supported: `tools` (required), `model` (optional) and
+  //   `modelFallbacks` (optional, design: doc/pi-sigma-model-fallback-design.md §5).
   //   tools: read, grep            (inline, comma-separated)
   //   tools:                       (block list, one `- name` per line)
   //   model: opencode-go/deepseek-v4-flash:high
+  //   modelFallbacks: parent, opencode-go/deepseek-v4-flash
   const tools: string[] = [];
+  const modelFallbacks: string[] = [];
   let model: string | undefined;
   let sawTools = false;
+  let sawModelFallbacks = false;
   const frontmatter = lines.slice(1, close);
   let index = 0;
   while (index < frontmatter.length) {
@@ -143,8 +155,25 @@ export function parseRoleProfile(
       index += 1;
       continue;
     }
+    if (key === "modelFallbacks") {
+      if (sawModelFallbacks) {
+        throw new Error(`${origin}: duplicate "modelFallbacks" key for role "${role}"`);
+      }
+      sawModelFallbacks = true;
+      if (value.trim()) {
+        modelFallbacks.push(...value.split(",").map((item) => item.trim()).filter(Boolean));
+        index += 1;
+      } else {
+        index += 1;
+        while (index < frontmatter.length && /^\s*-\s+/.test(frontmatter[index])) {
+          modelFallbacks.push(...frontmatter[index].replace(/^\s*-\s+/, "").split(",").map((item) => item.trim()).filter(Boolean));
+          index += 1;
+        }
+      }
+      continue;
+    }
     if (key !== "tools") {
-      throw new Error(`${origin}: unknown frontmatter key "${key}" for role "${role}" (supported keys: tools, model)`);
+      throw new Error(`${origin}: unknown frontmatter key "${key}" for role "${role}" (supported keys: tools, model, modelFallbacks)`);
     }
     if (sawTools) {
       throw new Error(`${origin}: duplicate "tools" key for role "${role}"`);
@@ -174,12 +203,34 @@ export function parseRoleProfile(
       );
     }
   }
+  if (sawModelFallbacks) {
+    if (modelFallbacks.length === 0) {
+      throw new Error(`${origin}: "modelFallbacks" list for role "${role}" is empty (omit the key to disable runtime fallback)`);
+    }
+    if (modelFallbacks.length > MAX_MODEL_FALLBACKS) {
+      throw new Error(
+        `${origin}: "modelFallbacks" list for role "${role}" has ${modelFallbacks.length} entries; at most ${MAX_MODEL_FALLBACKS} fallback tiers are supported (3 tiers total including "model:")`,
+      );
+    }
+    for (const entry of modelFallbacks) {
+      if (entry !== PARENT_MODEL_TOKEN && !splitModelRef(entry)) {
+        throw new Error(
+          `${origin}: "modelFallbacks" entry for role "${role}" must be "parent" or a fully qualified "provider/model[:thinking]" reference (for example, "opencode-go/deepseek-v4-flash:high"), got ${JSON.stringify(entry)}`,
+        );
+      }
+      if (model && entry === model) {
+        throw new Error(
+          `${origin}: "modelFallbacks" entry ${JSON.stringify(entry)} for role "${role}" is the same as the "model:" pin; a fallback tier equal to tier 1 is meaningless (remove the entry)`,
+        );
+      }
+    }
+  }
 
   const instructions = lines.slice(close + 1).join("\n").trim();
   if (!instructions) {
     throw new Error(`${origin}: role profile for "${role}" has an empty instruction body`);
   }
-  return { tools: [...new Set(tools)], instructions, ...(model ? { model } : {}) };
+  return { tools: [...new Set(tools)], instructions, ...(model ? { model } : {}), ...(sawModelFallbacks ? { modelFallbacks } : {}) };
 }
 
 /**
@@ -220,7 +271,13 @@ export function loadRoleProfileFrom(dir: string, role: SigmaRole): RoleProfile {
     throw new Error(`role profile ${path} for role "${role}" could not be read: ${error?.message ?? String(error)}`);
   }
   const parsed = parseRoleProfile(role, text, path);
-  return { tools: parsed.tools, instructions: parsed.instructions, model: parsed.model, source: "file" };
+  return {
+    tools: parsed.tools,
+    instructions: parsed.instructions,
+    model: parsed.model,
+    modelFallbacks: parsed.modelFallbacks,
+    source: "file",
+  };
 }
 
 /**

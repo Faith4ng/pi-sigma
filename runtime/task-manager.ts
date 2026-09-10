@@ -14,6 +14,7 @@ import {
   resolveAuthorizedRoots,
 } from "./path-policy.ts";
 import { CHILD_CONTEXT_SOURCES, createAttemptId, makeChildPrompt, makeChildSessionName, makeContinuationPrompt, makeRevivePrompt, makeSystemSnapshot } from "./child-prompt.ts";
+import { looksLikeProviderQuotaError } from "./model-chain.ts";
 import { loadRoleProfile } from "./role-profile.ts";
 import { findSessionFile } from "./pane-runner.ts";
 import { runPaneChild } from "./pane-runner.ts";
@@ -42,6 +43,14 @@ import type {
   TaskStatusView,
 } from "./types.ts";
 import { DEFAULT_REUSE_CONFIG, MAX_ACTIVE_CHILDREN, MAX_ATTEMPTS, MAX_REVIVES } from "./types.ts";
+
+/**
+ * Compatibility re-export: `main.ts` and `test/revive-model.test.ts` import the
+ * quota hint from its old home here. The definition moved to `model-chain.ts`,
+ * the same file as the failure classifier that reuses it, so the report hint
+ * and the advance judgement share one copy forever.
+ */
+export { looksLikeProviderQuotaError };
 
 /**
  * F1 (DESIGN-v2 §15) — 「stalled（活跃度退化）判定与上报」: report, never kill.
@@ -837,6 +846,13 @@ export class TaskManager {
     const requestedModel = request.model?.trim();
     if (requestedModel && requestedModel !== task.model) {
       task.model = requestedModel;
+      // An explicit override closes the chain (design §6.3): the revived task
+      // runs exactly the requested model, with no automatic fallback left.
+      task.modelPlan = {
+        tiers: [{ model: requestedModel, source: "requested", declared: requestedModel }],
+        index: 0,
+        declared: false,
+      };
       this.persist(task);
     }
 
@@ -1118,6 +1134,7 @@ export class TaskManager {
       attempts: [],
       timeoutSeconds,
       model: request.model,
+      modelPlan: request.modelPlan,
       workspaceRoot: request.workspaceRoot,
       authorizedPaths: request.authorizedPaths ?? [],
       objectiveHash: fingerprint.objectiveHash,
@@ -1192,6 +1209,10 @@ export class TaskManager {
         status: "starting",
         resumed: isRevive || undefined,
         resumedFromAttemptId: pendingRevive?.sourceAttemptId,
+        // The model this attempt will actually run on: today this fact only
+        // survives inside the pane argv embedded in `error`; recording it makes
+        // per-attempt audit possible (design §9).
+        model: task.model,
       };
       this.followUpChannels.delete(task.taskId);
       task.attempts.push(attempt);
@@ -1838,21 +1859,6 @@ function extractConclusion(report: string): string | undefined {
   const text = collected.join(" ").trim();
   if (!text) return undefined;
   return text.length > 600 ? `${text.slice(0, 597)}...` : text;
-}
-
-/**
- * P1 (actionable failures): does this error read like a *provider* rejection —
- * quota, rate limit, usage limit — rather than a defect in the task? Kept
- * deliberately narrow so an ordinary child failure is never dressed up as one.
- *
- * This is not a failure classification: `CHILD_FAILURE_KINDS` stays as it is and
- * nothing here changes status, retryability or the retry budget. It only decides
- * whether the extra "override the model and resume" line is worth appending to a
- * terminal report (and to the resume failure notification in `main.ts`).
- */
-export function looksLikeProviderQuotaError(text: string | undefined): boolean {
-  if (!text) return false;
-  return /\b(?:429|too many requests|usage limit|rate[ -]?limit(?:ed|ing)?|quota|insufficient (?:credits?|funds|balance)|monthly limit)\b/i.test(text);
 }
 
 /** The most recent error text a settled task carries, for the heuristic above. */

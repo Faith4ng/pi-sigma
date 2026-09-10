@@ -16,6 +16,7 @@ import { TaskManager, looksLikeProviderQuotaError } from "../runtime/task-manage
 import type {
   ChildRunOptions,
   ChildRunResult,
+  ModelPlan,
   PersistedState,
   TaskRecord,
 } from "../runtime/types.ts";
@@ -360,5 +361,85 @@ test("looksLikeProviderQuotaError hits provider/quota rejections without swallow
     undefined,
   ]) {
     assert.equal(looksLikeProviderQuotaError(text), false, `must not be read as a provider failure: ${text ?? "<undefined>"}`);
+  }
+});
+
+// ─────────────────────────────────────── Step 1: modelPlan on the record ──────
+
+/** A two-tier chain: the task starts on DEAD_MODEL and could fall back to WORKING_MODEL. */
+const FALLBACK_PLAN: ModelPlan = {
+  tiers: [
+    { model: DEAD_MODEL, source: "profile", declared: DEAD_MODEL },
+    { model: WORKING_MODEL, source: "fallback", declared: WORKING_MODEL },
+  ],
+  index: 0,
+  declared: true,
+};
+
+test("a submitted modelPlan lands on the task record and each attempt records its model", async () => {
+  const harness = createHarness({ failureError: "child failed" });
+  try {
+    const failed = await harness.manager.submit(
+      { ...spawnRequest(harness, "Submit with plan", DEAD_MODEL), modelPlan: FALLBACK_PLAN },
+      new AbortController().signal,
+    );
+    assert.equal(failed.task.status, "failed");
+    assert.deepEqual(failed.task.modelPlan, FALLBACK_PLAN);
+    assert.equal(failed.task.attempts[0]?.model, failed.task.model);
+    assert.equal(failed.task.attempts[0]?.model, DEAD_MODEL);
+    // The plan survives a persist/reload round trip.
+    assert.deepEqual(harness.store.persisted(failed.task.taskId)?.modelPlan, FALLBACK_PLAN);
+    // The runner was handed the recorded model.
+    assert.deepEqual(harness.runnerModels, [DEAD_MODEL]);
+
+    // A task submitted without a plan stays plan-less: undefined = "no chain".
+    const plain = await harness.manager.submit(
+      spawnRequest(harness, "Submit without plan", DEAD_MODEL),
+      new AbortController().signal,
+    );
+    assert.equal(plain.task.modelPlan, undefined);
+  } finally {
+    cleanup(harness);
+  }
+});
+
+test("a revive model override rewrites the plan to a single requested tier", async () => {
+  const harness = createHarness({ failureError: "child failed", succeedAfterFirst: true });
+  try {
+    const failed = await harness.manager.submit(
+      { ...spawnRequest(harness, "Override rewrites plan", DEAD_MODEL), modelPlan: FALLBACK_PLAN },
+      new AbortController().signal,
+    );
+    const revived = await harness.manager.revive(
+      { taskId: failed.task.taskId, message: "continue on a working model", model: WORKING_MODEL },
+      new AbortController().signal,
+    );
+    assert.equal(revived.task.model, WORKING_MODEL);
+    // The explicit override closes the chain (design §6.3): one requested tier.
+    assert.deepEqual(revived.task.modelPlan, {
+      tiers: [{ model: WORKING_MODEL, source: "requested", declared: WORKING_MODEL }],
+      index: 0,
+      declared: false,
+    });
+  } finally {
+    cleanup(harness);
+  }
+});
+
+test("a revive without a model override keeps the plan untouched", async () => {
+  const harness = createHarness({ failureError: "child failed", succeedAfterFirst: true });
+  try {
+    const failed = await harness.manager.submit(
+      { ...spawnRequest(harness, "No-override revive keeps plan", DEAD_MODEL), modelPlan: FALLBACK_PLAN },
+      new AbortController().signal,
+    );
+    const revived = await harness.manager.revive(
+      { taskId: failed.task.taskId, message: "continue" },
+      new AbortController().signal,
+    );
+    assert.deepEqual(revived.task.modelPlan, FALLBACK_PLAN);
+    assert.equal(revived.task.attempts.at(-1)?.model, DEAD_MODEL);
+  } finally {
+    cleanup(harness);
   }
 });
