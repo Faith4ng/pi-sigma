@@ -482,7 +482,7 @@ export interface TaskRecord {
 | 1 | ✅ **已落地**：`model-chain.ts` + 解析器 + 分类器 + 纯函数测试；派发期生成 `plan` 并落库，但**运行期不推进** | `npm test` 371/371；无 fallback 声明的角色行为不变（差分回归网）；分类器覆盖真机 fixture |
 | 2 | ✅ **已落地**：推进判定接入 attempt 循环 + 可观测性 + 报告/台账字段 + manager witness 测试 | 无 fallback 声明时行为逐字不变（C12）；witness 正例与反例矩阵全绿 |
 | 3 | 内容落地：`fixer.md` 两行 opt-in；README H3b 段与 TODO 决策留档更新（引用本设计 + 09-09 台账证据） | 派发结果文本出现 `tier 1/2; fallbacks: parent -> …` |
-| 4 | ⚠️ **部分验证**：三次真机探针均未观察到运行期推进（原因各不相同，见附录 A.3）——链本身、派发期 plan、失败报告的 `model=`/`## Model chain` 均在真机确认；**运行期推进待下一次真实 provider 故障自然验收**（证据不在时就标未验证，不人为制造故障） | 已确认：`Model chain: tier 1/N` 出现在派发文案、`modelPlan` 落库、Step 2 报告段在 reload 后生效；待观察：`modelAdvances[0].class` 与推送报告的 `[model fallback]` 首行 |
+| 4 | ✅ **已验证（2026-09-10 自然故障验收）**：等待中的真实 provider 故障自己出现了——fixer 任务 `874055b8` 的 attempt 1 在 pin `openai-codex/gpt-5.6-sol` 上以 `Error: fetch failed`（transport）失败，链**自动**推进到 tier 2，attempt 2 在 tier 2 上完成并交付完整报告 | 台账：`modelPlan.tiers = [openai-codex/gpt-5.6-sol, deepseek/deepseek-flash]`、**`index: 1`**、`modelAdvances[0] = { at: "2026-09-10T14:53:16.750Z", from: "openai-codex/gpt-5.6-sol", to: "deepseek/deepseek-flash", class: "transport", reason: "transport failure: Error: fetch failed" }`；attempts：`codex → failed(missing_report)`、`deepseek-flash → completed`；推送报告首行即 `[model fallback] transport failure: Error: fetch failed — tier 1 openai-codex/gpt-5.6-sol → tier 2 deepseek/deepseek-flash` |
 
 长构建/长命令不进子会话（`AGENTS.md` 的既有规矩）：Step 4 的探针命令由本 agent 输出、用户执行；其余步骤都是秒级 `npm test`。
 
@@ -584,11 +584,19 @@ message: 上一轮中断原因是 provider 侧网络故障（openai-codex 连续
 | 3 | `a3084c89`（受控注入：显式 `model: opencode-go/glm-5.3` + 档案 `parent`） | provider **挂起**而非报错 → `wall_timeout`（420s） | 报告含 `model=opencode-go/glm-5.3` 与 `## Model chain`（Step 2 已生效）；`advances: null` | 这是 §8.2 白名单的**正向验证**：wall_timeout 不该换模型，链确实没换 |
 
 副产品（已单独修复，不属于本设计）：`run` 白名单误拒 `git log -3`（`runtime/child/exec-policy.ts`）。
-仍未验证：运行期推进的真实触发（需一次真 provider quota/auth/transport 失败）。该场景在本机约每天出现两次，链已武装，等自然验收。
+
+#### A.3.1 同日收官：一次**自然**故障把 Step 4 走完（非注入）
+
+| # | 任务 | 打到了哪个环节 | 台账事实 | 结论 |
+|---|---|---|---|---|
+| 4 | `874055b8`（fixer，删 provider bridge 死管线那笔） | attempt 1 在档案 pin `openai-codex/gpt-5.6-sol` 上撞 `Error: fetch failed`（transport）→ 链**自动**推进一档到 tier 2 | `modelPlan.tiers = [openai-codex/gpt-5.6-sol, deepseek/deepseek-flash]`、**`index: 1`**、`modelAdvances[0] = { at: 2026-09-10T14:53:16.750Z, from: openai-codex/gpt-5.6-sol, to: deepseek/deepseek-flash, class: "transport", reason: "transport failure: Error: fetch failed" }`；attempts：`codex → failed(missing_report)`、`deepseek-flash → completed` | **Step 4 验收通过**：分类正确（transport，没误判成别的类别）→ 只推一档 → tier 2 完整交付；推送报告首行就是 `[model fallback] …` |
+
+**已收官**：本机日常故障率（约每天两次）自己送来了真触发——同日上午探针还在等它，下午它就出现了；不再需要任何人为故障注入。
+上表 #1–#3 是未能触发时的排查记录，保留作日后“链没动”时的对照。
 
 ---
 
-## 附录 B：provider bridge 从未送达孩子 —— 已用守卫收口（2026-09-10）
+## 附录 B：provider bridge 从未送达孩子 —— 已用守卫收口并删除死管线（2026-09-10）
 
 ### B.1 诊断
 
@@ -619,11 +627,21 @@ credential 名、README 写明不能用它转交 credentials）直接冲突，**
 - 测试：`test/model-chain.test.ts` 新增 6 例（pin 被丢、fallback 被丢、父模型被丢含“不再声称继承”、requested 只警告、
   探针抛异常、探针缺席时零过滤）。
 
-### B.3 尚未决定的未来选项
+### B.3 处置决定：(b) 删除死管线（2026-09-10）
 
-- **(a) 真接通（建议形状：只桥形状、不桥凭据）**：把 bridge 拆成两半——只送 `baseUrl`/`api`/`models`/`headers`，
-  `apiKey` 不进任何进程环境，让孩子用自己（同 HOME）的 `auth.json` 解凭据。这比原设计的“整包 JSON 写 env”更符合仓库的凭据原则；
-  需要同时改 `childEnv()`（写 env）与 `childExtensions()`（加载读取端），两道都是硬面，得单独评审。
-- **(b) 删掉整条死管线**：`captureProviderBridge` / `ChildProviderBridge` / `child/provider-bridge.ts` / 三处透传。
-  符合“不留死代码”的取向。目前保留它，是因为 (a) 还活在上面的选项里。
+**(c) 守卫**先落地（B.2），随后在 **(a) 真接通 / (b) 删管线** 之间拍板选 **(b)**，代码已删：
+`runtime/child/provider-bridge.ts` 整文件、`ChildProviderBridge` 类型、`main.ts` 的 `captureProviderBridge` 及其 3 处调用点、
+`task-manager.ts` 的 2 处字段 + 2 处透传、2 处测试引用（共 6 文件，+5/−100）。
+`isChildUsableProvider` 与其注入、`resolveModelPlan` 的 `isChildUsable` 全部保留，`npm test` 396/396 不变——也就是“删掉的只是那句假标签身后的空管线”。
+
+**为何不做 (a)**（当时的方案是“只桥形状、不桥凭据”）：
+
+1. **孩子确实共享真实 HOME**（`childEnv()` 不重定向；只有 `run` 子进程拿 scratch HOME）→ 凭据在 `auth.json` 时，形状桥真能成立；
+2. 但扩展注册的 provider，凭据通常**内联在扩展配置里**（`STATIC_PROVIDER_KEYS` 原本就含 `apiKey`）——只桥形状等于给孩子一个没凭据的 provider，**无用**；要可用就得把 key 送过进程边界，与“凭据不外传”原则冲突；
+3. **今天零消费者**：本机唯一提过 `registerProvider` 的扩展已 `.retired`，连真机验收都做不了；
+4. (c) 守卫已经把最坏形态（派发成功 → 首个请求 401 → 退出码仍为 0）换成派发期响亮降级；
+5. 且存在**用户侧替代**：把该 provider 配进 pi 自己的 config（配置型 provider 本来就对孩子可用、守卫也放行）——**不需要任何代码**。
+
+**什么情况下重新上桌**：只有当“必须以扩展注册 provider 才能工作”（例如 `registerNativeProvider` 那种带函数的注册）且无法迁到 pi config 时；
+那时的设计约束是：**形状可以过边界，凭据不可以**。
 

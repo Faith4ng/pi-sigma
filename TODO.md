@@ -44,11 +44,7 @@
 的实现线，正是本次排查暴露的问题；以下按“能不能现在就开工”分区，别再把整节当“无事可做”读。
 
 可排期（有设计、有判据）：
-- **bwrap 沙箱**（`doc/pi-sigma-run-sandbox-design.md`，估 1–2 天）：是 hardening P0#4“收紧 fixer `run`”的唯一诚实收口
-  （审 npm script 串 / 加 script 白名单已被该文 §1.1 论证为装饰性）。**开工前需拍板 §5 六条开放决策**；
-  验收守门人是 S5（本仓库 `npm test` 在最小 bind 沙箱内跑通，`node_modules/@earendil-works/*` 是符号链接、必须补 ro-bind）。
-- **provider bridge 的 (a)/(b)**（约 0.5 天）：(a) 只桥形状、不桥凭据（`apiKey` 不进进程环境，推荐）/ (b) 删掉整条死管线；
-  诊断与选项见 `doc/pi-sigma-model-fallback-design.md` 附录 B。
+- （**当前为空**：两条都已处置——bwrap 沙箱进下方“暂缓”，provider bridge 选了 (b) 并已删除死管线。）
 
 已决定暂缓（保留设计、写明触发条件，别重新论证一遍）：
 - **bwrap 沙箱**（`doc/pi-sigma-run-sandbox-design.md`，1–2 天）：2026-09-10 拍板**现在不动工**。
@@ -59,13 +55,13 @@
   开工前直接采用这组建议值（它把 §5 六条决策先答了，真开工时按实测调整）：默认断网（`PI_SIGMA_RUN_NETWORK=1` 才放行并标 `sandbox=net-on`）、
   最小 bind、不 bind `/mnt/c`、缺 bwrap 时降级执行并在结果头标 `sandbox=unavailable`（`PI_SIGMA_RUN_SANDBOX=require` 则拒跑）、
   ro-bind 只自动收集 workspace 符号链接、bwrap 放最外层。
+- **provider bridge (a) 真接通**：只有当“必须以扩展注册 provider 才能工作”（例如带函数的 `registerNativeProvider`）
+  且无法迁到 pi config 时才重新上桌；约束是形状可过边界、**凭据不可**。为何今天不做见设计附录 B.3（孩子共享真实 HOME，
+  但扩展 provider 的凭据通常内联在扩展里，只桥形状无用；且用户侧替代 = 把它配进 pi 自己的 config，不需要代码）。
 
-等外部条件（无法人为触发，遇到再验）：
-- **Step 4 模型链运行期推进的真机验收**：等一次真实 provider 快速失败（quota/auth/transport）；判据 = 台账
-  `modelAdvances[0].class`、推送报告首行 `[model fallback]`、`attempts[].model`、`plan.index`；
-  三次探针为何都没触发，见 `doc/pi-sigma-model-fallback-design.md` 附录 A.3。
-- **Exa 主腿一次真机冒烟**：管道已在（`pane-runner.ts:607-608` 把 `EXA_API_KEY`/`TAVILY_API_KEY` 递进孩子，
-  见 `cee45f6`/`0c2307e`），只差一次 librarian 派发观察走的是哪条腿。
+等外部条件（无法人为触发）：**当前为空**——Step 4 已于 2026-09-10 自然验收收官
+（任务 `874055b8`：attempt 1 在 `openai-codex/gpt-5.6-sol` 上 `Error: fetch failed` → `index: 1`、
+`modelAdvances[0].class = "transport"` → attempt 2 在 tier 2 上 completed；证据见设计 §14 与附录 A.3.1）。
 
 上一里程碑（pi 0.85 升级审计 + 孩子会话 cwd 同源化 + 基准自检）已闭环：
 `dc62597` / `b4f2615` + 验收一笔，`npm test` 216/216、`probe:pane` 20/20、真派发路径已复验。
@@ -161,8 +157,11 @@ H3c 模型降级链已落地（Step 1+2，2026-09-10，`npm test` 387/387）：�
 自己捕获（`pane-runner.ts:1692` 的屏幕尾），分类器只扫 `Error:` 前缀行且**报告非空即不分类**；
 风暴被三条挡住：顺位 ≤3、一次推进消耗同一 attempt 预算、revive 永不自动推进。已拍板：三角色都写
 `modelFallbacks: parent`（Q2=yes）；显式 `model` 领链但**不**关闭链（Q3=留），`resume` 覆盖按“重新锚定”
-处理；不加显式第二强模型（Q5=no）。未做：Step 4 真机验收（需“registry 认得、端点不可达”的故障注入，
-见设计 §14）；设计附录 B 的 provider bridge 从未送达孩子（独立缺陷，`PI_SIGMA_PROVIDER_BRIDGE` 只有读端）。
+处理；不加显式第二强模型（Q5=no）。**Step 4 已自然验收（2026-09-10，任务 `874055b8`）**：attempt 1 在 pin `openai-codex/gpt-5.6-sol` 上撞
+`Error: fetch failed` → 链自动推一档（台账 `index: 1`、`modelAdvances[0] = { class: "transport",
+from: codex, to: deepseek/deepseek-flash }`）、attempt 2 在 tier 2 上 completed，推送首行 `[model fallback] …`。
+同批把设计附录 B 的 provider bridge 死管线**删除**（决定 (b)：孩子其实共享真实 HOME，但扩展 provider
+的凭据通常内联在扩展里，只桥形状无用；守卫保留，用户侧替代 = 把 provider 配进 pi 自己的 config；详见设计附录 B.3）。
 **rpc 后端已彻底删除**（pane 是唯一后端）：无 herdr 环境时 subagent 派发直接返回清晰拒绝
 （`subagentDispatchBlocker()`，`runtime/pane-runner.ts`），不再有 headless rpc 自动 fallback；
 `idle_timeout` 失败类别随之移除（旧台账由 `StateStore.load()` 宽容映射/丢弃），
@@ -451,6 +450,10 @@ herdr 会在**孩子还在产出**时插一个 `done`（`npm run probe:blocked` 
   案例已端到端跑过（把 `runtime/agents/` 临时挪走，另起一个全新 `pi` 进程去派发子任务，
   派发结果里确实带上了含具体路径的告警）；**负向**案例由 `/reload` 后多次派发证实（档案正常时
   不产生假告警，且孩子回到 `omen-alpha`）。
+  **librarian 的 exa 主腿**（2026-09-10 真机）：一次真实 librarian 检索返回 2 条结果且**零回退提示**；
+  结合代码事实——`providerOrder` 只可能因缺 key 过滤 tavily、`exa` 永远排第一位，而任一腿失败都会 push 进 `failures`
+  并渲染 `[Pi Sigma: <leg> failed (<category>); served by <leg>]`——所以结论是 exa 自己服务的；
+  当时 `PI_SIGMA_WEB_PROVIDER` 未设（默认 exa）、`EXA_API_KEY` 非空。
 
 ## 备份（已离盘：远端 = 私有 GitHub 仓库）
 
