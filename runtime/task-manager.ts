@@ -16,8 +16,7 @@ import {
 import { CHILD_CONTEXT_SOURCES, createAttemptId, makeChildPrompt, makeChildSessionName, makeContinuationPrompt, makeRevivePrompt, makeSystemSnapshot } from "./child-prompt.ts";
 import { looksLikeProviderQuotaError, classifyProviderFailure, nextModelTier } from "./model-chain.ts";
 import { loadRoleProfile } from "./role-profile.ts";
-import { findSessionFile } from "./pane-runner.ts";
-import { runPaneChild } from "./pane-runner.ts";
+import { findSessionFile, newestSessionFile, PANE_LIVENESS_PHASE, runPaneChild } from "./pane-runner.ts";
 import { reportSuppressed, runGuarded } from "./timer-guard.ts";
 import type {
   AttemptRecord,
@@ -480,7 +479,7 @@ export class TaskManager {
     // Healthy children cost nothing: only a task that already looks silent gets
     // the (cheap, once per tick) look at its own transcript mtime.
     if (now - anchor < thresholdMs) return anchor;
-    const transcript = transcriptActivityMs(task);
+    const transcript = transcriptActivityMs(task, this.options.sessionDir);
     if (transcript !== undefined && transcript > anchor) anchor = transcript;
     return Number.isFinite(anchor) ? anchor : now;
   }
@@ -1349,6 +1348,7 @@ export class TaskManager {
           if (update.blocked || update.blockedCleared) {
             this.observeBlocked(task, update, Date.now());
           }
+          const paneLiveness = update.transient === true && update.phase === PANE_LIVENESS_PHASE;
           if (update.activityAt) {
             const observed = Date.parse(update.activityAt);
             const previous = parseTime(task.lastActivityAt);
@@ -1357,12 +1357,17 @@ export class TaskManager {
             const fresh = Number.isFinite(observed) && (previous === undefined || observed > previous);
             if (fresh) {
               task.lastActivityAt = update.activityAt;
-              // A real signal is the cheapest possible stall cure — but it must
-              // not paint over the phase this very update is about to write.
-              if (task.stalled) this.clearStalled(task, Date.now());
+              // A real signal is the cheapest possible stall cure. Pane
+              // liveness restores the durable pre-stall phase; ordinary updates
+              // (including existing transient ones) write their phase below.
+              if (task.stalled) this.clearStalled(task, Date.now(), { restorePhase: paneLiveness });
             }
           }
-          task.currentPhase = update.detail ? `${update.phase}: ${update.detail}` : update.phase;
+          // Existing transient updates still own their phase semantics (for
+          // example `waiting cleared`). Only the high-frequency pane signal is
+          // activity-only, so it cannot turn the Job Board / persisted ledger
+          // into a footer-counter ticker.
+          if (!paneLiveness) task.currentPhase = update.detail ? `${update.phase}: ${update.detail}` : update.phase;
           const now = Date.now();
           task.updatedAt = new Date(now).toISOString();
           if (!update.transient || now - lastTransientPersistAt >= 10_000) {
@@ -1805,21 +1810,34 @@ function parseTime(value: string | undefined): number | undefined {
 }
 
 /**
- * mtime of the child's own transcript. A pi that keeps writing its session file
- * is alive even when herdr's status level has not changed (a long tool run
- * stays `working` the whole time), so this counts as an activity signal. A
- * missing or unreadable transcript is never evidence of life.
+ * Newest mtime among every plausible transcript for the current attempt. The
+ * attempt path wins conceptually over task.childSessionPath, which may still be
+ * a previous round's ghost after resume/retry; header lookup and then the newest
+ * same-session file are fallbacks for a path pi created after `onStarted`.
+ *
+ * This rescue cannot help a thinking-only model turn because pi appends the
+ * complete JSONL message only after that turn settles. Pane-footer liveness in
+ * `pane-runner.ts` is therefore required alongside it.
  */
-function transcriptActivityMs(task: TaskRecord): number | undefined {
-  for (const path of [task.attempts.at(-1)?.sessionPath, task.childSessionPath]) {
+export function transcriptActivityMs(task: TaskRecord, sessionDir?: string): number | undefined {
+  const attempt = task.attempts.at(-1);
+  const candidates = [
+    attempt?.sessionPath,
+    sessionDir && attempt?.sessionId ? findSessionFile(sessionDir, attempt.sessionId) : undefined,
+    task.childSessionPath,
+    sessionDir && attempt?.sessionId ? newestSessionFile(sessionDir, attempt.sessionId) : undefined,
+  ];
+  let newest: number | undefined;
+  for (const path of new Set(candidates)) {
     if (!path) continue;
     try {
-      return statSync(path).mtimeMs;
+      const mtime = statSync(path).mtimeMs;
+      if (newest === undefined || mtime > newest) newest = mtime;
     } catch {
-      // Try the next candidate.
+      // Missing/unreadable candidates are no evidence; inspect every fallback.
     }
   }
-  return undefined;
+  return newest;
 }
 
 /** F1: is a *live* child currently degraded? Never reads as true for a settled task. */

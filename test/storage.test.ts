@@ -29,6 +29,24 @@ function ledgerTask(root: string, taskId: string, attempts: Array<Record<string,
   };
 }
 
+test("Phase 1 keeps ledger version 1 and loads records with no liveness fields", () => {
+  assert.equal(SIGMA_VERSION, 1, "pane liveness is runtime-only and needs no schema bump");
+  const root = tempDir("pi-sigma-storage-phase1-compat-");
+  const store = new StateStore(root);
+  mkdirSync(store.dir, { recursive: true });
+  const task = ledgerTask(root, "pre-pane-liveness", [
+    { attemptId: "a1", sessionId: "s1", status: "failed", retryable: false },
+  ]);
+  // This is an old-shaped record: no pane signature/timestamp field exists or
+  // is required on TaskRecord, and the loader must preserve it as-is.
+  writeFileSync(store.path, JSON.stringify({ version: 1, tasks: { [task.taskId]: task } }, null, 2), "utf8");
+
+  const loaded = store.load();
+  assert.equal(loaded.version, 1);
+  assert.equal(loaded.tasks[task.taskId]?.taskTitle, "legacy");
+  assert.equal(Object.hasOwn(loaded.tasks[task.taskId]!, "paneLivenessSignature"), false);
+});
+
 test("a legacy idle_timeout failure kind is mapped to wall_timeout on load", () => {
   const root = tempDir("pi-sigma-storage-legacy-");
   const store = new StateStore(root);

@@ -25,6 +25,10 @@ import {
   herdrStateCandidates,
   herdrStateIntegration,
   lastSettledReport,
+  paneLivenessAfterMs,
+  paneLivenessEvidence,
+  paneLivenessSignature,
+  PANE_LIVENESS_PHASE,
   paneRunTarget,
   releaseTranscriptOwner,
   requestDeadChildTabSweep,
@@ -57,6 +61,55 @@ function withHermeticHerdr<T>(fn: () => T): T {
     }
   }
 }
+
+test("pane footer liveness keeps only token counters", () => {
+  const first = "⠋ 45s  ↑153k ↓43k R4.5M CH99.6% 12.5%/1.0M (auto) model-name";
+  const sameCounters = "⠹ 91s  ↑153k   ↓43k R5.2M CH99.8% 15.0%/1.0M (auto) another-model";
+  const movedCounters = "⠸ 92s  ↑153k ↓47k R5.2M CH99.8% 15.0%/1.0M (auto) another-model";
+
+  assert.equal(paneLivenessSignature(first), "↑153k↓43k", "a real-shaped footer is recognized");
+  assert.equal(paneLivenessSignature("⠋ 45s model-name (auto)"), undefined, "no counter footer is no evidence");
+  assert.equal(
+    paneLivenessSignature(first),
+    paneLivenessSignature(sameCounters),
+    "clock, spinner, spacing, and suffix changes cannot fake liveness",
+  );
+  assert.notEqual(paneLivenessSignature(first), paneLivenessSignature(movedCounters), "counter motion is activity");
+});
+
+test("pane footer liveness needs motion between two samples, not just a footer", () => {
+  const first = paneLivenessSignature("⠋ 45s  ↑153k ↓43k (auto)");
+  const moved = paneLivenessSignature("⠋ 47s  ↑153k ↓47k (auto)");
+
+  // The first observation is a baseline: a wedged request still shows a counter
+  // block, so "a footer exists" must never cure a stall.
+  assert.deepEqual(paneLivenessEvidence(undefined, first), { signature: first, evidence: false });
+  assert.equal(paneLivenessEvidence(first, first).evidence, false, "an unchanged footer is not activity");
+  assert.equal(paneLivenessEvidence(first, moved).evidence, true, "counter motion is activity");
+  assert.equal(paneLivenessEvidence(moved, moved).evidence, false);
+
+  // A sample that matches nothing is "no evidence", and must not drop the
+  // baseline either: otherwise the next read would fake a first-ever motion.
+  const blank = paneLivenessEvidence(first, undefined);
+  assert.deepEqual(blank, { signature: first, evidence: false });
+  assert.equal(paneLivenessEvidence(blank.signature, moved).evidence, true, "a render gap cannot reset the baseline");
+  assert.deepEqual(paneLivenessEvidence(undefined, undefined), { signature: undefined, evidence: false });
+});
+
+test("the pane liveness phase is one shared constant, not a stringly-typed contract", () => {
+  // TaskManager recognises this exact phase to keep the signal activity-only, and
+  // the probe uses it to attribute a cure: renaming it must be one edit.
+  assert.equal(PANE_LIVENESS_PHASE, "child is producing output");
+});
+
+test("pane footer liveness delay defaults, disables at zero, and rejects junk", () => {
+  assert.equal(paneLivenessAfterMs({}), 45_000);
+  assert.equal(paneLivenessAfterMs({ PI_SIGMA_PANE_LIVENESS_AFTER_MS: "0" }), 0);
+  assert.equal(paneLivenessAfterMs({ PI_SIGMA_PANE_LIVENESS_AFTER_MS: "1234.9" }), 1_234);
+  for (const value of ["", "soon", "-1", "NaN", "Infinity"]) {
+    assert.equal(paneLivenessAfterMs({ PI_SIGMA_PANE_LIVENESS_AFTER_MS: value }), 45_000, value);
+  }
+});
 
 test("a final assistant text message is the report", () => {
   assert.equal(lastSettledReport([user("do it"), assistant(text("## Report\n\nall good"))]), "## Report\n\nall good");

@@ -215,6 +215,7 @@ supervisor 是终止信号——那等于"你刚答完话，任务就被判死"�
 | `PI_SIGMA_STALLED_TICK_MS` | `5000` | stalled 巡检节拍 |
 | `PI_SIGMA_STALLED_PUSH` | 开 | `=0` 完全关闭 stalled 推送（标记仍留在板上） |
 | `PI_SIGMA_STALLED_PUSH_LIMIT` | `2` | 同一次 silence 最多推送几次 |
+| `PI_SIGMA_PANE_LIVENESS_AFTER_MS` | `45000` | 静默多久后开始读子会话 pane footer 的 `↑/↓` token 计数作为活动证据（实测：一个 `max` thinking 回合能让 herdr 状态与转录 mtime 同时静止 196s～462s，footer 是唯一还在动的信号）。`0` = 关闭该探针，退回纯电平判据。只认两次采样之间的**计数变化**，且刻意排除时钟与 spinner：静止的 footer 不算活动，转着的 spinner 也不算 |
 | `PI_SIGMA_TAB_TTL_MS` | `300000` | 孩子结束后其 tab 的保留时长 |
 | `PI_SIGMA_REUSE_WINDOW_MINUTES` | `120` | 重复派发抑制窗口（同任务不静默重跑） |
 | `PI_SIGMA_REUSE_MAX_PER_ROLE` | `2` | 窗口内同角色可保留的任务数 |

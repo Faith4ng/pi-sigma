@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tempDir, test } from "./temp-dir.ts";
 import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
@@ -13,8 +13,10 @@ import {
   stalledPhase,
   stalledThresholdMs,
   stalledThresholdMsFor,
+  transcriptActivityMs,
 } from "../runtime/task-manager.ts";
 import { TASK_STATUSES } from "../runtime/types.ts";
+import { PANE_LIVENESS_PHASE } from "../runtime/pane-runner.ts";
 import type {
   ChildRunOptions,
   ChildRunResult,
@@ -375,6 +377,35 @@ test("a heartbeat that repeats the previous activity timestamp does not un-stall
   }
 });
 
+test("a transient pane-liveness event cures a stall without replacing the durable phase", async () => {
+  const harness = createHarness();
+  try {
+    const spawned = harness.manager.spawn(request(harness, "pane counters are activity"), {});
+    const child = await harness.entered();
+    const task = harness.manager.get(spawned.task.taskId)!;
+    const activityAt = Date.now();
+    harness.progress(child, "child is working", activityAt);
+    harness.manager.refreshStalled(activityAt + 240_000);
+    assert.equal(task.stalled, true);
+
+    const livenessAt = activityAt + 300_000;
+    child.onProgress?.({
+      phase: PANE_LIVENESS_PHASE,
+      detail: "↑153k↓47k",
+      activityAt: new Date(livenessAt).toISOString(),
+      transient: true,
+    });
+    assert.equal(task.lastActivityAt, new Date(livenessAt).toISOString());
+    assert.equal(task.stalled, false, "fresh transient activity clears the raised marker immediately");
+    assert.equal(task.currentPhase, "child is working", "footer counters never replace the durable board phase");
+    harness.manager.refreshStalled(livenessAt + 10_000);
+    assert.equal(task.stalled, false, "the refreshed anchor survives an explicit supervision tick");
+  } finally {
+    harness.finishChild();
+    cleanup(harness);
+  }
+});
+
 test("a proven-dead child never raises the stalled marker (liveness gate)", async () => {
   const verdicts: string[] = [];
   const harness = createHarness({
@@ -599,6 +630,38 @@ test("a transcript that keeps growing counts as activity even with no progress e
     assert.equal(task.stalled, false, "transcript growth is activity");
     assert.equal(task.currentPhase, "child is working");
     assert.equal(isStalled(task), false);
+  } finally {
+    harness.finishChild();
+    cleanup(harness);
+  }
+});
+
+test("transcript activity takes the maximum mtime across every candidate", async () => {
+  const harness = createHarness();
+  try {
+    const spawned = harness.manager.spawn(request(harness, "newest transcript candidate"), {});
+    await harness.entered();
+    const task = harness.manager.get(spawned.task.taskId)!;
+    const sessionId = task.attempts.at(-1)!.sessionId;
+    const oldPath = join(harness.sessionDir, `${sessionId.slice(0, 8)}-a-old.jsonl`);
+    const newPath = join(harness.sessionDir, `${sessionId.slice(0, 8)}-b-new.jsonl`);
+    const header = `${JSON.stringify({ type: "session", id: sessionId })}\n`;
+    writeFileSync(oldPath, header, "utf8");
+    writeFileSync(newPath, header, "utf8");
+    const oldMtime = new Date(Date.now() - 120_000);
+    const newMtime = new Date(Date.now() - 10_000);
+    utimesSync(oldPath, oldMtime, oldMtime);
+    utimesSync(newPath, newMtime, newMtime);
+    // Both recorded paths are the previous/first file. The directory fallback
+    // must still discover the newer transcript produced by the latest round.
+    task.attempts.at(-1)!.sessionPath = oldPath;
+    task.childSessionPath = oldPath;
+
+    assert.equal(
+      transcriptActivityMs(task, harness.sessionDir),
+      statSync(newPath).mtimeMs,
+      "the first existing stale path must not win over the newest same-session file",
+    );
   } finally {
     harness.finishChild();
     cleanup(harness);

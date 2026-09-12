@@ -8,9 +8,9 @@
  * does so against a fake runner that hangs on command and a caller that hands
  * `refreshStalled()` synthetic timestamps. That cannot answer the question H2
  * actually has — what does a silence verdict look like when the thing being
- * watched is a real pi TUI in a real herdr tab that is mid-turn and perfectly
- * healthy? `probe:pane`'s 20/20 does not look at `stalled` at all, so today the
- * feature is only proven green in a fake.
+ * watched is a real pi TUI in a real herdr tab whose process is deliberately
+ * frozen? `probe:pane`'s checks do not look at `stalled` at all, so this keeps
+ * the report-only raise/cure path proven against a real child.
  *
  * So this script drives the *production* path end to end:
  *   `TaskManager` + `runPaneChild` → real child tab,
@@ -19,13 +19,13 @@
  *   verdict is reachable in 20s instead of the production 180s.
  *
  * Checks:
- *   1  raises  — a live, working child gets `stalled === true` on the board,
- *                with `stalledForSeconds` past the injected budget.
+ *   1  raises  — SIGSTOP freezes pane/footer/transcript together, then the real
+ *                board gets `stalled === true` within the injected budget.
  *   1b raises  — the verdict came from the supervision tick alone: this file
  *                never calls `refreshStalled()` itself (an anti-cheat guard on
  *                the probe, not on the runtime).
- *   2  cures   — one genuine activity signal from the child clears the marker
- *                and the phase stops saying `stalled: …`.
+ *   2  cures   — SIGCONT lets a genuine child signal clear the marker within a
+ *                pane supervision tick, and the phase loses `stalled: …`.
  *   3  acts on nothing — still `running`, same pid, abort signal never fired,
  *                the child's pane still alive, no extra prompt injected.
  *   4  (observation only, §15 3e) — does the transcript the record points at
@@ -49,7 +49,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { closeTabViaCli, detectContext, Herdr } from "../runtime/herdr.ts";
 import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
-import { paneBackendAvailable, paneChildTabExists, runPaneChild } from "../runtime/pane-runner.ts";
+import { paneBackendAvailable, paneChildTabExists, PANE_LIVENESS_PHASE, runPaneChild } from "../runtime/pane-runner.ts";
 import { StateStore } from "../runtime/storage.ts";
 import { releaseTabClaim } from "../runtime/tab-claims.ts";
 import { DEFAULT_STALLED_THRESHOLD_MS, TaskManager } from "../runtime/task-manager.ts";
@@ -78,9 +78,10 @@ export const TICK_MS = 500;
 
 /**
  * What the child is asked to do: one long, quiet, perfectly normal turn. No
- * tools, so nothing writes to its transcript while it streams — which is
- * precisely the shape that makes a healthy child look silent, and precisely the
- * case the mtime rescue is supposed to survive. Deliberately free of shell
+ * tools, so pi does not append its transcript message while it streams (now a
+ * measured fact, not a hypothesis). Its changing footer counters establish a
+ * healthy baseline before this fixture deliberately freezes all signals.
+ * Deliberately free of shell
  * metacharacters: the pane's shell is a real shell and the task text is typed
  * into it.
  *
@@ -133,9 +134,11 @@ export function isOwnChildTab(
 export function cureMechanism(
   lastActivityBefore: string | undefined,
   lastActivityAfter: string | undefined,
-): "progress event (fresh activityAt)" | "transcript mtime rescue (no new progress event)" {
-  return lastActivityBefore === lastActivityAfter
-    ? "transcript mtime rescue (no new progress event)"
+  phasesAfter: readonly string[] = [],
+): "pane liveness (footer counter)" | "progress event (fresh activityAt)" | "transcript mtime rescue (no new progress event)" {
+  if (lastActivityBefore === lastActivityAfter) return "transcript mtime rescue (no new progress event)";
+  return phasesAfter.some((phase) => phase.startsWith(PANE_LIVENESS_PHASE))
+    ? "pane liveness (footer counter)"
     : "progress event (fresh activityAt)";
 }
 
@@ -237,6 +240,10 @@ function transcriptFacts(sessionDir: string, sessionId: string, recordedPath: st
 
 async function main(): Promise<void> {
   process.env.PI_SIGMA_CLI_ENTRY ??= realpathSync(execFileSync("which", ["pi"], { encoding: "utf8" }).trim());
+  // The acceptance budget is 15-25s, below production's 45s no-cost window.
+  // Sample sooner here so we can witness one moving footer before SIGSTOP and
+  // then time a true all-signals freeze against the unchanged injected budget.
+  process.env.PI_SIGMA_PANE_LIVENESS_AFTER_MS = "1000";
 
   const budgetMs = stalledBudgetMs();
   const budgetSeconds = Math.round(budgetMs / 1000);
@@ -286,7 +293,7 @@ async function main(): Promise<void> {
     // P1 liveness gate (same wiring as `runtime/main.ts`): a *pane* child is
     // alive while its own tab exists. The probe spawns a real child tab and
     // waits for it before any verdict, so this can only ever confirm "alive"
-    // for the watched child — the 7 checks' semantics are unchanged; a herdr
+    // for the watched child; a herdr
     // that cannot tell returns `undefined` and the pure time judgment stands.
     isChildAlive: (task) => paneChildTabExists(task.role, task.taskId),
     onActivityStalled: (task, info) => {
@@ -362,30 +369,23 @@ async function main(): Promise<void> {
     }
   }, 100);
 
-  // ── 1. 标起来 ──────────────────────────────────────────────────────────────
-  const raised = await waitFor(() => task.stalled === true, budgetMs + 150_000, "stalled marker raised by the tick");
-  const boardEntry = manager.board().active.find((entry) => entry.taskId === taskId);
-  const silenceSeconds = Math.round((Date.now() - Date.parse(task.lastActivityAt ?? task.createdAt)) / 1000);
-  const earlySettle = task.status === "running"
-    ? ""
-    : ` — the child already settled (status=${task.status}) before the window elapsed, so no long quiet turn existed to observe; that is a fixture problem, not a supervision one (last transition: ${transitions[transitions.length - 1] ?? "none"})`;
-  check(
-    "1 real child is marked stalled while it is working normally",
-    Boolean(raised.ok
-      && boardEntry
-      && boardEntry.stalled === true
-      && (boardEntry.stalledForSeconds ?? 0) >= budgetSeconds
-      && boardEntry.status === "running"
-      && /^stalled:/.test(boardEntry.phase ?? "")
-      && stallReports.length === 1),
-    (boardEntry
-      ? `stalled=${boardEntry.stalled} for=${boardEntry.stalledForSeconds}s budget=${boardEntry.stalledAfterSeconds}s phase=${JSON.stringify(boardEntry.phase)} status=${boardEntry.status} reports=${stallReports.length} silence=${silenceSeconds}s ${raised.detail}`
-      : `no board entry (${raised.detail})`) + earlySettle,
+  // Establish a moving footer before freezing. This proves the fixture reached
+  // the streaming turn and gives the runtime a baseline signature to compare
+  // after SIGCONT; it also puts the activity anchor immediately before SIGSTOP.
+  const footerMoving = await waitFor(
+    () => progressEvents.filter((event) => event.phase.startsWith(PANE_LIVENESS_PHASE)).length >= 2,
+    30_000,
+    "moving pane footer observed",
   );
+  check("0c child reached a streaming turn with moving footer counters", footerMoving.ok, footerMoving.detail);
 
-  // Snapshot the child *as the verdict lands*: everything check 3 asserts later
-  // is compared against this moment, not against a remembered idea.
-  const atStall: {
+  // ── 1. 标起来：freeze every measured signal together ───────────────────────
+  const stoppedPid = task.pid;
+  if (!stoppedPid) throw new Error("cannot inject SIGSTOP without the child pid");
+  let stopped = false;
+  let stoppedAt = 0;
+  let cureEventStart = 0;
+  let atStall!: {
     pid: number | undefined;
     status: string;
     phase: string | undefined;
@@ -394,57 +394,92 @@ async function main(): Promise<void> {
     paneLive: boolean;
     agentStatus: string;
     transcript: ReturnType<typeof transcriptFacts>;
-  } = {
-    pid: task.pid,
-    status: task.status,
-    phase: task.currentPhase,
-    lastActivityAt: task.lastActivityAt,
-    aborted: controller?.signal.aborted ?? null,
-    paneLive: paneId ? herdr.isPaneLive(paneId) : false,
-    agentStatus: herdr.listAgents().find((agent) => agent.tab_id === ownTab?.tab_id)?.agent_status ?? "none",
-    transcript: transcriptFacts(sessionDir, sessionId, task.childSessionPath),
   };
-  log(`at verdict: pid=${atStall.pid} status=${atStall.status} pane=${paneId} herdr=${atStall.agentStatus} aborted=${atStall.aborted}`);
-  log(`at verdict: transcript=${atStall.transcript.recorded} exists=${atStall.transcript.exists} size=${atStall.transcript.recordedSize}B mtime=${atStall.transcript.recordedAgeSeconds}s ago users=${atStall.transcript.userMessages}`);
-
-  // ── 1b. the verdict is not our own doing ───────────────────────────────────
-  const needle = ["manager", ".", "refresh", "Stalled", "("].join("");
-  const selfSource = readFileSync(new URL(import.meta.url), "utf8");
-  const manualVerdicts = selfSource.split("\n").filter((line) => line.includes(needle) && !line.includes("needle")).length;
-  check(
-    "1b the verdict came from the supervision tick alone",
-    manualVerdicts === 0 && stallReports.length === 1,
-    `manual ${needle} calls in this file=${manualVerdicts}, tick interval=${TICK_MS}ms, one report per episode=${stallReports.length === 1}`,
-  );
-
-  // ── 2. 落下去 ──────────────────────────────────────────────────────────────
-  let deliveryDetail = "not sent";
-  let cured = { ok: false, detail: "no cure attempted" };
-  let mechanism = "n/a";
   try {
-    const sentWhen = Date.now();
-    const delivery = await manager.sendMessage(taskId, FOLLOW_UP_CONTINUE);
-    deliveryDetail = delivery.ackedAt
-      ? `acked after ${((delivery.ackedAt ? Date.parse(delivery.ackedAt) : sentWhen) - sentWhen) / 1000}s (queued=${delivery.queued})`
-      : `NOT ACKED: ${delivery.warning ?? delivery.error ?? "no ack"}`;
-    // The child's answer to the follow-up is a real signal: either a fresh
-    // `activityAt` on a herdr level change, or the transcript mtime the rescue
-    // reads. Both are the child's own doing, not ours.
-    cured = await waitFor(() => task.stalled === false, 40_000, "stalled cleared by new activity");
-    mechanism = cureMechanism(atStall.lastActivityAt, task.lastActivityAt);
-  } catch (error: any) {
-    deliveryDetail = `sendMessage threw: ${error?.message ?? error}`;
+    process.kill(stoppedPid, "SIGSTOP");
+    stopped = true;
+    stoppedAt = Date.now();
+    log(`injected SIGSTOP into child pid ${stoppedPid}`);
+
+    const raised = await waitFor(
+      () => task.stalled === true,
+      budgetMs + 2 * TICK_MS + 1_000,
+      "stalled marker raised by the tick after SIGSTOP",
+    );
+    const boardEntry = manager.board().active.find((entry) => entry.taskId === taskId);
+    const silenceSeconds = Math.round((Date.now() - Date.parse(task.lastActivityAt ?? task.createdAt)) / 1000);
+    const raiseElapsedMs = Date.now() - stoppedAt;
+    const earlySettle = task.status === "running"
+      ? ""
+      : ` — the frozen child settled unexpectedly (status=${task.status}; last transition: ${transitions[transitions.length - 1] ?? "none"})`;
+    check(
+      "1 a real SIGSTOP-frozen child is marked stalled within the injected budget",
+      Boolean(raised.ok
+        && raiseElapsedMs <= budgetMs + 2 * TICK_MS + 1_000
+        && boardEntry
+        && boardEntry.stalled === true
+        && (boardEntry.stalledForSeconds ?? 0) >= budgetSeconds
+        && boardEntry.status === "running"
+        && /^stalled:/.test(boardEntry.phase ?? "")
+        && stallReports.length === 1),
+      (boardEntry
+        ? `stalled=${boardEntry.stalled} for=${boardEntry.stalledForSeconds}s budget=${boardEntry.stalledAfterSeconds}s phase=${JSON.stringify(boardEntry.phase)} status=${boardEntry.status} reports=${stallReports.length} silence=${silenceSeconds}s SIGSTOP-to-raise=${raiseElapsedMs}ms ${raised.detail}`
+        : `no board entry (${raised.detail})`) + earlySettle,
+    );
+
+    // Snapshot the child *as the verdict lands*: everything check 3 asserts later
+    // is compared against this moment, not against a remembered idea.
+    atStall = {
+      pid: task.pid,
+      status: task.status,
+      phase: task.currentPhase,
+      lastActivityAt: task.lastActivityAt,
+      aborted: controller?.signal.aborted ?? null,
+      paneLive: paneId ? herdr.isPaneLive(paneId) : false,
+      agentStatus: herdr.listAgents().find((agent) => agent.tab_id === ownTab?.tab_id)?.agent_status ?? "none",
+      transcript: transcriptFacts(sessionDir, sessionId, task.childSessionPath),
+    };
+    log(`at verdict: pid=${atStall.pid} status=${atStall.status} pane=${paneId} herdr=${atStall.agentStatus} aborted=${atStall.aborted}`);
+    log(`at verdict: transcript=${atStall.transcript.recorded} exists=${atStall.transcript.exists} size=${atStall.transcript.recordedSize}B mtime=${atStall.transcript.recordedAgeSeconds}s ago users=${atStall.transcript.userMessages}`);
+
+    // ── 1b. the verdict is not our own doing ─────────────────────────────────
+    const needle = ["manager", ".", "refresh", "Stalled", "("].join("");
+    const selfSource = readFileSync(new URL(import.meta.url), "utf8");
+    const manualVerdicts = selfSource.split("\n").filter((line) => line.includes(needle) && !line.includes("needle")).length;
+    check(
+      "1b the SIGSTOP verdict came from the supervision tick alone",
+      manualVerdicts === 0 && stopped && stallReports.length === 1,
+      `SIGSTOP active=${stopped}, manual ${needle} calls in this file=${manualVerdicts}, tick interval=${TICK_MS}ms, one report per episode=${stallReports.length === 1}`,
+    );
+    cureEventStart = progressEvents.length;
+  } finally {
+    // Hard safety invariant: no exception, failed assertion, herdr wobble, or
+    // missing board row may strand a stopped child in the user's tab.
+    if (stopped) {
+      try {
+        process.kill(stoppedPid, "SIGCONT");
+        log(`released SIGSTOP with SIGCONT for child pid ${stoppedPid}`);
+      } catch (error: any) {
+        log(`SIGCONT safety release failed for pid ${stoppedPid}: ${error?.message ?? error}`);
+      }
+      stopped = false;
+    }
   }
+
+  // ── 2. 落下去：resume the same turn, inject no prompt ──────────────────────
+  const cured = await waitFor(() => task.stalled === false, 2_500, "stalled cleared within one pane tick after SIGCONT");
+  const phasesAfterContinue = progressEvents.slice(cureEventStart).map((event) => event.phase);
+  const mechanism = cureMechanism(atStall.lastActivityAt, task.lastActivityAt, phasesAfterContinue);
   const phaseAfterCure = task.currentPhase ?? "";
   const boardAfterCure = manager.board().active.find((entry) => entry.taskId === taskId);
   check(
-    "2 one real activity signal clears it and the phase is not stalled residue",
+    "2 SIGCONT activity clears it within one tick without stalled phase residue",
     Boolean(cured.ok
       && task.stalled === false
       && task.status === "running"
       && !/^stalled:/.test(phaseAfterCure)
       && (boardAfterCure === undefined || boardAfterCure.stalled === false)),
-    `${cured.detail}; cure via ${mechanism}; phase=${JSON.stringify(phaseAfterCure)} lastActivityAt=${task.lastActivityAt ?? "none"} follow-up=${deliveryDetail}`,
+    `${cured.detail}; cure via ${mechanism}; phase=${JSON.stringify(phaseAfterCure)} lastActivityAt=${task.lastActivityAt ?? "none"}; post-SIGCONT phases=${phasesAfterContinue.join(" -> ") || "none"}`,
   );
   const afterCure = transcriptFacts(sessionDir, sessionId, task.childSessionPath);
   log(`after cure: transcript users=${atStall.transcript.userMessages} -> ${afterCure.userMessages}; mtime=${afterCure.recordedAgeSeconds}s ago`);
@@ -454,10 +489,9 @@ async function main(): Promise<void> {
   const neverAborted = atStall.aborted === false && (controller?.signal.aborted ?? true) === false;
   const stillLivePane = paneId ? herdr.isPaneLive(paneId) : false;
   const ownTabStillThere = Boolean(ownTab && herdr.listTabs().some((tab) => tab.tab_id === ownTab.tab_id));
-  // The transcript is the child's own log: the only user message that may appear
-  // between the verdict and now is the one follow-up this probe sent on purpose.
+  // Cure injects no prompt: SIGCONT resumes the exact same model turn.
   const promptDelta = afterCure.userMessages - atStall.transcript.userMessages;
-  const extraPrompts = promptDelta - 1;
+  const extraPrompts = promptDelta;
   check(
     "3 nothing acted: running, same pid, abort never fired, child still alive",
     Boolean(untouchedPid
@@ -474,7 +508,7 @@ async function main(): Promise<void> {
       `pid ${atStall.pid}->${task.pid} unchanged=${untouchedPid} alive=${pidAlive(task.pid)}`,
       `abort fired=${controller?.signal.aborted ?? "no controller"}`,
       `pane ${paneId ?? "?"} live=${stillLivePane} tab there=${ownTabStillThere} herdr=${atStall.agentStatus}`,
-      `transcript user messages +${promptDelta} (the one follow-up we sent), extra=${extraPrompts}`,
+      `transcript user messages +${promptDelta} (none sent for cure), extra=${extraPrompts}`,
       `error=${task.error ?? "none"}`,
     ].join(" "),
   );

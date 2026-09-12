@@ -70,6 +70,58 @@ function waitFor(predicate: () => boolean, timeoutMs: number, intervalMs = 1_000
 }
 const POLL_MS = 1_500;
 const INTERRUPT_SETTLE_MS = 15_000;
+export const DEFAULT_PANE_LIVENESS_AFTER_MS = 45_000;
+
+/**
+ * The phase a pane-liveness sample is reported under. Load-bearing, not copy:
+ * `TaskManager` recognises it to keep the signal activity-only (a footer ticker
+ * must not become the Job Board phase), and `probe:stalled` uses it to attribute
+ * a cure. One definition here, imported everywhere.
+ */
+export const PANE_LIVENESS_PHASE = "child is producing output";
+
+/**
+ * Delay before the supervisor samples the pane footer for output-token motion.
+ * `0` disables the probe completely; invalid values retain the safe default.
+ */
+export function paneLivenessAfterMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.PI_SIGMA_PANE_LIVENESS_AFTER_MS?.trim();
+  if (raw === undefined || raw === "") return DEFAULT_PANE_LIVENESS_AFTER_MS;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : DEFAULT_PANE_LIVENESS_AFTER_MS;
+}
+
+/**
+ * Extract only pi's input/output token counters from the pane footer. Elapsed
+ * time and spinner glyphs are deliberately excluded: animation is not proof
+ * that a provider request is making progress. The last match wins because the
+ * footer is below any transcript text that happens to quote a counter pair.
+ */
+export function paneLivenessSignature(screen: string): string | undefined {
+  const counter = /↑\s*([0-9]+(?:\.[0-9]+)?(?:[kKmMgGtT])?)\s+↓\s*([0-9]+(?:\.[0-9]+)?(?:[kKmMgGtT])?)/gu;
+  let signature: string | undefined;
+  for (const match of screen.matchAll(counter)) signature = `↑${match[1]}↓${match[2]}`;
+  return signature;
+}
+
+/**
+ * Compare two footer samples.
+ *
+ * The first observation establishes a baseline and is deliberately NOT evidence:
+ * a child wedged mid-request still shows a counter block, so "a footer exists"
+ * must never cure a stall. Only motion *between* two observations proves the
+ * child is still producing output. A sample that matches nothing keeps the prior
+ * baseline (no evidence, no reset) so a transient render gap cannot manufacture
+ * a fake "first move" on the next read.
+ */
+export function paneLivenessEvidence(
+  previous: string | undefined,
+  current: string | undefined,
+): { signature: string | undefined; evidence: boolean } {
+  if (current === undefined) return { signature: previous, evidence: false };
+  if (previous === undefined) return { signature: current, evidence: false };
+  return { signature: current, evidence: current !== previous };
+}
 /** Finished panes stay this long so `/live` can jump back into them (decision 2). */
 /** How long a finished child tab stays before it is reclaimed. Transcript
  * survives regardless, so `/live` can always reopen the view. */
@@ -213,7 +265,7 @@ interface TranscriptEntry {
 }
 
 /** The most recently modified transcript carrying this session id. */
-function newestSessionFile(sessionDir: string, sessionId: string): string | undefined {
+export function newestSessionFile(sessionDir: string, sessionId: string): string | undefined {
   let best: { path: string; mtime: number } | undefined;
   let names: string[];
   try {
@@ -1323,8 +1375,11 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   }
   options.onStarted?.(pid, sessionPath);
 
+  let lastProgressAt = Date.now();
   const progress = (phase: string, detail?: string, transient = false, extra?: Partial<ProgressUpdate>) => {
-    options.onProgress?.({ phase, detail, activityAt: new Date().toISOString(), transient, ...extra });
+    const activityAt = new Date().toISOString();
+    lastProgressAt = Date.parse(activityAt);
+    options.onProgress?.({ phase, detail, activityAt, transient, ...extra });
   };
   progress("child ready in pane", `${paneLaunchMode() === "run" ? `pane ${paneId}` : agentName} · ${tabId}`, true);
   // Not transient: this is the line that says whether herdr's inferred `idle`
@@ -1557,6 +1612,8 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   // V13: the mid-run-`done` grace window, one per run. Display-only metadata: it
   // never adds a status or a failure kind, and `idle` keeps its old meaning.
   const doneWindow = createDoneWindow(doneGraceMs());
+  let lastPaneLivenessSignature: string | undefined;
+  let paneLivenessReadFailureNoted = false;
 
   const settledTranscript = (): string | null => {
     sessionPath = sessionPath && existsSync(sessionPath) ? sessionPath : findSessionFile(options.sessionDir, options.sessionId) ?? sessionPath;
@@ -1592,6 +1649,27 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
     if (statusName !== lastSeenStatus) {
       lastSeenStatus = statusName;
       progress(`child ${statusName}`, statusName === "blocked" ? blockedDetail ?? undefined : undefined);
+    }
+
+    const livenessAfterMs = paneLivenessAfterMs();
+    if (livenessAfterMs > 0 && Date.now() - lastProgressAt >= livenessAfterMs) {
+      try {
+        const sample = paneLivenessEvidence(lastPaneLivenessSignature, paneLivenessSignature(herdr.readPane(paneId!, 8, "recent-unwrapped")));
+        paneLivenessReadFailureNoted = false;
+        lastPaneLivenessSignature = sample.signature;
+        // Only counter *motion* is positive evidence (see paneLivenessEvidence);
+        // its transient update refreshes lastActivityAt without replacing the
+        // durable board phase.
+        if (sample.evidence) progress(PANE_LIVENESS_PHASE, sample.signature, true);
+      } catch (error: any) {
+        // Screen evidence is an optional rescue. A herdr wobble or a pane that
+        // disappears between the liveness check and read must never terminate
+        // the supervision loop; note only once per failure episode.
+        if (!paneLivenessReadFailureNoted) {
+          note(`pane liveness read failed: ${error?.message ?? error}`);
+          paneLivenessReadFailureNoted = true;
+        }
+      }
     }
 
     if (statusName === "idle" || statusName === "done") {

@@ -61,8 +61,8 @@ test("everything the probe types at a child is free of shell syntax", () => {
   assert.deepEqual(shellSyntaxIn(FOLLOW_UP_STOP), []);
   // Positive control: the guard is not vacuous — it does catch a real command.
   assert.ok(shellSyntaxIn("sleep 90 & echo hi > /tmp/x | cat; ls").length >= 4);
-  // And the brief really is one long quiet turn: no tools, so nothing writes the
-  // transcript while the model streams, which is the silence under test.
+  // The no-tool turn is load-bearing: pi appends its JSONL message only after
+  // streaming, while footer counters move until SIGSTOP freezes the process.
   assert.match(COUNT_TASK, /不要调用任何工具/);
   // The target is the duration knob: it must keep one turn running past the
   // probe's 15-25s budget window, so if the child model speeds up this number
@@ -105,6 +105,14 @@ test("the cure is attributed to the signal that actually produced it", () => {
     cureMechanism("2026-01-01T00:00:00.000Z", "2026-01-01T00:00:20.000Z"),
     "progress event (fresh activityAt)",
   );
+  assert.equal(
+    cureMechanism(
+      "2026-01-01T00:00:00.000Z",
+      "2026-01-01T00:00:20.000Z",
+      ["child is producing output: ↑153k↓47k"],
+    ),
+    "pane liveness (footer counter)",
+  );
 });
 
 test("the probe never raises or clears the marker by hand and never sweeps foreign tabs", () => {
@@ -127,4 +135,7 @@ test("the probe never raises or clears the marker by hand and never sweeps forei
   // …and it really does inject the seam instead of editing the runtime.
   assert.ok(codeLines.includes("stalledThresholdMs:") && codeLines.includes("stalledTickMs:"));
   assert.ok(codeLines.includes("runChild: runPaneChild"), "a real pane child, not a fake runner");
+  assert.ok(codeLines.includes('process.kill(stoppedPid, "SIGSTOP")'), "raise must freeze the real child");
+  assert.ok(codeLines.includes('process.kill(stoppedPid, "SIGCONT")'), "cure must resume the same child");
+  assert.ok(codeLines.includes("} finally {"), "SIGCONT must be protected by finally");
 });
