@@ -27,6 +27,8 @@ import {
   FOLLOW_UP_STOP,
   TICK_MS,
   cureMechanism,
+  generationDiagnostic,
+  stillProducingAtFreeze,
   isOwnChildTab,
   ownTabLabels,
   shellSyntaxIn,
@@ -95,6 +97,13 @@ test("only this run's own tab can ever be reclaimed", () => {
   assert.equal(isOwnChildTab({ label: "\u03c3 explorer\u00b7abcd-x", tab_id: "wA:t99" }, own), false, "no prefix matching");
 });
 
+test("generation diagnostics expose token metadata, never pane or transcript text", () => {
+  const diagnostic = generationDiagnostic({
+    get: () => ({ tokens: { sigma_gen: "8:144", other: "9" } }),
+  } as never, "wT:p1");
+  assert.equal(diagnostic, 'probe-side generation tokens={"sigma_gen":"8:144","other":"9"}');
+});
+
 test("the cure is attributed to the signal that actually produced it", () => {
   assert.equal(
     cureMechanism("2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z"),
@@ -112,6 +121,14 @@ test("the cure is attributed to the signal that actually produced it", () => {
       ["child is producing output: ↑153k↓47k"],
     ),
     "pane liveness (footer counter)",
+  );
+  assert.equal(
+    cureMechanism(
+      "2026-01-01T00:00:00.000Z",
+      "2026-01-01T00:00:20.000Z",
+      ["child provider generation heartbeat: 4:99"],
+    ),
+    "generation heartbeat (provider delta)",
   );
 });
 
@@ -138,4 +155,17 @@ test("the probe never raises or clears the marker by hand and never sweeps forei
   assert.ok(codeLines.includes('process.kill(stoppedPid, "SIGSTOP")'), "raise must freeze the real child");
   assert.ok(codeLines.includes('process.kill(stoppedPid, "SIGCONT")'), "cure must resume the same child");
   assert.ok(codeLines.includes("} finally {"), "SIGCONT must be protected by finally");
+});
+
+test("the cure leg is only observable while the child is genuinely mid-turn", () => {
+  const base = { now: 100_000, lastProducingAt: 99_000, refreshMs: 1_000, settled: false };
+  // A fixture child that already answered `child done` cannot be cured by SIGCONT.
+  assert.equal(stillProducingAtFreeze({ ...base, settled: true }), false, "a settled child is never a valid freeze");
+  assert.equal(stillProducingAtFreeze({ ...base, agentStatus: "idle" }), false, "herdr says the turn ended");
+  assert.equal(stillProducingAtFreeze({ ...base, agentStatus: "working" }), true, "mid-turn and a signal 1s old");
+  // 3 refresh intervals + 4s of slack: the heartbeat is a cadence, not a stream.
+  assert.equal(stillProducingAtFreeze({ ...base, lastProducingAt: 93_000 }), true, "7s stale is exactly the window edge");
+  assert.equal(stillProducingAtFreeze({ ...base, lastProducingAt: 92_999 }), false, "just past the window is not mid-turn");
+  // A slower heartbeat widens the window instead of faking an invalid fixture.
+  assert.equal(stillProducingAtFreeze({ ...base, refreshMs: 15_000, lastProducingAt: 130_000 - 40_000, now: 130_000 }), true);
 });

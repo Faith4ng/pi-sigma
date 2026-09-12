@@ -29,8 +29,8 @@ function ledgerTask(root: string, taskId: string, attempts: Array<Record<string,
   };
 }
 
-test("Phase 1 keeps ledger version 1 and loads records with no liveness fields", () => {
-  assert.equal(SIGMA_VERSION, 1, "pane liveness is runtime-only and needs no schema bump");
+test("Phase 1/1.5 keep ledger version 1 and load records with no liveness fields", () => {
+  assert.equal(SIGMA_VERSION, 1, "pane and generation liveness are runtime-only and need no schema bump");
   const root = tempDir("pi-sigma-storage-phase1-compat-");
   const store = new StateStore(root);
   mkdirSync(store.dir, { recursive: true });
@@ -45,6 +45,8 @@ test("Phase 1 keeps ledger version 1 and loads records with no liveness fields",
   assert.equal(loaded.version, 1);
   assert.equal(loaded.tasks[task.taskId]?.taskTitle, "legacy");
   assert.equal(Object.hasOwn(loaded.tasks[task.taskId]!, "paneLivenessSignature"), false);
+  assert.equal(Object.hasOwn(loaded.tasks[task.taskId]!, "generationHeartbeat"), false);
+  assert.equal(Object.hasOwn(loaded.tasks[task.taskId]!, "generating"), false);
 });
 
 test("a legacy idle_timeout failure kind is mapped to wall_timeout on load", () => {

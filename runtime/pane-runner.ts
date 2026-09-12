@@ -80,6 +80,22 @@ export const DEFAULT_PANE_LIVENESS_AFTER_MS = 45_000;
  */
 export const PANE_LIVENESS_PHASE = "child is producing output";
 
+/** Child-internal provider delta motion; activity-only just like pane liveness. */
+export const GENERATION_PHASE = "child provider generation heartbeat";
+
+/**
+ * A generation token is evidence only after it changes between parent samples.
+ * Missing/expired tokens preserve the baseline and never manufacture motion.
+ */
+export function generationEvidence(
+  previous: string | undefined,
+  current: unknown,
+): { value: string | undefined; evidence: boolean } {
+  if (typeof current !== "string" || current.trim() === "") return { value: previous, evidence: false };
+  if (previous === undefined) return { value: current, evidence: false };
+  return { value: current, evidence: current !== previous };
+}
+
 /**
  * Delay before the supervisor samples the pane footer for output-token motion.
  * `0` disables the probe completely; invalid values retain the safe default.
@@ -103,8 +119,9 @@ export function paneLivenessAfterMs(env: NodeJS.ProcessEnv = process.env): numbe
  * ↓ 57k | c 97.4%`). Requiring an `↑…↓…` pair was measured to kill the probe
  * silently: a real sigma child produced zero signatures across a 30s streaming
  * turn. Each arrow is therefore extracted independently and either one carries
- * the signal - `↓` moves while the model generates (thinking included), `↑`
- * moves when new context arrives.
+ * the signal when pi updates usage incrementally. Some providers/render paths
+ * only update both counters at message end, so this remains a supplement to the
+ * child-internal generation heartbeat rather than proof for every thinking turn.
  *
  * The last match of each wins: the footer sits below the transcript, and a
  * child's own text may quote an arrow.
@@ -444,6 +461,10 @@ export function childExtensions(role: ChildRunOptions["role"], agentDir: string,
     // publishes pane *metadata* only — never an agent state — so it cannot
     // terminalize or interrupt its own host (see the file's contract).
     join(sourceDir, "child", "blocked-bridge.ts"),
+    // Phase 1.5: provider deltas are visible only inside pi. Every role loads
+    // the content-free heartbeat bridge; existsSync below keeps the allowlist
+    // tolerant of partial/older installations exactly like its siblings.
+    join(sourceDir, "child", "generation-bridge.ts"),
   ];
   if (role === "fixer") {
     list.push(join(sourceDir, "child", "fixer-guard.ts"));
@@ -667,6 +688,10 @@ export function childEnv(options: ChildRunOptions): Record<string, string> {
     // state reporter (D21).
     PI_SIGMA_SESSION_LINKED: options.sessionLaunchPath ? "1" : "",
     PI_SIGMA_HOME: process.env.HOME ?? "",
+    // Child-internal generation telemetry: createChildTab receives an explicit
+    // env map, so these controls must be forwarded rather than assumed inherited.
+    PI_SIGMA_GENERATION_BRIDGE: process.env.PI_SIGMA_GENERATION_BRIDGE ?? "",
+    PI_SIGMA_GENERATION_REFRESH_MS: process.env.PI_SIGMA_GENERATION_REFRESH_MS ?? "",
     // Librarian egress trust is a *parent* decision: both explicit IPv4/IPv6
     // CIDRs and proxy mode are forwarded because `createChildTab` supplies an
     // explicit env map. Web credentials and the web provider selection are
@@ -1425,6 +1450,7 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   };
   let lastSeenStatus = agent.agent_status;
   let blockedDetail: string | null = null;
+  let lastGenerationToken: string | undefined;
 
   // ── H5: the waiting label, read independently of herdr's lifecycle state ──
   //
@@ -1666,6 +1692,11 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
     // A missed `pane.report_metadata` (or a child killed mid-dialog, whose label
     // then expires) self-heals within one `POLL_MS`.
     waitingProgress(current?.state_labels?.blocked);
+    const generation = generationEvidence(lastGenerationToken, current?.tokens?.sigma_gen);
+    lastGenerationToken = generation.value;
+    // Like footer counters, mere token presence is only a baseline. A change
+    // between polls is the child-internal proof that provider deltas continued.
+    if (generation.evidence) progress(GENERATION_PHASE, generation.value, true);
     if (statusName !== lastSeenStatus) {
       lastSeenStatus = statusName;
       progress(`child ${statusName}`, statusName === "blocked" ? blockedDetail ?? undefined : undefined);

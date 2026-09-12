@@ -16,7 +16,7 @@ import {
   transcriptActivityMs,
 } from "../runtime/task-manager.ts";
 import { TASK_STATUSES } from "../runtime/types.ts";
-import { PANE_LIVENESS_PHASE } from "../runtime/pane-runner.ts";
+import { generationEvidence, GENERATION_PHASE, PANE_LIVENESS_PHASE } from "../runtime/pane-runner.ts";
 import type {
   ChildRunOptions,
   ChildRunResult,
@@ -400,6 +400,49 @@ test("a transient pane-liveness event cures a stall without replacing the durabl
     assert.equal(task.currentPhase, "child is working", "footer counters never replace the durable board phase");
     harness.manager.refreshStalled(livenessAt + 10_000);
     assert.equal(task.stalled, false, "the refreshed anchor survives an explicit supervision tick");
+  } finally {
+    harness.finishChild();
+    cleanup(harness);
+  }
+});
+
+test("generation token motion cures a stall without replacing the durable phase", async () => {
+  const harness = createHarness();
+  try {
+    const spawned = harness.manager.spawn(request(harness, "provider deltas are activity"), {});
+    const child = await harness.entered();
+    const task = harness.manager.get(spawned.task.taskId)!;
+    const activityAt = Date.now();
+    harness.progress(child, "child is working", activityAt);
+    harness.manager.refreshStalled(activityAt + 240_000);
+    assert.equal(task.stalled, true);
+
+    // Parent poll 1 establishes a baseline. Re-reading the same stale token is
+    // not an update and therefore must not cure anything.
+    let sample = generationEvidence(undefined, "3:91");
+    assert.equal(sample.evidence, false);
+    sample = generationEvidence(sample.value, "3:91");
+    if (sample.evidence) child.onProgress?.({
+      phase: GENERATION_PHASE,
+      detail: sample.value,
+      activityAt: new Date(activityAt + 250_000).toISOString(),
+      transient: true,
+    });
+    assert.equal(task.stalled, true, "an unchanged generation token is not activity");
+    assert.equal(task.currentPhase?.startsWith("stalled:"), true);
+
+    sample = generationEvidence(sample.value, "3:92");
+    assert.equal(sample.evidence, true);
+    const heartbeatAt = activityAt + 300_000;
+    child.onProgress?.({
+      phase: GENERATION_PHASE,
+      detail: sample.value,
+      activityAt: new Date(heartbeatAt).toISOString(),
+      transient: true,
+    });
+    assert.equal(task.lastActivityAt, new Date(heartbeatAt).toISOString());
+    assert.equal(task.stalled, false);
+    assert.equal(task.currentPhase, "child is working", "generation telemetry cannot replace durable board text");
   } finally {
     harness.finishChild();
     cleanup(harness);

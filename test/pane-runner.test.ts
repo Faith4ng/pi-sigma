@@ -20,6 +20,8 @@ import {
   CHILD_TAB_SWEEP_THROTTLE_MS,
   closeRetainedChildTabsForSessionShutdown,
   focusChildTab,
+  generationEvidence,
+  GENERATION_PHASE,
   initializeChildTabReaping,
   FINISHED_PANE_TTL_MS,
   herdrStateCandidates,
@@ -131,10 +133,19 @@ test("pane footer liveness needs motion between two samples, not just a footer",
   assert.deepEqual(paneLivenessEvidence(undefined, undefined), { signature: undefined, evidence: false });
 });
 
-test("the pane liveness phase is one shared constant, not a stringly-typed contract", () => {
-  // TaskManager recognises this exact phase to keep the signal activity-only, and
-  // the probe uses it to attribute a cure: renaming it must be one edit.
+test("activity-only phase names are shared constants, not stringly-typed contracts", () => {
+  // TaskManager recognises these exact phases and the probe attributes cures by
+  // them: renaming either must be one edit.
   assert.equal(PANE_LIVENESS_PHASE, "child is producing output");
+  assert.equal(GENERATION_PHASE, "child provider generation heartbeat");
+});
+
+test("generation metadata requires motion between parent samples", () => {
+  assert.deepEqual(generationEvidence(undefined, "0:42"), { value: "0:42", evidence: false });
+  assert.deepEqual(generationEvidence("0:42", "0:42"), { value: "0:42", evidence: false });
+  assert.deepEqual(generationEvidence("0:42", "0:43"), { value: "0:43", evidence: true });
+  assert.deepEqual(generationEvidence("0:43", undefined), { value: "0:43", evidence: false });
+  assert.deepEqual(generationEvidence("0:43", ""), { value: "0:43", evidence: false });
 });
 
 test("pane footer liveness delay defaults, disables at zero, and rejects junk", () => {
@@ -211,6 +222,27 @@ test("a child is delivered the manager's envelope, not the bare task", () => {
 test("a missing or blank envelope falls back to the raw task", () => {
   assert.equal(childBrief({ role: "explorer", prompt: "raw task" } as never), "raw task");
   assert.equal(childBrief({ role: "explorer", prompt: "raw task", childPrompt: "   " } as never), "raw task");
+});
+
+test("childEnv forwards generation bridge controls into the explicit pane environment", () => {
+  const previous = {
+    enabled: process.env.PI_SIGMA_GENERATION_BRIDGE,
+    refresh: process.env.PI_SIGMA_GENERATION_REFRESH_MS,
+  };
+  try {
+    process.env.PI_SIGMA_GENERATION_BRIDGE = "0";
+    process.env.PI_SIGMA_GENERATION_REFRESH_MS = "9000";
+    const env = childEnv({
+      role: "explorer", taskId: "task", parentSessionPath: "parent", name: "child",
+    } as ChildRunOptions);
+    assert.equal(env.PI_SIGMA_GENERATION_BRIDGE, "0");
+    assert.equal(env.PI_SIGMA_GENERATION_REFRESH_MS, "9000");
+  } finally {
+    if (previous.enabled === undefined) delete process.env.PI_SIGMA_GENERATION_BRIDGE;
+    else process.env.PI_SIGMA_GENERATION_BRIDGE = previous.enabled;
+    if (previous.refresh === undefined) delete process.env.PI_SIGMA_GENERATION_REFRESH_MS;
+    else process.env.PI_SIGMA_GENERATION_REFRESH_MS = previous.refresh;
+  }
 });
 
 test("childEnv explicitly forwards the parent's egress trust mode", () => {
@@ -821,6 +853,8 @@ test("no child role loads session-lineage again", async () => {
       `${role} must not load session-lineage (it silences the lamp, D21)`,
     );
     assert.equal(loaded.some((path) => path.includes("access-guard")), true);
+    assert.equal(loaded.some((path) => path.endsWith("generation-bridge.ts")), true, `${role} needs thinking-only heartbeats`);
+    assert.equal(loaded.every((path) => existsSync(path)), true, "existsSync filtering remains the final allowlist gate");
   }
 });
 

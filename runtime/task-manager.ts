@@ -16,7 +16,7 @@ import {
 import { CHILD_CONTEXT_SOURCES, createAttemptId, makeChildPrompt, makeChildSessionName, makeContinuationPrompt, makeRevivePrompt, makeSystemSnapshot } from "./child-prompt.ts";
 import { looksLikeProviderQuotaError, classifyProviderFailure, nextModelTier } from "./model-chain.ts";
 import { loadRoleProfile } from "./role-profile.ts";
-import { findSessionFile, newestSessionFile, PANE_LIVENESS_PHASE, runPaneChild } from "./pane-runner.ts";
+import { findSessionFile, GENERATION_PHASE, newestSessionFile, PANE_LIVENESS_PHASE, runPaneChild } from "./pane-runner.ts";
 import { reportSuppressed, runGuarded } from "./timer-guard.ts";
 import type {
   AttemptRecord,
@@ -106,6 +106,9 @@ export function stalledThresholdMsFor(role: SigmaRole, env: NodeJS.ProcessEnv = 
 }
 
 export const STALLED_THRESHOLD_MS = stalledThresholdMs();
+
+/** Transient signals that refresh activity but never become durable board text. */
+const ACTIVITY_ONLY_PHASES = new Set([PANE_LIVENESS_PHASE, GENERATION_PHASE]);
 
 /** How often the supervision loop re-reads activity (floored, so a typo in the env cannot spin the event loop). */
 export const STALLED_TICK_MS = Math.max(250, positiveMs(process.env.PI_SIGMA_STALLED_TICK_MS, 5_000));
@@ -1348,7 +1351,7 @@ export class TaskManager {
           if (update.blocked || update.blockedCleared) {
             this.observeBlocked(task, update, Date.now());
           }
-          const paneLiveness = update.transient === true && update.phase === PANE_LIVENESS_PHASE;
+          const activityOnly = update.transient === true && ACTIVITY_ONLY_PHASES.has(update.phase);
           if (update.activityAt) {
             const observed = Date.parse(update.activityAt);
             const previous = parseTime(task.lastActivityAt);
@@ -1357,17 +1360,17 @@ export class TaskManager {
             const fresh = Number.isFinite(observed) && (previous === undefined || observed > previous);
             if (fresh) {
               task.lastActivityAt = update.activityAt;
-              // A real signal is the cheapest possible stall cure. Pane
-              // liveness restores the durable pre-stall phase; ordinary updates
+              // A real signal is the cheapest possible stall cure. Activity-only
+              // telemetry restores the durable pre-stall phase; ordinary updates
               // (including existing transient ones) write their phase below.
-              if (task.stalled) this.clearStalled(task, Date.now(), { restorePhase: paneLiveness });
+              if (task.stalled) this.clearStalled(task, Date.now(), { restorePhase: activityOnly });
             }
           }
           // Existing transient updates still own their phase semantics (for
-          // example `waiting cleared`). Only the high-frequency pane signal is
-          // activity-only, so it cannot turn the Job Board / persisted ledger
-          // into a footer-counter ticker.
-          if (!paneLiveness) task.currentPhase = update.detail ? `${update.phase}: ${update.detail}` : update.phase;
+          // example `waiting cleared`). High-frequency footer/generation
+          // signals are activity-only, so they cannot turn the Job Board or
+          // persisted ledger into a telemetry ticker.
+          if (!activityOnly) task.currentPhase = update.detail ? `${update.phase}: ${update.detail}` : update.phase;
           const now = Date.now();
           task.updatedAt = new Date(now).toISOString();
           if (!update.transient || now - lastTransientPersistAt >= 10_000) {

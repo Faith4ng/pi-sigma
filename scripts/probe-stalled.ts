@@ -47,9 +47,10 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSyn
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { generationRefreshMs } from "../runtime/child/generation-bridge.ts";
 import { closeTabViaCli, detectContext, Herdr } from "../runtime/herdr.ts";
 import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
-import { paneBackendAvailable, paneChildTabExists, PANE_LIVENESS_PHASE, paneLivenessSignature, runPaneChild } from "../runtime/pane-runner.ts";
+import { GENERATION_PHASE, paneBackendAvailable, paneChildTabExists, PANE_LIVENESS_PHASE, paneLivenessSignature, runPaneChild } from "../runtime/pane-runner.ts";
 import { StateStore } from "../runtime/storage.ts";
 import { releaseTabClaim } from "../runtime/tab-claims.ts";
 import { DEFAULT_STALLED_THRESHOLD_MS, TaskManager } from "../runtime/task-manager.ts";
@@ -98,12 +99,48 @@ export function footerDiagnostic(paneId: string | undefined): string {
   }
 }
 
+/** Parent-side raw metadata diagnostic; tokens contain no message body. */
+export function generationDiagnostic(herdr: Herdr, paneId: string | undefined): string {
+  if (!paneId) return "probe-side generation: <no pane id yet>";
+  try {
+    const tokens = herdr.get(paneId)?.tokens;
+    return `probe-side generation tokens=${JSON.stringify(tokens ?? null)}`;
+  } catch (error: any) {
+    return `probe-side generation: unreadable (${String(error?.message ?? error).slice(0, 120)})`;
+  }
+}
+
+/**
+ * Is the child still generating at the moment we freeze it?
+ *
+ * The cure leg asserts "one activity signal after SIGCONT clears the marker
+ * within a pane tick", which is only observable while the child is mid-turn. The
+ * probe's fixture ("count to N, no tools") is a *duration* knob the model may
+ * not honour: measured 2026-09-13, `0c` passed at 6.6s and the child reported
+ * `child done` at 7s, so SIGSTOP froze an already-settled child and check 2
+ * failed for a reason that reads like a supervision bug but is a fixture one.
+ * A production signal is only fresh for a few refresh intervals, and any
+ * `child done`/`child unknown` observation ends the leg's validity immediately.
+ */
+export function stillProducingAtFreeze(input: {
+  now: number;
+  lastProducingAt: number;
+  refreshMs: number;
+  settled: boolean;
+  /** herdr's own view at freeze time; anything but `working` means the turn ended. */
+  agentStatus?: string;
+}): boolean {
+  if (input.settled) return false;
+  if (input.agentStatus !== undefined && input.agentStatus !== "working") return false;
+  return input.now - input.lastProducingAt <= 3 * input.refreshMs + 4_000;
+}
+
 /**
  * What the child is asked to do: one long, quiet, perfectly normal turn. No
  * tools, so pi does not append its transcript message while it streams (now a
- * measured fact, not a hypothesis). Its changing footer counters establish a
- * healthy baseline before this fixture deliberately freezes all signals.
- * Deliberately free of shell
+ * measured fact, not a hypothesis). A generation heartbeat (or, where
+ * available, changing footer counters) establishes a healthy baseline before
+ * this fixture deliberately freezes all signals. Deliberately free of shell
  * metacharacters: the pane's shell is a real shell and the task text is typed
  * into it.
  *
@@ -157,8 +194,9 @@ export function cureMechanism(
   lastActivityBefore: string | undefined,
   lastActivityAfter: string | undefined,
   phasesAfter: readonly string[] = [],
-): "pane liveness (footer counter)" | "progress event (fresh activityAt)" | "transcript mtime rescue (no new progress event)" {
+): "generation heartbeat (provider delta)" | "pane liveness (footer counter)" | "progress event (fresh activityAt)" | "transcript mtime rescue (no new progress event)" {
   if (lastActivityBefore === lastActivityAfter) return "transcript mtime rescue (no new progress event)";
+  if (phasesAfter.some((phase) => phase.startsWith(GENERATION_PHASE))) return "generation heartbeat (provider delta)";
   return phasesAfter.some((phase) => phase.startsWith(PANE_LIVENESS_PHASE))
     ? "pane liveness (footer counter)"
     : "progress event (fresh activityAt)";
@@ -265,7 +303,8 @@ async function main(): Promise<void> {
   // The acceptance budget is 15-25s, below production's 45s no-cost window.
   // Sample sooner here so we can witness one moving footer before SIGSTOP and
   // then time a true all-signals freeze against the unchanged injected budget.
-  process.env.PI_SIGMA_PANE_LIVENESS_AFTER_MS = "1000";
+  process.env.PI_SIGMA_PANE_LIVENESS_AFTER_MS ??= "1000";
+  process.env.PI_SIGMA_GENERATION_REFRESH_MS ??= "1000";
 
   const budgetMs = stalledBudgetMs();
   const budgetSeconds = Math.round(budgetMs / 1000);
@@ -391,28 +430,60 @@ async function main(): Promise<void> {
     }
   }, 100);
 
-  // Establish a moving footer before freezing. This proves the fixture reached
-  // the streaming turn and gives the runtime a baseline signature to compare
-  // after SIGCONT; it also puts the activity anchor immediately before SIGSTOP.
+  // Establish child activity before freezing. Footer motion and the internal
+  // provider-delta heartbeat are independent channels; either one proves the
+  // fixture reached its streaming turn. Requiring footer motion here would
+  // recreate the thinking-only false positive this phase exists to remove.
   const livenessEvents = () => progressEvents.filter((event) => event.phase.startsWith(PANE_LIVENESS_PHASE)).length;
-  const footerMoving = await waitFor(() => livenessEvents() >= 2, 30_000, "moving pane footer observed");
-  // When the runtime saw no footer motion, say *why* it could not: an
-  // unrecognised footer and a dead child look identical from the outside, and
-  // the runner's own note only reaches the caller at settle.
-  check(
-    "0c child reached a streaming turn with moving footer counters",
-    footerMoving.ok,
-    `${footerMoving.detail} (liveness events=${livenessEvents()}) ${footerDiagnostic(paneId)}`,
+  const generationEvents = () => progressEvents.filter((event) => event.phase.startsWith(GENERATION_PHASE)).length;
+  const producing = await waitFor(
+    () => livenessEvents() >= 2 || generationEvents() >= 2,
+    30_000,
+    "footer motion or generation heartbeat observed",
   );
-  // Anti-false-green: if the footer signal never worked, the marker is already
+  check(
+    "0c child reached a producing turn via footer or generation heartbeat",
+    producing.ok,
+    `${producing.detail} (footer events=${livenessEvents()}, generation events=${generationEvents()}) ${footerDiagnostic(paneId)}; ${generationDiagnostic(herdr, paneId)}`,
+  );
+  // Anti-false-green: if neither production signal worked, the marker is already
   // up *before* the freeze, and check 1 would "pass" on a 0ms SIGSTOP-to-raise.
   const stalledBeforeFreeze = task.stalled === true;
   check(
     "0d the healthy streaming child was not marked stalled before the freeze",
     !stalledBeforeFreeze,
     stalledBeforeFreeze
-      ? `stalled was already true at SIGSTOP time (anchor ${task.lastActivityAt ?? "never"}) — this is the original false positive, the footer rescue did not cure it`
+      ? `stalled was already true at SIGSTOP time (anchor ${task.lastActivityAt ?? "never"}) — this is the original false positive; neither footer nor generation heartbeat cured it`
       : "marker still clear at freeze time",
+  );
+
+  // The cure leg only means something if the child is STILL generating when we
+  // freeze it. Measured 2026-09-13: `0c` passed at 6.6s and the child reported
+  // `child done` at 7s, so SIGSTOP froze an already-settled child and check 2
+  // failed for a reason that reads like a supervision bug but is a fixture one
+  // (the counting target is a duration knob the model may not honour).
+  const producingAt = () => Math.max(
+    0,
+    ...progressEvents
+      .filter((event) => event.phase.startsWith(PANE_LIVENESS_PHASE) || event.phase.startsWith(GENERATION_PHASE))
+      .map((event) => event.at),
+  );
+  const settledAtFreeze = transitions.some((line) => /child (done|unknown)/.test(line));
+  const agentStatusAtFreeze = herdr.listAgents().find((agent) => agent.tab_id === ownTab?.tab_id)?.agent_status;
+  const staleBy = Date.now() - producingAt();
+  const fixtureValid = stillProducingAtFreeze({
+    now: Date.now(),
+    lastProducingAt: producingAt(),
+    refreshMs: generationRefreshMs(),
+    settled: settledAtFreeze,
+    agentStatus: agentStatusAtFreeze,
+  });
+  const notObservable = fixtureValid ? "" : " NOT OBSERVABLE (fixture invalid, see 0e):";
+  check(
+    "0e the child is still generating at freeze time (cure leg is observable)",
+    fixtureValid,
+    `last producing signal ${(Math.round(staleBy / 100) / 10).toFixed(1)}s ago (freshness 3x${generationRefreshMs()}ms + 4s), settled=${settledAtFreeze}, herdr=${agentStatusAtFreeze ?? "none"}`
+    + (fixtureValid ? "" : " — re-run the probe: the child ended its turn early, so nothing below this line is a supervision verdict"),
   );
 
   // ── 1. 标起来：freeze every measured signal together ───────────────────────
@@ -451,6 +522,7 @@ async function main(): Promise<void> {
     check(
       "1 a real SIGSTOP-frozen child is marked stalled within the injected budget",
       Boolean(raised.ok
+        && fixtureValid
         && !stalledBeforeFreeze
         && raiseElapsedMs <= budgetMs + 2 * TICK_MS + 1_000
         && boardEntry
@@ -460,7 +532,7 @@ async function main(): Promise<void> {
         && /^stalled:/.test(boardEntry.phase ?? "")
         && stallReports.length === 1),
       (boardEntry
-        ? `stalled=${boardEntry.stalled} for=${boardEntry.stalledForSeconds}s budget=${boardEntry.stalledAfterSeconds}s phase=${JSON.stringify(boardEntry.phase)} status=${boardEntry.status} reports=${stallReports.length} silence=${silenceSeconds}s SIGSTOP-to-raise=${raiseElapsedMs}ms ${raised.detail}`
+        ? `${notObservable} stalled=${boardEntry.stalled} for=${boardEntry.stalledForSeconds}s budget=${boardEntry.stalledAfterSeconds}s phase=${JSON.stringify(boardEntry.phase)} status=${boardEntry.status} reports=${stallReports.length} silence=${silenceSeconds}s SIGSTOP-to-raise=${raiseElapsedMs}ms ${raised.detail}`
         : `no board entry (${raised.detail})`) + earlySettle,
     );
 
@@ -485,8 +557,8 @@ async function main(): Promise<void> {
     const manualVerdicts = selfSource.split("\n").filter((line) => line.includes(needle) && !line.includes("needle")).length;
     check(
       "1b the SIGSTOP verdict came from the supervision tick alone",
-      manualVerdicts === 0 && stopped && stallReports.length === 1,
-      `SIGSTOP active=${stopped}, manual ${needle} calls in this file=${manualVerdicts}, tick interval=${TICK_MS}ms, one report per episode=${stallReports.length === 1}`,
+      manualVerdicts === 0 && stopped && stallReports.length === 1 && fixtureValid,
+      `${notObservable} SIGSTOP active=${stopped}, manual ${needle} calls in this file=${manualVerdicts}, tick interval=${TICK_MS}ms, one report per episode=${stallReports.length === 1}`,
     );
     cureEventStart = progressEvents.length;
   } finally {
@@ -511,12 +583,13 @@ async function main(): Promise<void> {
   const boardAfterCure = manager.board().active.find((entry) => entry.taskId === taskId);
   check(
     "2 SIGCONT activity clears it within one tick without stalled phase residue",
-    Boolean(cured.ok
+    Boolean(fixtureValid
+      && cured.ok
       && task.stalled === false
       && task.status === "running"
       && !/^stalled:/.test(phaseAfterCure)
       && (boardAfterCure === undefined || boardAfterCure.stalled === false)),
-    `${cured.detail}; cure via ${mechanism}; phase=${JSON.stringify(phaseAfterCure)} lastActivityAt=${task.lastActivityAt ?? "none"}; post-SIGCONT phases=${phasesAfterContinue.join(" -> ") || "none"}`,
+    `${notObservable} ${cured.detail}; cure via ${mechanism}; phase=${JSON.stringify(phaseAfterCure)} lastActivityAt=${task.lastActivityAt ?? "none"}; post-SIGCONT phases=${phasesAfterContinue.join(" -> ") || "none"}`,
   );
   const afterCure = transcriptFacts(sessionDir, sessionId, task.childSessionPath);
   log(`after cure: transcript users=${atStall.transcript.userMessages} -> ${afterCure.userMessages}; mtime=${afterCure.recordedAgeSeconds}s ago`);
@@ -559,7 +632,7 @@ async function main(): Promise<void> {
   observe(
     "4b how the verdict was timed (activityAt resolution)",
     progressEvents.length
-      ? `${progressEvents.length} progress events, gaps ${gaps(progressEvents).join("/")}s; lastActivityAt=${task.lastActivityAt ?? "none"} (ms-precision ISO); stall noticed ${stallReports.length ? Math.round((stallReports[0].at - Date.parse(atStall.lastActivityAt ?? "")) / 1000) : -1}s after the anchor, tick=${TICK_MS}ms, budget=${budgetMs}ms`
+      ? `${progressEvents.length} progress events (footer=${livenessEvents()}, generation=${generationEvents()}), gaps ${gaps(progressEvents).join("/")}s; lastActivityAt=${task.lastActivityAt ?? "none"} (ms-precision ISO); stall noticed ${stallReports.length ? Math.round((stallReports[0].at - Date.parse(atStall.lastActivityAt ?? "")) / 1000) : -1}s after the anchor, tick=${TICK_MS}ms, budget=${budgetMs}ms; ${generationDiagnostic(herdr, paneId)}`
       : "no progress events reached the parent at all",
   );
 

@@ -8,6 +8,7 @@
  */
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import net from "node:net";
 import { join } from "node:path";
 import { tempDir, test } from "./temp-dir.ts";
 import { releaseTabClaim, tabClaimsDir } from "../runtime/tab-claims.ts";
@@ -26,6 +27,7 @@ import {
   herdrCliAsync,
   isHerdrNotFoundError,
   parseStatus,
+  reportPaneMetadata,
   status,
   toAgentName,
   toPaneLabel,
@@ -122,6 +124,42 @@ const STATUS_JSON_090 =
   '"binary":"/home/oyxl/.local/bin/herdr"},"server":{"status":"running","running":true,"version":"0.9.0",' +
   '"protocol":22,"capabilities":{"surface_interest":true},"compatible":true,"endpoint_compatible":true,' +
   '"socket":"/home/oyxl/.config/herdr/herdr.sock"},"update":{"restart_needed":false}}';
+
+test("reportPaneMetadata sends tokens as standalone metadata without state_labels", async () => {
+  const socketPath = join(tempDir("sigma-herdr-metadata-"), "herdr.sock");
+  let resolvePayload!: (payload: any) => void;
+  const payload = new Promise<any>((resolve) => { resolvePayload = resolve; });
+  const server = net.createServer((client) => {
+    let buffer = "";
+    client.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      const newline = buffer.indexOf("\n");
+      if (newline < 0) return;
+      const request = JSON.parse(buffer.slice(0, newline));
+      resolvePayload(request);
+      client.write(`${JSON.stringify({ id: request.id, result: { type: "ok" } })}\n`);
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(socketPath, resolve);
+  });
+  try {
+    assert.equal(await reportPaneMetadata({
+      paneId: "wT:p1",
+      socketPath,
+      source: "sigma-test",
+      tokens: { sigma_gen: "7:19" },
+      ttlMs: 60_000,
+    }), true);
+    const request = await payload;
+    assert.equal(request.method, "pane.report_metadata");
+    assert.deepEqual(request.params.tokens, { sigma_gen: "7:19" });
+    assert.equal(Object.hasOwn(request.params, "state_labels"), false, "token-only writes must not touch H5 state_labels");
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
 
 test("detectContext gates on the herdr environment", () => {
   assert.equal(detectContext({}).available, false);

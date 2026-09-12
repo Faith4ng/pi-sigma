@@ -62,11 +62,22 @@ export interface AgentInfo {
   state_change_seq?: number;
   terminal_title?: string;
   /**
+   * Arbitrary-key pane metadata, returned verbatim by `agent get`. Sigma's
+   * generation heartbeat belongs here (`sigma_gen`), never in `state_labels`.
+   */
+  tokens?: Record<string, string>;
+  /**
    * Display-only per-state text, written by `pane.report_metadata`. H5 reads
    * `state_labels.blocked` as the waiting reason — measured: it is the ONLY
    * text a child can put in front of the parent (`report_agent`'s `message`
    * never arrives), and it is present on `agent get`/`pane get` as well as on
    * `pane.agent_status_changed`.
+   *
+   * WARNING: this is a herdr-fixed vocabulary, not an arbitrary-key map. Live
+   * probes accepted only `blocked`, `working`, `idle`, and `done`; `generating`,
+   * `waiting`, `thinking`, and `sigma` were rejected as unknown state labels.
+   * Never add a new key here; use `tokens` instead. Writes from separate
+   * bridges also replace this map, so non-H5 metadata would corrupt waiting.
    */
   state_labels?: Record<string, string>;
 }
@@ -1001,9 +1012,11 @@ export class Herdr {
 }
 
 /**
- * H5: one `pane.report_metadata` request, fire and forget.
+ * One `pane.report_metadata` request, fire and forget.
  *
- * This is the **only** channel that can carry a blocked *reason* to the parent.
+ * H5's fixed `state_labels.blocked` channel is the **only** channel that can
+ * carry a blocked *reason* to the parent. Arbitrary sigma telemetry uses
+ * `tokens`, whose keys merge independently instead of replacing that map.
  * Measured against the live server (`scripts/spike-blocked*.ts`, herdr 0.8.2 /
  * protocol 20; re-confirmed on herdr 0.9.0 / protocol 22 by
  * `npm run probe:blocked`):
@@ -1027,6 +1040,11 @@ export async function reportPaneMetadata(params: {
   source?: string;
   stateLabels?: Record<string, string>;
   clearStateLabels?: boolean;
+  /** Arbitrary-key metadata; unlike `state_labels`, new keys are accepted. */
+  tokens?: Record<string, string>;
+  // Intentionally no `clearTokens` yet. The live CLI proves `--clear-token`
+  // works, but not its JSON field name/shape; measure the socket request before
+  // encoding it here rather than guessing `clear_tokens`.
   /**
    * `applies_to_source`: the scope a metadata write applies to. Defaults to the
    * write's own `source`, because `clear_state_labels` was measured to be a
@@ -1038,7 +1056,8 @@ export async function reportPaneMetadata(params: {
   ttlMs?: number;
 }): Promise<boolean> {
   const socketPath = params.socketPath ?? process.env.HERDR_SOCKET_PATH ?? "";
-  if (!params.paneId || !socketPath) return false;
+  const hasMetadata = params.stateLabels !== undefined || params.clearStateLabels === true || params.tokens !== undefined;
+  if (!params.paneId || !socketPath || !hasMetadata) return false;
   const socket = new HerdrSocket(socketPath);
   try {
     await socket.connect();
@@ -1048,12 +1067,13 @@ export async function reportPaneMetadata(params: {
       seq: nextReportSeq(),
       ...(params.stateLabels ? { state_labels: params.stateLabels } : {}),
       ...(params.clearStateLabels ? { clear_state_labels: true } : {}),
+      ...(params.tokens ? { tokens: params.tokens } : {}),
       applies_to_source: params.appliesToSource ?? params.source ?? "herdr:pi",
       ...(params.ttlMs ? { ttl_ms: params.ttlMs } : {}),
     }, 5_000);
     return true;
   } catch {
-    // The waiting label is telemetry, never a reason to fail a dialog or a turn.
+    // Pane metadata is telemetry, never a reason to fail a dialog or a turn.
     return false;
   } finally {
     socket.close();
