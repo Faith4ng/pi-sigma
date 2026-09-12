@@ -3,7 +3,7 @@
 把 `subagent` 委派变成日常可用的工具：每个孩子（child）在**自己的 herdr tab 里跑一个真实 pi 会话**，
 你能看、能插话、能续跑；结果以折叠卡回到父会话；孩子卡在"等真人"时会主动提醒你。
 
-- 待办、实测约束、已知风险：[TODO.md](./TODO.md)（**设计文档已删**，一切以代码与 TODO 为准）
+- 待办、实测约束、已知风险、设计留档：[TODO.md](./TODO.md)（**唯一活文档**：设计与审计文档均已删，原文取法见该文件 §历史文档；一切以代码与 TODO 为准）
 - Runtime 源码：[`runtime/`](./runtime/) ｜ 扩展入口：[`runtime/main.ts`](./runtime/main.ts)（default export 即扩展工厂）
 - 生效位置：以 **path source 包**登记在 `~/.pi/agent/settings.json` 的 `packages`（`../../Projects/pi-sigma`）
 

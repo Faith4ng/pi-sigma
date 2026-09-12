@@ -61,8 +61,8 @@ export interface RoleProfile {
    */
   model?: string;
   /**
-   * Declared provider/model fallback chain for this role (design:
-   * doc/pi-sigma-model-fallback-design.md §5): at most `MAX_MODEL_FALLBACKS`
+   * Declared provider/model fallback chain for this role (spec: `TODO.md`
+   * decision log H3c): at most `MAX_MODEL_FALLBACKS`
    * entries, each a fully qualified `provider/model[:thinking]` or the symbolic
    * `parent` entry. Absent = no runtime fallback: the pre-fallback behaviour
    * is preserved verbatim.
@@ -119,7 +119,7 @@ export function parseRoleProfile(
   }
 
   // Three keys are supported: `tools` (required), `model` (optional) and
-  //   `modelFallbacks` (optional, design: doc/pi-sigma-model-fallback-design.md §5).
+  //   `modelFallbacks` (optional, spec: `TODO.md` decision log H3c).
   //   tools: read, grep            (inline, comma-separated)
   //   tools:                       (block list, one `- name` per line)
   //   model: opencode-go/deepseek-v4-flash:high

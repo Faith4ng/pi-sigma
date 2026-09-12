@@ -1,9 +1,11 @@
 /**
- * Provider/model fallback chain — Step 1 + Step 2 of
- * `doc/pi-sigma-model-fallback-design.md`: dispatch-time plan resolution (§6),
- * the provider-failure classifier (§8), the `PI_SIGMA_MODEL_FALLBACKS`
- * budget (§10 C11) and the runtime tier-advance predicate (`nextModelTier`,
- * design §7 — the attempt loop itself lives in `task-manager.ts`).
+ * Provider/model fallback chain — Step 1 + Step 2 of the feature whose spec and
+ * decision record live in `TODO.md` (decision log H3c; the design doc itself is
+ * deleted — the recovery command is in that file's §历史文档): dispatch-time
+ * plan resolution, the provider-failure classifier, the
+ * `PI_SIGMA_MODEL_FALLBACKS` budget (an upper bound only) and the runtime
+ * tier-advance predicate (`nextModelTier` — the attempt loop itself lives in
+ * `task-manager.ts`).
  *
  * Pure functions only, no I/O. This module builds the plan, classifies
  * failures and answers "is there a next tier", but never mutates

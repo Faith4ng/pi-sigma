@@ -18,50 +18,80 @@
 - 部署（细节见 §部署）：本仓库以 **pi path source 包**安装（`~/.pi/agent/settings.json` →
   `packages: ["../../Projects/pi-sigma"]`），入口 `runtime/main.ts`；pi 直接引用仓库目录、不复制。
   **含义：改 `runtime/` 立即是"新孩子"的代码，而"已加载的父会话"仍是旧模块——两者可以不同步**
-- 当前闸门（**重新锚定到 `0d03ce5`，2026-09-10 本机实测**；改动后请重跑而不是信数字）：
-  `npm test` **396/396** · typecheck **0 real / 0 expected** · `npm run verify:test-temp-clean` **0 泄漏** ·
-  `npm run verify:install` **4/4 ok** · `probe:pane` **20/20**（29.2s；含 `env tab reclaimed` 与
+- 当前闸门（**只信现场，不信本文数字**：本节原写“重新锚定到 `0d03ce5`、`npm test` 396/396”，
+  几天后 HEAD 就到 `e294207` / 456 项——这就是把数字写进文档的下场。跑下面这些命令拿现场值）：
+  `npm test`（typecheck + 全部单测）· `npm run verify:test-temp-clean`（真实 `/tmp` 台账零泄漏）·
+  `npm run verify:install`（path source 包登记无重复加载）· `npm run probe:pane`（含 `env tab reclaimed` 与
   `no leftover sigma tabs` 两项，前者钉保留期回收、后者钉孤儿 tab 清扫在真 herdr 下成立）·
-  `probe:blocked` **23/23**（134.7s；`1s:idle -> 22s:working -> 23s:done -> 130s:done`，herdr 抢跑 `done`
-  而任务仍存活到 130s——`PI_SIGMA_DONE_GRACE_MS` 存在的理由）·
-  `probe:stalled` **7/7**（68.4s；`24s:stalled -> 34s:cured -> 66s:... -> 67s:child done`，孩子未被杀、
-  pid 不变、abort 未发、自行收尾）。**它曾静默脱节过一次**：裸“数到 1200”的 brief 被孩子当成
-  “纯输出、不属于只读检查角色”而拒绝（14.7s 交拒绝报告），20s 预算下从未出现长静默 → 4 条断言失败；
-  修法是把父代理意图写进 fixture（并保留该教训在 `scripts/probe-stalled.ts` 的 docstring 里）。
+  `npm run probe:blocked`（herdr 会抢跑 `done` 而任务仍存活——`PI_SIGMA_DONE_GRACE_MS` 存在的理由）·
+  `npm run probe:stalled:ab`（双臂 A/B：`rescued` 必须不被抬标、`unrescued` 必须在窗口内抬标；
+  单臂 `probe:stalled` 只是正向）· `npm run probe:interrupt`。
+  **两条“探针曾静默脱节”的教训**：① fixture 必须把父代理意图写进 brief——裸“数到 1200”会被孩子当成
+  “纯输出、不属于只读检查角色”而拒绝（14.7s 交拒绝报告），预算内从未出现长静默 → 4 条断言假失败
+  （教训留在 `scripts/probe-stalled.ts` 的 docstring 里）；② 预算带必须**明显小于 ~20s**：单个回合被
+  provider 输出上限封死（实测 4200 数 = 22.8KB / 21s，把目标提到 20000 反而 11s 就收）。
 
 **接手后前三个动作**
-1. `/reload`——磁盘 HEAD 含 H5 子侧桥接、V13 `done` 宽限、librarian 收窄边界，**以及本轮的孩子
-   会话 cwd 同源化 + 基准自检**（`dc62597`/`b4f2615`）；父会话若停在旧模块，这几件事对它派生的
-   孩子/监督器不生效——cwd 同源化恰好就是一条**只在父侧生效**的修复，混态下新派的孩子仍会拿到
-   旧 header（已知无害：守卫与工具读同一个基准，不会错位，只是 workspaceRoot 不发力）。
-   2026-09-10 又添四笔同样“父侧 reload 才生效”的改动：模型降级链 Step 1–3（`d104010`/`3ed50e3`/`64b9105`）、
-   herdr socket 转发 + 裸关 tab 移除（`8b24a87`）、`run` 的 git 计数旗标（`a87d2fd`）、bridge 守卫（`6c74178`）——
-   子侧每次 spawn 新加载所以改完即生效，已加载的父会话不是。
+1. `/reload`——**父侧模块的改动只在 reload 后对新派发的孩子生效**（子侧每次 spawn 都重新加载，改完即生效；
+   已加载的父会话仍跑旧模块）。混态下新派的孩子会拿到旧 header（已知无害：守卫与工具读同一个基准，不会错位，
+   只是 workspaceRoot 不发力）。cwd 同源化（`dc62597`）就是典型的“只在父侧生效”的一笔。
 2. 派一个极小 explorer 孩子，肉眼确认结果卡（折叠 = 头 + 5 行、tab 标签取 taskId **前 4 位**）
 3. 之后：改码先 `npm test`；碰 pane/herdr 通路再加 `probe:pane`；碰等待通路加 `probe:blocked`
 
-**open list（2026-09-10 重写）**——旧版这里写“已收口、无可排期的实现工作”，那句话漏了两条**只存在于 `doc/`**
-的实现线，正是本次排查暴露的问题；以下按“能不能现在就开工”分区，别再把整节当“无事可做”读。
+**open list（2026-09-13 重写）**——原 `doc/` 的三份设计/审计文档已删，其中仍活着的条目全部并进本节与
+§决策留档（要读原文走 §历史文档 的 git 命令）。上一版这里写“已收口、无可排期的实现工作”，那是错的：
+它漏掉了只存在于 `doc/` 的两条实现线。以下按“能不能现在就开工”分区，别再把整节当“无事可做”读。
 
 可排期（有设计、有判据）：
 - （**当前为空**：两条都已处置——bwrap 沙箱进下方“暂缓”，provider bridge 选了 (b) 并已删除死管线。）
 
 已决定暂缓（保留设计、写明触发条件，别重新论证一遍）：
-- **bwrap 沙箱**（`doc/pi-sigma-run-sandbox-design.md`，1–2 天）：2026-09-10 拍板**现在不动工**。
-  理由：fixer 目前只跑本仓库/自有代码，触发路径不存在；而它的成本大头是固定的（wrap spawn + 证明本仓库 `npm test` 在沙箱内仍跑通 +
+- **bwrap 沙箱（fixer `run` 的内核级边界；1–2 天）**：2026-09-10 拍板**现在不动工**。原设计文档
+  （`doc/pi-sigma-run-sandbox-design.md`）已删，仍有效的内容全在本条。
+  理由：fixer 目前只跑本仓库/自有代码，触发路径不存在；成本大头固定（wrap spawn + 证明本仓库 `npm test` 在沙箱内仍跑通 +
   降级标注 + 7 个探针），另加长期税：每次 fixer 验证都从 namespace 过，多一类“工具坏了”式沉默故障——herdr socket 那次就是预告片。
   **任一条件成立就开工**：① 出现常规的“让 fixer 改/验第三方仓库”任务；② fixer 任务必须以外部 issue/PR/网页文本为主输入；
   ③ 任何一次真实越界（脚本写到 workspace 外、意外删除、报告带出敏感内容）。
-  开工前直接采用这组建议值（它把 §5 六条决策先答了，真开工时按实测调整）：默认断网（`PI_SIGMA_RUN_NETWORK=1` 才放行并标 `sandbox=net-on`）、
-  最小 bind、不 bind `/mnt/c`、缺 bwrap 时降级执行并在结果头标 `sandbox=unavailable`（`PI_SIGMA_RUN_SANDBOX=require` 则拒跑）、
-  ro-bind 只自动收集 workspace 符号链接、bwrap 放最外层。
+  **要挡什么（现状已核实）**：T2 用绝对路径仍能读真实 home（`~/.pi/agent/auth.json`、`~/.ssh/id_*`、`~/.config/gh/hosts.yml`）——
+  B 阶段只挡相对/`~` 形态；T3 网络无限制；T4 脚本可写 workspace 外（path guard 只管 read/write 工具，管不到 `run` 内的脚本）；
+  T6 可读其它项目与 `/mnt/c`。T1（env allowlist）、T5（进程组回收 + `/proc` starttime 校验）、
+  T7（`exec-policy` 已挡嵌套委派）已闭环。
+  **开工时直接用这组建议值**（原设计 §5 六条决策已先答完，按实测可调）：默认断网（`PI_SIGMA_RUN_NETWORK=1` 才放行并标
+  `sandbox=net-on`）；最小 bind 而非 `--ro-bind / /`；不 bind `/mnt/c`；缺 bwrap 时降级执行并在结果头标
+  `sandbox=unavailable`（`PI_SIGMA_RUN_SANDBOX=require` 则拒跑）；ro-bind 只自动收集 workspace 符号链接；
+  bwrap 放最外层（`spawn("bwrap", [...bwrapArgs, "--", ...validatedArgv])`，`exec-policy` 保持纯函数）。
+  **已实测的前提（省一天）**：本机 `/usr/bin/bwrap` 在、unprivileged userns 可用，`--unshare-net`/`--clearenv`/`--ro-bind`
+  全工作（WSL2 `6.6.114.1-microsoft-standard-WSL2`）；node/npm 在 `/usr` 下，最小 bind 即可跑；不 bind `/home` 时
+  真实 home 在沙箱内根本不存在（T2 直接消失）；**本仓库 `node_modules/@earendil-works/*` 是指向 `~/.npm-global` 的符号链接，
+  最小 bind 会让 `npm test` 直接挂**——必须把 workspace 内符号链接的 realpath 逐个只读 bind 进去，这是硬性要求不是优化。
+  集成点：`runtime/child/fixer-exec.ts`（探测 bwrap、组装 bind 列表、spawn 包装、结果头标注）；`exec-policy.ts` 保持纯函数，
+  最多新增“本命令是否需要沙箱”的判定；`path-policy.ts` 复用 `ensureDirectoryWithoutSymlinks`，可能新增“workspace 符号链接
+  realpath 收集”纯函数；新增 `test/fixer-sandbox.test.ts`，七条探针：S1 凭证不外泄 / S2 HOME 掩蔽（沙箱内 `cat` 真实 auth.json 得 ENOENT）/
+  S3 网络默认关 / S4 workspace rw 而外部只读 / S5 **本仓库 `npm test` 在沙箱内跑通（最小 bind 方案的守门人）** /
+  S6 超时或 abort 后 namespace 内无存活进程 / S7 降级路径标 `sandbox=unavailable`、`require` 时拒跑。
+  不做的部分：seccomp 过滤、cgroup 资源限额、非 Linux 平台的原生沙箱（降级路径覆盖即可）。
+  待实测的细节：`idle-run` 的 `setsid`（`~/Tools/scripts/idle-run:39`）与 `--unshare-pid` 的包装顺序（bwrap 内层还是外层）；
+  超时语义不变（杀外层 bwrap → namespace 整体消失），但必须用 S6 证明。
+  另注：沙箱会**放大“默认路径发现”类故障**——重定向 HOME 已经让 herdr 默认 socket 落空过一次（`8b24a87` 才修好），
+  再切一刀后靠 `$HOME`/默认 socket 找东西的 CLI 会静默失效，这类路径必须逐个显式传入或 bind 回沙箱内，
+  否则 fixer 的验证会以“工具坏了”的形式骗过报告。
 - **provider bridge (a) 真接通**：只有当“必须以扩展注册 provider 才能工作”（例如带函数的 `registerNativeProvider`）
-  且无法迁到 pi config 时才重新上桌；约束是形状可过边界、**凭据不可**。为何今天不做见设计附录 B.3（孩子共享真实 HOME，
-  但扩展 provider 的凭据通常内联在扩展里，只桥形状无用；且用户侧替代 = 把它配进 pi 自己的 config，不需要代码）。
+  且无法迁到 pi config 时才重新上桌；约束是形状可过边界、**凭据不可**。为什么今天不做：孩子其实共享真实 HOME，
+  但扩展 provider 的凭据通常内联在扩展里，只桥形状无用；用户侧替代 = 把它配进 pi 自己的 config，不需要代码。
+  死管线已删（决定 (b)），只剩守卫；**不要让孩子侧重新长出第二条写 `state_labels` 的通道**（那是 H5 的等待键独占的）。
+
+**原硬化报告的遗留台账**（`doc/pi-agent-constraints-hardening-report.md`，已删）——P0：敏感路径全局 deny、`.git` 永久不可写、
+`~/miniconda3` 永久只读已落地（A 阶段 `938bc1f`）；child 执行环境 fail-closed allowlist 已落地（B 阶段 `1a6afac`）；
+“收紧 `run`”只落到 argv 白名单 + 进程组回收，**“任意 `npm script` = 一次 shell”按已知边界保留**（§环境硬约束）。
+P2（中文报告、注释英文、最小动作、不主动搜敏感文件、不编造验证结果等语义规则）**故意留在 prompt 层**，不进代码。
+**两条 P1 建议未做也未曾拍板**（别当成待办，除非先写设计）：① `subagent.timeoutSeconds` 改 required——不做的理由：
+缺省 1800s 本身就是护栏，而“必须显式传”适合写进任务书（本文 §环境硬约束就是这么要求的）；
+② 强制长命令走 `idle-run`——同理，靠任务书 + `probe:*` 的 fixture 纪律，而不是 runtime 嗅探命令串。
 
 等外部条件（无法人为触发）：**当前为空**——Step 4 已于 2026-09-10 自然验收收官
 （任务 `874055b8`：attempt 1 在 `openai-codex/gpt-5.6-sol` 上 `Error: fetch failed` → `index: 1`、
-`modelAdvances[0].class = "transport"` → attempt 2 在 tier 2 上 completed；证据见设计 §14 与附录 A.3.1）。
+`modelAdvances[0] = { class: "transport", from: openai-codex/gpt-5.6-sol, to: tier 2 }` → attempt 2 在 tier 2 上
+completed，推送首行 `[model fallback] …`）。
 
 上一里程碑（pi 0.85 升级审计 + 孩子会话 cwd 同源化 + 基准自检）已闭环：
 `dc62597` / `b4f2615` + 验收一笔，`npm test` 216/216、`probe:pane` 20/20、真派发路径已复验。
@@ -121,7 +151,8 @@ case-insensitive 拒绝 `.env`、`.env.*`、`*.pem`、`*.key`、`credentials*`�
 `*.sqlite`、`*.sqlite3`、`*.db`、`*.log`、`id_rsa`、`id_dsa`、`id_ecdsa`、`id_ed25519` 与 `.ssh`，
 读写同禁；既有 regular file 的 read 另只 sniff 前 256 bytes 且 private-key header 必须从 first line
 开头命中。坚持 first-line-only 是为避免报告/文档把 key marker 当作 prose 引用时误杀——
-`doc/pi-agent-constraints-hardening-report.md` 就含这类 marker，必须仍可读。递归搜索保留原有 pattern
+真实报告与 fixture 都会把 key marker 当 prose 引用（`test/child-access-guard.test.ts:374` 的
+“prose marker 在文件后部 → 放行”用例就是钉这个），必须仍可读。递归搜索保留原有 pattern
 路径逃逸检查，并要求目录 `grep` 提供 narrowing `glob`；`grep`/`find` 的 catch-all（去掉
 `* ? / . { } [ ] ! ,` 后为空）或能选中上述敏感名的 pattern 一律拒。代价是过去方便的 unglobbed
 recursive grep 不再可用，孩子必须传如 `*.ts` 的 glob 或搜索 specific file；这是防止 pi 内建 `rg --hidden`
@@ -141,7 +172,8 @@ H3 角色档案已落地：`runtime/agents/<role>.md`（frontmatter `tools:` + �
 失败两档：文件缺失 → 内置 fallback + 一次性 stderr 提示，frontmatter 损坏/未知工具 → 拒绝 spawn，
 任务以 `markUnexpectedFailure`（"manager failure"，不新增失败类别、不自动重试——静态配置错误重试无意义）终态化。
 H3b 角色默认模型已落地：档案新增可选 `model:`（必须全限定 `provider/id`，本机 `qwen3.8-flash` 在两个 provider
-下重名，裸 id 一律拒），优先级 `显式 model 参数 > 档案 pin > 继承父会话`（`runtime/model-default.ts` 纯函数）。
+下重名，裸 id 一律拒），优先级 `显式 model 参数 > /pi-sigma 覆盖 > 档案 pin > 继承父会话`
+（`runtime/model-default.ts` 纯函数；覆盖层是 2026-09-13 加的，见本文件末尾 H3c 的“一层覆盖”段）。
 与 `model` 参数不同，pin **在派发前查表校验**（`modelRegistry.find()` + `hasConfiguredAuth()`），不通过则回退父模型
 并在派发结果里发声（不静默降级）。决策理由：`pi` 对不认识的 model id 只在首请求 401、**退出码仍为 0**，
 事后拿不到失败信号，只能事前查；自动的运行时故障回落（provider 当场挂/配额耗尽）故意**不做**——信号不可靠且易重试风暴，
@@ -149,8 +181,10 @@ H3b 角色默认模型已落地：档案新增可选 `model:`（必须全限定 
 `model_change opencode-go/omen-alpha`；改坏 pin 后返回体明确报 "pin was dropped … inherits the parent model"。
 已知缺口：`wait=true` 分支返回报告正文，正向情况不显示 "on model X"（仅 pin 被丢弃时附 notice）——**H3c 已补齐**：
 阻塞分支现在也输出 `ran on model X`，多顺位时附同一句 chain 行。
-H3c 模型降级链已落地（Step 1+2，2026-09-10，`npm test` 387/387）：规格、逐文件实现与全部测试见
-`doc/pi-sigma-model-fallback-design.md`。触发重议 H3b 里“自动的运行时故障回落故意不做”的是硬证据：
+H3c 模型降级链已落地（Step 1+2，2026-09-10，`npm test` 387/387）：**设计文档已删**（原文取法见 §历史文档），
+留档规格就是本节；逐文件实现与测试在 `runtime/model-chain.ts`、`runtime/model-default.ts`、`runtime/role-profile.ts`、
+`test/model-chain.test.ts`、`test/model-fallback.test.ts`、`test/role-profile.test.ts`、`test/revive-model.test.ts`。
+触发重议 H3b 里“自动的运行时故障回落故意不做”的是硬证据：
 `openai-codex` 端点在 24h 内两次以 `Error: fetch failed` ×4 + `Retry failed after 3 attempts` 挂掉
 （09-09 `f6d7a03e`、09-10 `ba6e8ada`，后者 0 token 产出）；当时的恢复全靠人工 `resume` + `model` 覆盖，
 而“为什么换、换成什么”没有任何落痕。重议后旧论据被收口成硬约束：信号不再靠猜——失败文本由 runner
@@ -161,7 +195,31 @@ H3c 模型降级链已落地（Step 1+2，2026-09-10，`npm test` 387/387）：�
 `Error: fetch failed` → 链自动推一档（台账 `index: 1`、`modelAdvances[0] = { class: "transport",
 from: codex, to: deepseek/deepseek-flash }`）、attempt 2 在 tier 2 上 completed，推送首行 `[model fallback] …`。
 同批把设计附录 B 的 provider bridge 死管线**删除**（决定 (b)：孩子其实共享真实 HOME，但扩展 provider
-的凭据通常内联在扩展里，只桥形状无用；守卫保留，用户侧替代 = 把 provider 配进 pi 自己的 config；详见设计附录 B.3）。
+的凭据通常内联在扩展里，只桥形状无用；守卫保留，用户侧替代 = 把 provider 配进 pi 自己的 config）。
+
+降级链的硬约束与不做清单（原文已删，这里就是唯一版本）：
+- **C1–C12 硬约束**（每条都有代码机制 + 测试，不是文档承诺）：顺位 ≤3、档案 `modelFallbacks` ≤2（`MAX_MODEL_TIERS`/
+  `MAX_MODEL_FALLBACKS`，解析期 throw）；推进复用同一次 `continue`、**不新增 attempt 预算**；同一模型在一个任务里最多试一次；
+  孩子的报告正文**永不**参与判定（分类器只吃 `stderr`/`error`/`failureKind`，`report` 非空直接 undefined）；
+  revive / continuation 永不自动推进；推进必须先落库再 spawn；换模型不得改变权限/工具/prompt；
+  `PI_SIGMA_MODEL_FALLBACKS` 只是**上限**（`0..2`，`off` 彻底关，非法值 = 未设 + 一次性 notice，不 throw）；
+  没有 `modelFallbacks` 的角色行为逐字不变。
+- **推进的九条触发条件**（全部满足才推进）：有声明且未到链尾；attempt **未产出报告**且未取消；`failureKind` 在白名单；
+  分类器命中 `quota`/`auth`/`transport`；非 revive；`runAttempt < maxRunAttempts`；目标模型本任务没试过；env 未关闭；未 abort。
+  判定顺序：**先判 provider 推进**（条件齐 → 换顺位 + `continue`，绝不在同一个当场挂的 provider 上重试 = 风暴），
+  否则落回既有 `canRetry`/终态逻辑。
+- **不做清单（别重新提议）**：不并行赛马、不按成本/延迟路由、不做跨任务记忆；报告非空不换；
+  `wall_timeout`/取消/权限拒绝/档案损坏不换（换了也不解决）；revive 不推进；**不给孩子任何“我的顺位”信息**；
+  不新增失败类别（推进是 sibling attempt，不是新终态）；不改 `model:`/`--tools`/权限封套/重复指纹
+  （`makeDuplicateFingerprint` 不看 model）；不加任何由**孩子输出**驱动的自动化。
+- **已接受的取舍**：`createTask` 用 `structuredClone` 存 plan（防“复用一个 plan 提交两个任务”时 `index` 串位）；
+  推进 persist 时 `status` 仍 `running`（此间崩溃 = orphan，与既有 attempt 崩溃语义一致，不另设状态）；
+  阻塞分支（`wait=true`）对所有调用多出一行 `ran on model X`——这是有意修的 H3b 缺口，不算 C12 的“逐字不变”范围。
+- **一层覆盖（2026-09-13，`e294207`）**：`/pi-sigma` 面板写 `~/.pi/agent/pi-sigma.json` 作为用户级覆盖，
+  实际优先级 = 显式 `model` 参数 > `/pi-sigma` 覆盖 > 档案 `model:` > 父会话；覆盖每次派发现读（存盘即对下一个孩子生效，
+  不需要 `/reload`），覆盖项没过 spawn 前的 registry 校验时**大声丢弃并回落到档案 pin**（不是直接落父模型），
+  配置文件坏掉 = “无覆盖” + 派发结果里一条告警，绝不让派发失败；`model` 与 `thinking` 是两条独立轴，
+  覆盖只替换它点名的那条（面板键位见 README §`/pi-sigma` 角色覆盖）。
 **rpc 后端已彻底删除**（pane 是唯一后端）：无 herdr 环境时 subagent 派发直接返回清晰拒绝
 （`subagentDispatchBlocker()`，`runtime/pane-runner.ts`），不再有 headless rpc 自动 fallback；
 `idle_timeout` 失败类别随之移除（旧台账由 `StateStore.load()` 宽容映射/丢弃），
@@ -507,7 +565,17 @@ git bundle verify ~/backups/pi-sigma-*.bundle   # 未 verify 的备份等于没�
 而 GitHub 仓库只有这一个 owner、无 fork、无第二份。若要进一步加固：推到第二个
 host（如 maxwell，需开机；目前 `Connection closed by 192.168.130.228:22`）或开 Actions artifact。
 
-## 历史文档
+## 历史文档（已删，本文是唯一活文档）
 
-- DESIGN.md / DESIGN-v2.md 已删。代码注释中的 `§x` / `D-number` 引用是历史考古指针：
-  用 `git log --diff-filter=D -- DESIGN-v2.md` 找到删除 commit，再 `git show <commit>^:DESIGN-v2.md` 查阅原文。
+原 `doc/` 的三份文档于 2026-09-13 删除，凡仍有效的结论都已并进本文；要读原文走 git 历史：
+
+```bash
+git log --diff-filter=D --oneline -- doc/          # 找到删除 commit
+D=<删除commit>
+git show $D^:doc/pi-sigma-run-sandbox-design.md            # bwrap 沙箱：更细的实测记录与 §5 六条决策
+git show $D^:doc/pi-sigma-model-fallback-design.md         # 模型降级链：C1-C12 表、分类器正则、真机 fixture
+git show $D^:doc/pi-agent-constraints-hardening-report.md  # 硬约束固化调查报告：P0/P1/P2 与逐条约束映射
+```
+
+更早的 `DESIGN.md` / `DESIGN-v2.md` 同理（代码注释里的 `§x` / `D-number` 是历史考古指针）：
+`git log --diff-filter=D -- DESIGN-v2.md` → `git show <commit>^:DESIGN-v2.md`。

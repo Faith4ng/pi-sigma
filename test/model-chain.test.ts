@@ -1,8 +1,8 @@
 /**
- * Model fallback chain — Step 1 scope (doc/pi-sigma-model-fallback-design.md):
- * `resolveModelPlan` (§6), `classifyProviderFailure` (§8) and the
- * `PI_SIGMA_MODEL_FALLBACKS` budget (§10 C11). Step 1 never advances
- * `plan.index`; the runtime advance is Step 2.
+ * Model fallback chain — Step 1 scope (spec and decision record: `TODO.md`
+ * decision log H3c; design doc deleted): `resolveModelPlan`, the
+ * `classifyProviderFailure` classifier and the `PI_SIGMA_MODEL_FALLBACKS`
+ * budget. Step 1 never advances `plan.index`; the runtime advance is Step 2.
  *
  * The transport fixture is the real-machine capture from design appendix A
  * (2026-09-09 fixer task f6d7a03e): four `Error: fetch failed` lines plus

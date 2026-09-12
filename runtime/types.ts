@@ -291,12 +291,12 @@ export interface TaskRecord {
   timeoutSeconds: number;
   model?: string;
   /**
-   * Dispatch-time model chain (design: doc/pi-sigma-model-fallback-design.md
-   * §6/§9). Absent on pre-chain records: "no chain", behaviour exactly as
-   * before the feature existed. The manager never synthesizes one.
+   * Dispatch-time model chain (spec: `TODO.md` decision log H3c). Absent on
+   * pre-chain records: "no chain", behaviour exactly as before the feature
+   * existed. The manager never synthesizes one.
    */
   modelPlan?: ModelPlan;
-  /** Audit trail of runtime tier advances (design §9); appended by the attempt loop, never by dispatch. */
+  /** Audit trail of runtime tier advances; appended by the attempt loop, never by dispatch. */
   modelAdvances?: ModelAdvanceRecord[];
   workspaceRoot?: string;
   authorizedPaths: string[];

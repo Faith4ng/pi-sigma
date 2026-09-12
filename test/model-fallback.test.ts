@@ -1,5 +1,6 @@
 /**
- * Model fallback chain — Step 2 (doc/pi-sigma-model-fallback-design.md §7/§10):
+ * Model fallback chain — Step 2 (spec and decision record: `TODO.md` decision
+ * log H3c; design doc deleted):
  * the runtime advance inside the attempt loop, its nine trigger conditions,
  * the C2/C7/C9 witnesses and the C12 verbatim guards. Harness style follows
  * `test/revive-model.test.ts` (TrackingStore + per-attempt runner recording),
