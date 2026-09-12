@@ -7,7 +7,7 @@ tools:
   - edit
   - write
   - run
-model: openai-codex/gpt-5.6-sol
+model: openai-codex/gpt-5.6-sol:high
 modelFallbacks:
   - parent
 ---
