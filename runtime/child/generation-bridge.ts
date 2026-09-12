@@ -375,10 +375,9 @@ export default function registerGenerationBridge(pi: ExtensionAPI): void {
   const boundary = (): void => guarded(() => heartbeat.boundary());
   if (trackTools) {
     // Count the events; read nothing from them. `tool_execution_update` is
-    // deliberately NOT a source: sigma's fixer `run` buffers its whole output and
-    // never streams an update, so subscribing to it would add nothing and invite
-    // someone to start forwarding its payload. An update that never arrives is
-    // exactly the case this channel exists to cover.
+    // deliberately NOT a source: fixer `run` now publishes bounded partial UI
+    // snapshots, including elapsed-status heartbeats. They are not new process
+    // activity and must not be forwarded or treated as this bridge's evidence.
     pi.on("tool_execution_start", () => {
       guarded(() => {
         heartbeat.toolStart();

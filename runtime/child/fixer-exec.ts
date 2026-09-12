@@ -1,10 +1,11 @@
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { chmodSync, mkdtempSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { ensureDirectoryWithoutSymlinks, safeTempRoot, WorkspacePolicyError } from "../path-policy.ts";
-import { capOutput, validateExecRequest } from "./exec-policy.ts";
+import { validateExecRequest } from "./exec-policy.ts";
 
 /**
  * `run` — a verification-only command tool for fixer children (D19).
@@ -19,6 +20,8 @@ import { capOutput, validateExecRequest } from "./exec-policy.ts";
 const DEFAULT_TIMEOUT_SECONDS = 300;
 const MAX_TIMEOUT_SECONDS = 1800;
 const KILL_GRACE_MS = 5_000;
+const PROGRESS_UPDATE_MS = 250;
+const OUTPUT_MAX_CHARS = 20_000;
 const RUN_ENV_PASSTHROUGH = new Set(["PATH", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "TZ", "CI"]);
 const CREDENTIAL_ENV_NAME = /KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|COOKIE|AUTH/i;
 let resolvedRunHome: string | undefined;
@@ -121,6 +124,45 @@ export interface TrackedProcess {
   startTime: string;
 }
 
+/**
+ * A bounded equivalent of `capOutput(text)`: retain enough for its head/tail
+ * rendering while a command runs, instead of retaining an unbounded transcript
+ * and capping only after the child exits.
+ */
+class BoundedOutput {
+  private readonly maxChars: number;
+  private readonly headLimit: number;
+  private readonly tailLimit: number;
+  private head = "";
+  private tail = "";
+  private totalChars = 0;
+
+  constructor(maxChars = OUTPUT_MAX_CHARS) {
+    this.maxChars = maxChars;
+    this.headLimit = Math.floor(maxChars * 0.6);
+    this.tailLimit = maxChars - this.headLimit;
+  }
+
+  append(text: string): void {
+    if (!text) return;
+    this.totalChars += text.length;
+    if (this.head.length < this.headLimit) this.head += text.slice(0, this.headLimit - this.head.length);
+    this.tail = (this.tail + text).slice(-this.maxChars);
+  }
+
+  result(): { text: string; truncated: boolean } {
+    if (this.totalChars <= this.maxChars) return { text: this.tail, truncated: false };
+    return {
+      text: `${this.head}\n\n[... ${this.totalChars - this.maxChars} chars elided ...]\n\n${this.tail.slice(-this.tailLimit)}`,
+      truncated: true,
+    };
+  }
+
+  get hasOutput(): boolean {
+    return this.totalChars > 0;
+  }
+}
+
 /** Read field 22 from procfs stat without being confused by spaces/parens in comm. */
 export function readProcessStartTime(pid: number): string | undefined {
   try {
@@ -216,7 +258,7 @@ export const runTool = defineTool({
   description:
     "Run one allowlisted verification command (npm test, a repo probe/verify script, read-only git, or herdr status reads) and return its exit code and output. Not a shell: argv only, allowlisted programs, no writes to git state, no spawning agents.",
   parameters,
-  async execute(_toolCallId, params, signal, _onUpdate, ctx): Promise<{ content: Array<{ type: "text"; text: string }>; details: ExecDetails }> {
+  async execute(_toolCallId, params, signal, onUpdate, ctx): Promise<{ content: Array<{ type: "text"; text: string }>; details: ExecDetails }> {
     // Verify the same tree the file tools edit. `process.cwd()` only happened to
     // agree with the session cwd while the pane started in workspaceRoot; once
     // they diverge a fixer reports "verified" about files it never touched.
@@ -251,11 +293,30 @@ export const runTool = defineTool({
     }
     const startedAt = Date.now();
 
+    const stdout = new BoundedOutput();
+    const stderr = new BoundedOutput();
+    const render = (status: string, durationMs: number, outcome?: { code: number | null; signal: NodeJS.Signals | null; spawnError?: string }) => {
+      const cappedStdout = stdout.result();
+      const cappedStderr = stderr.result();
+      const running = status === "running";
+      const header = [
+        `$ ${decision.argv.join(" ")}`,
+        running
+          ? `status=running elapsed=${Math.round(durationMs / 1000)}s ${stdout.hasOutput || stderr.hasOutput ? "output received" : "no output yet (process is still running)"}`
+          : `status=${status} exit=${outcome?.code ?? "null"} signal=${outcome?.signal ?? "none"} ${Math.round(durationMs / 1000)}s`,
+        "",
+      ].join("\n");
+      const body = [
+        cappedStdout.text.trim() ? `# stdout\n${cappedStdout.text}` : "",
+        cappedStderr.text.trim() ? `# stderr\n${cappedStderr.text}` : "",
+        outcome?.spawnError ? `# spawn error\n${outcome.spawnError}` : "",
+      ].filter(Boolean).join("\n\n");
+      return { text: `${header}${body || (running ? "(status update; no process output yet)" : "(no output)")}`, cappedStdout, cappedStderr };
+    };
+
     const outcome = await new Promise<{
       code: number | null;
       signal: NodeJS.Signals | null;
-      stdout: string;
-      stderr: string;
       timedOut: boolean;
       aborted: boolean;
       spawnError?: string;
@@ -266,12 +327,30 @@ export const runTool = defineTool({
         detached: true,
         env: childEnv,
       });
-      let stdout = "";
-      let stderr = "";
+      const stdoutDecoder = new StringDecoder("utf8");
+      const stderrDecoder = new StringDecoder("utf8");
       let timedOut = false;
       let aborted = false;
       let settled = false;
       const knownDescendants = new Map<number, TrackedProcess>();
+      const emitRunning = () => {
+        if (settled) return;
+        const durationMs = Date.now() - startedAt;
+        const rendered = render("running", durationMs);
+        // This is Pi's partial-result channel, not process output forwarding:
+        // all process text remains labelled stdout/stderr in the snapshot.
+        onUpdate?.({
+          content: [{ type: "text", text: rendered.text }],
+          details: {
+            status: "running",
+            argv: decision.argv,
+            durationMs,
+            truncated: rendered.cappedStdout.truncated || rendered.cappedStderr.truncated,
+          },
+        });
+      };
+      const progressTimer = setInterval(emitRunning, PROGRESS_UPDATE_MS);
+      progressTimer.unref();
       const descendantTracker = setInterval(() => {
         if (!child.pid) return;
         for (const pid of descendantPids(child.pid)) {
@@ -313,10 +392,15 @@ export const runTool = defineTool({
       const settle = (code: number | null, sig: NodeJS.Signals | null, spawnError?: string) => {
         if (settled) return;
         settled = true;
+        // Flush only decoded trailing bytes into the final result. Never emit a
+        // post-settle partial update, so a timeout/abort cannot repaint success.
+        stdout.append(stdoutDecoder.end());
+        stderr.append(stderrDecoder.end());
         clearTimeout(timer);
+        clearInterval(progressTimer);
         clearInterval(descendantTracker);
         signal?.removeEventListener("abort", onAbort);
-        resolvePromise({ code, signal: sig, stdout, stderr, timedOut, aborted, spawnError });
+        resolvePromise({ code, signal: sig, timedOut, aborted, spawnError });
       };
 
       const escalate = () => reapGroup();
@@ -336,11 +420,14 @@ export const runTool = defineTool({
       }
 
       child.stdout.on("data", (chunk: Buffer) => {
-        stdout += chunk.toString();
+        if (!settled) stdout.append(stdoutDecoder.write(chunk));
       });
       child.stderr.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString();
+        if (!settled) stderr.append(stderrDecoder.write(chunk));
       });
+      // Give the user immediate positive feedback even before the first stream
+      // chunk. Subsequent cumulative snapshots are capped and throttled above.
+      emitRunning();
       child.on("error", (error) => settle(null, null, error.message));
       child.on("close", (code, sig) => {
         // A pgid survives its leader. Reap immediately so a script cannot leave
@@ -352,8 +439,8 @@ export const runTool = defineTool({
     });
 
     const durationMs = Date.now() - startedAt;
-    const cappedStdout = capOutput(outcome.stdout);
-    const cappedStderr = capOutput(outcome.stderr);
+    const cappedStdout = stdout.result();
+    const cappedStderr = stderr.result();
     const status = outcome.spawnError
       ? "spawn_failed"
       : outcome.timedOut
@@ -364,19 +451,10 @@ export const runTool = defineTool({
             ? "passed"
             : "failed";
 
-    const header = [
-      `$ ${decision.argv.join(" ")}`,
-      `status=${status} exit=${outcome.code ?? "null"} signal=${outcome.signal ?? "none"} ${Math.round(durationMs / 1000)}s`,
-      "",
-    ].join("\n");
-    const body = [
-      cappedStdout.text.trim() ? `# stdout\n${cappedStdout.text}` : "",
-      cappedStderr.text.trim() ? `# stderr\n${cappedStderr.text}` : "",
-      outcome.spawnError ? `# spawn error\n${outcome.spawnError}` : "",
-    ].filter(Boolean).join("\n\n");
+    const rendered = render(status, durationMs, outcome);
 
     return {
-      content: [{ type: "text", text: `${header}${body || "(no output)"}` }],
+      content: [{ type: "text", text: rendered.text }],
       details: {
         status,
         argv: decision.argv,

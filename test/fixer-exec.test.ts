@@ -28,15 +28,22 @@ after(() => {
   rmSync(runScratch, { recursive: true, force: true });
 });
 
-async function executeNodeScript(workspace: string, script: string, timeoutSeconds = 10): Promise<any> {
+async function executeNodeScript(
+  workspace: string,
+  script: string,
+  timeoutSeconds = 10,
+  options: { signal?: AbortSignal; onUpdate?: (update: any) => void } = {},
+): Promise<any> {
   return (runTool as any).execute(
     "test-call",
     { command: ["node", script], timeoutSeconds },
-    new AbortController().signal,
-    undefined,
+    options.signal ?? new AbortController().signal,
+    options.onUpdate,
     { cwd: workspace },
   );
 }
+
+const sleep = (milliseconds: number): Promise<void> => new Promise((resolvePromise) => setTimeout(resolvePromise, milliseconds));
 
 async function waitForPidGone(pid: number, timeoutMs = 3_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -378,6 +385,86 @@ test("reapTracked signals a pid whose start time still matches", async () => {
   reapTracked([{ pid: child.pid, startTime }], "SIGTERM");
   await closed;
   await waitForPidGone(child.pid);
+});
+
+test("run streams cumulative partial snapshots and labels quiet elapsed status", async () => {
+  const workspace = tempDir("pi-sigma-run-progress-");
+  const script = join(workspace, "progress.js");
+  writeFileSync(script, `
+    process.stdout.write("first\\n");
+    setTimeout(() => process.stdout.write("second\\n"), 500);
+    setTimeout(() => process.exit(0), 850);
+  `);
+  const updates: any[] = [];
+  const result = await executeNodeScript(workspace, script, 5, { onUpdate: (update) => updates.push(update) });
+  assert.equal(result.details.status, "passed");
+  assert.ok(updates.length >= 3, "startup and throttled partial updates are emitted");
+  assert.ok(updates.every((update) => update.details.status === "running"));
+  const firstOnly = updates.find((update) => /first/.test(update.content[0].text) && !/second/.test(update.content[0].text));
+  const cumulative = updates.find((update) => /first/.test(update.content[0].text) && /second/.test(update.content[0].text));
+  assert.ok(firstOnly, "a close-preceding partial includes the first output");
+  assert.ok(cumulative, "later partial is a cumulative snapshot, not a second-output delta");
+
+  const quietScript = join(workspace, "quiet.js");
+  writeFileSync(quietScript, "setTimeout(() => process.exit(0), 800);\n");
+  const quietUpdates: any[] = [];
+  await executeNodeScript(workspace, quietScript, 5, { onUpdate: (update) => quietUpdates.push(update) });
+  assert.ok(quietUpdates.length >= 2, "quiet process receives periodic status updates");
+  assert.ok(quietUpdates.every((update) => /status=running elapsed=/.test(update.content[0].text)));
+  assert.ok(quietUpdates.some((update) => /no output yet \(process is still running\)/.test(update.content[0].text)));
+});
+
+test("run bounds large output and decodes UTF-8 across chunks", async () => {
+  const workspace = tempDir("pi-sigma-run-output-");
+  const huge = join(workspace, "huge.js");
+  writeFileSync(huge, "process.stdout.write('x'.repeat(100000) + 'TAIL');\n");
+  const largeResult = await executeNodeScript(workspace, huge);
+  assert.equal(largeResult.details.status, "passed");
+  assert.equal(largeResult.details.truncated, true);
+  assert.match(largeResult.content[0].text, /chars elided/);
+  assert.match(largeResult.content[0].text, /TAIL/);
+  assert.ok(largeResult.content[0].text.length < 21_000, "rendered output remains bounded");
+
+  const utf8 = join(workspace, "utf8.js");
+  writeFileSync(utf8, `
+    process.stdout.write(Buffer.from([0xe2]));
+    setTimeout(() => process.stdout.write(Buffer.from([0x82, 0xac, 0x0a])), 350);
+    setTimeout(() => process.exit(0), 650);
+  `);
+  const updates: any[] = [];
+  const utf8Result = await executeNodeScript(workspace, utf8, 5, { onUpdate: (update) => updates.push(update) });
+  assert.match(utf8Result.content[0].text, /€/);
+  assert.doesNotMatch(utf8Result.content[0].text, /�/);
+  assert.ok(updates.some((update) => /€/.test(update.content[0].text)));
+  assert.ok(updates.every((update) => !/�/.test(update.content[0].text)));
+});
+
+test("timeout and abort settle once and stop partial updates", async () => {
+  const workspace = tempDir("pi-sigma-run-stop-updates-");
+  const script = join(workspace, "wait.js");
+  writeFileSync(script, "setInterval(() => {}, 1000);\n");
+
+  const timeoutUpdates: any[] = [];
+  const timeoutResult = await executeNodeScript(workspace, script, 1, { onUpdate: (update) => timeoutUpdates.push(update) });
+  assert.equal(timeoutResult.details.status, "timeout");
+  const timeoutCount = timeoutUpdates.length;
+  await sleep(600);
+  assert.equal(timeoutUpdates.length, timeoutCount, "timeout clears the progress timer");
+
+  const controller = new AbortController();
+  const abortUpdates: any[] = [];
+  const abortResultPromise = executeNodeScript(workspace, script, 5, {
+    signal: controller.signal,
+    onUpdate: (update) => {
+      abortUpdates.push(update);
+      if (abortUpdates.length === 2) controller.abort();
+    },
+  });
+  const abortResult = await abortResultPromise;
+  assert.equal(abortResult.details.status, "aborted");
+  const abortCount = abortUpdates.length;
+  await sleep(600);
+  assert.equal(abortUpdates.length, abortCount, "abort clears the progress timer");
 });
 
 test("timeout reclaims a detached grandchild process", async () => {
