@@ -6,7 +6,10 @@ import { resolve } from "node:path";
 import { installAutoName } from "./auto-name.ts";
 import { installSessionCompatibility, uninstallSessionCompatibility } from "./compatibility.ts";
 import { modelFallbackBudget, resolveModelPlan } from "./model-chain.ts";
+import { vetModelReference } from "./model-default.ts";
+import { loadRoleConfig, resolveRolePin } from "./role-config.ts";
 import { loadRoleProfile, profileFallbackNotice } from "./role-profile.ts";
+import { registerRoleSettingsCommand } from "./role-settings.ts";
 import {
   RESULT_CUSTOM_TYPE,
   STALLED_CUSTOM_TYPE,
@@ -198,17 +201,25 @@ async function resolveSpawnContext(ctx: ExtensionContext, params: SpawnParams): 
     ? resolveAuthorizedRoots(ctx.cwd, workspaceRoot, params.authorizedPaths ?? [])
     : undefined;
   const parentModel = ctx.model ? `${(ctx.model as any).provider}/${(ctx.model as any).id}` : undefined;
-  // Read the profile here as well as in the manager: the model has to be decided
-  // before the task record is built, and the pin is role configuration, so the
-  // profile file stays the single source of truth (no cache, edit + respawn).
+  // Read both configuration tiers here as well as the profile in the manager:
+  // explicit `model` argument > /pi-sigma override > profile `model:` > parent.
+  // The model has to be decided before the task record is built, and neither
+  // source is cached, so an edit plus the next spawn is enough to apply it.
   const profile = loadRoleProfile(params.role);
+  const roleConfig = loadRoleConfig();
+  const rolePin = resolveRolePin({
+    profilePin: profile.model,
+    override: roleConfig.config.roles[params.role],
+    vet: (ref) => vetModelReference(ref, (provider, modelId) => isModelAvailable(ctx, provider, modelId)),
+    parent: parentModel,
+  });
   // Step 1 of the fallback chain (design §6): resolve the whole plan at
   // dispatch and hand it to the manager for the record. The runtime advance
   // (reading `plan.index`) is Step 2 and deliberately absent here.
   const budget = modelFallbackBudget();
   const resolution = resolveModelPlan({
     requested: params.model,
-    pinned: profile.model,
+    pinned: rolePin.pin,
     fallbacks: profile.modelFallbacks,
     parent: parentModel,
     maxFallbacks: budget.cap,
@@ -217,12 +228,16 @@ async function resolveSpawnContext(ctx: ExtensionContext, params: SpawnParams): 
   });
   const plan = resolution.plan;
   const model = plan.tiers[0]?.model;
-  // Every independent degradation is surfaced, in order: chain tiers the plan
-  // read and then dropped, a profile file it never saw, and an invalid
-  // PI_SIGMA_MODEL_FALLBACKS value. The plan only reports tiers it dropped; a
-  // profile it never saw looks to it exactly like a role that declares no
-  // fallbacks, so the unreadable case is reported here.
+  // Every independent degradation is surfaced, in order: applicable config
+  // warnings, a dropped override, chain tiers the plan read and then dropped,
+  // a profile file it never saw, and an invalid PI_SIGMA_MODEL_FALLBACKS value.
+  // The plan only reports tiers it dropped; a profile it never saw looks to it
+  // exactly like a role that declares no fallbacks, so it is reported here.
   const notices = [
+    ...roleConfig.warnings
+      .filter((warning) => warning.role === undefined || warning.role === params.role)
+      .map((warning) => warning.message),
+    rolePin.notice,
     resolution.notice,
     profileFallbackNotice(params.role, profile, model),
     budget.notice,
@@ -1031,6 +1046,8 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       }
     },
   });
+
+  registerRoleSettingsCommand(pi);
 
   pi.registerCommand("board", {
     description: "Open the Pi Sigma session board (keys shown in the panel footer)",

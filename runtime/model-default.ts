@@ -60,7 +60,9 @@ export interface ChildModelResolution {
 
 export type ThinkingEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
-const THINKING_EFFORTS: ReadonlySet<string> = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+export const THINKING_EFFORT_LEVELS: readonly ThinkingEffort[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+const THINKING_EFFORTS: ReadonlySet<string> = new Set(THINKING_EFFORT_LEVELS);
 
 /**
  * Split the thinking suffix understood by `pi --model` from a model reference.

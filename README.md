@@ -12,7 +12,7 @@
 ```bash
 npm run install             # = pi install . 把本仓库登记进 settings.json 的 packages
 npm run verify:install      # 校验登记生效且无旧部署残留
-npm test                    # 255 项单测 + typecheck，不调模型
+npm test                    # 456 项单测 + typecheck，不调模型
 ```
 
 然后在当前 pi 会话里执行 `/reload`（改 `runtime/` 任何文件都只需 `/reload`，入口也在其中）。
@@ -35,6 +35,7 @@ npm test                    # 255 项单测 + typecheck，不调模型
 | `/tasks` | Job Board：活跃/排队/未对账、follow-up、revive 次数、可续跑标记 | |
 | `/live` | 把 herdr 焦点切到孩子的真实 tab；tab 已回收则按 session 重开只读 `↺` tab；都不适用才回落只读 overlay | 多个孩子在跑时进 chooser：`↑/↓` 选、Enter/1-9 跳 tab、`t` 看 transcript、`r` 刷新、Esc 关（提示串在 `runtime/live-viewer.ts:344`） |
 | `/board` | 会话 board（本扩展的 session picker）：父子森林 + 搜索 + 折叠 + 改名 + 删组；`/resume` 也走它 | 键位见下表 |
+| `/pi-sigma` | 按角色交互设置孩子的模型与 thinking effort | 写入 `~/.pi/agent/pi-sigma.json`；绝不改 `runtime/agents/*.md` |
 
 原生 `/session`（pi builtin，打印 tokens / 费用统计）**不再被接管**：pi 先分发 builtin 命令、再看扩展命令，
 扩展抢不到这个名字（早先的 `/session` 劫持只能靠改 `InteractiveMode.prototype` 做到，代价是丢掉 pi 唯一的
@@ -123,7 +124,7 @@ frontmatter 还可以写一个可选的 `model:`，表示**这个角色的默认
 `opencode-go/glm-5.3-flash:max`，`fixer` 钉在 `openai-codex/gpt-5.6-sol:high`——只读任务用轻模型、改代码用强模型）。派发时的优先级：
 
 ```
-显式 model 参数  >  角色档案 model:  >  继承父会话模型
+显式 model 参数  >  /pi-sigma override  >  角色档案 model:  >  继承父会话模型
 ```
 
 与 `model` 参数不同，档案里的 pin **会在派发前查表校验**（`runtime/model-default.ts`）：模型不存在
@@ -136,6 +137,24 @@ frontmatter 还可以写一个可选的 `model:`，表示**这个角色的默认
   裸 id 有歧义，校验会直接拒绝。
 - 每次派发都重读档案、无缓存：**改这一行 + 下次派发即生效，不用 `/reload`**（新增 `model:` 这个键本身
   属于代码改动，需要 `/reload`）。
+
+#### `/pi-sigma` 角色覆盖
+
+`/pi-sigma` 把用户级覆盖写到 `~/.pi/agent/pi-sigma.json`，不会改动仓库里的 `runtime/agents/*.md`：
+
+```json
+{
+  "version": 1,
+  "roles": {
+    "explorer": { "model": "opencode-go/glm-5.3-flash", "thinking": "max" }
+  }
+}
+```
+
+完整优先级是 `显式 model 参数 > /pi-sigma override > 角色档案 model: > 继承父会话`。`model` 保存不带
+thinking 后缀的 `provider/id`，`thinking` 单独保存为七档之一；两条轴可以各自继承，也可以独立覆盖。
+每次派发都重新读取此文件。覆盖模型不可用时，只丢弃这次覆盖并回退到角色档案 pin（而不是直接跳到父会话），
+同时在派发结果中明确说明丢弃原因与实际回退目标。
 
 #### 运行期降级链：`modelFallbacks:`
 
