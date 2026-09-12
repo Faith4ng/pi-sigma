@@ -81,7 +81,7 @@ socket，而沙箱 HOME 会让它去 `<scratch>/run-home/.config/herdr/herdr.soc
 #### 孩子的默认模型：`model:` 钉住
 
 frontmatter 还可以写一个可选的 `model:`，表示**这个角色的默认模型**（当前 `explorer`/`librarian` 钉在
-`opencode-go/deepseek-v4-flash:high`，`fixer` 钉在 `openai-codex/gpt-5.6-sol`——只读任务用轻模型、改代码用强模型）。派发时的优先级：
+`opencode-go/deepseek-v4-flash:max`，`fixer` 钉在 `openai-codex/gpt-5.6-sol:high`——只读任务用轻模型、改代码用强模型）。派发时的优先级：
 
 ```
 显式 model 参数  >  角色档案 model:  >  继承父会话模型
@@ -106,7 +106,7 @@ pin 只在**派发前**查表校验；provider 当场挂或配额耗尽发生在
 列表（最多 2 条，与 `tools:` 一样支持块列表与内联两种写法）。三个角色当前都是：
 
 ```yaml
-model: openai-codex/gpt-5.6-sol
+model: openai-codex/gpt-5.6-sol:high   # 这是 fixer 的 pin；explorer/librarian 是 opencode-go/deepseek-v4-flash:max
 modelFallbacks:
   - parent          # 符号：父会话当前模型，派发期解析成具体 provider/id
 ```
