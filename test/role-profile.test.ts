@@ -191,8 +191,8 @@ test("the shipped runtime/agents profiles equal the built-in fallback (drift gua
     assert.ok(splitModelRef(file.model ?? ""), `${role}.md must pin a fully qualified "provider/model" default`);
   }
   assert.equal(loadRoleProfile("explorer").source, "file");
-  assert.equal(loadRoleProfile("explorer").model, "opencode-go/deepseek-v4-flash:max");
-  assert.equal(loadRoleProfile("librarian").model, "opencode-go/deepseek-v4-flash:max");
+  assert.equal(loadRoleProfile("explorer").model, "opencode-go/glm-5.3-flash:max");
+  assert.equal(loadRoleProfile("librarian").model, "opencode-go/glm-5.3-flash:max");
   assert.equal(loadRoleProfile("fixer").model, "openai-codex/gpt-5.6-sol:high");
 });
 
