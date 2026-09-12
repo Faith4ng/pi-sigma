@@ -4,7 +4,7 @@ tools:
   - grep
   - find
   - ls
-model: opencode-go/deepseek-v4-flash:high
+model: opencode-go/deepseek-v4-flash:max
 modelFallbacks:
   - parent
 ---

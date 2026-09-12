@@ -6,7 +6,7 @@ tools:
   - ls
   - web_search
   - web_fetch
-model: opencode-go/deepseek-v4-flash:high
+model: opencode-go/deepseek-v4-flash:max
 modelFallbacks:
   - parent
 ---
