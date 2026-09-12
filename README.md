@@ -3,7 +3,7 @@
 把 `subagent` 委派变成日常可用的工具：每个孩子（child）在**自己的 herdr tab 里跑一个真实 pi 会话**，
 你能看、能插话、能续跑；结果以折叠卡回到父会话；孩子卡在"等真人"时会主动提醒你。
 
-- 待办、实测约束、已知风险、设计留档：[TODO.md](./TODO.md)（**唯一活文档**：设计与审计文档均已删，原文取法见该文件 §历史文档；一切以代码与 TODO 为准）
+- 待办、实测约束、已知风险、设计留档：[TODO.md](./TODO.md)（**唯一活文档**：设计与审计文档均已删，原文取法见该文件 §6；一切以代码与 TODO 为准）
 - Runtime 源码：[`runtime/`](./runtime/) ｜ 扩展入口：[`runtime/main.ts`](./runtime/main.ts)（default export 即扩展工厂）
 - 生效位置：以 **path source 包**登记在 `~/.pi/agent/settings.json` 的 `packages`（`../../Projects/pi-sigma`）
 
@@ -160,7 +160,7 @@ thinking 后缀的 `provider/id`，`thinking` 单独保存为七档之一；两�
 
 pin 只在**派发前**查表校验；provider 当场挂或配额耗尽发生在运行期，pin 拦不住。现状是 `pi` 会因为
 `Error: fetch failed` 重试 3 次后放弃、**进程退出码仍是 0**，孩子最终以 `missing_report` 终态化——
-本机 24h 内撞了两次（见 `TODO.md` §决策留档 H3c）。所以档案还可以写一个可选的 `modelFallbacks:`
+本机 24h 内撞了两次。所以档案还可以写一个可选的 `modelFallbacks:`
 列表（最多 2 条，与 `tools:` 一样支持块列表与内联两种写法）。三个角色当前都是：
 
 ```yaml
@@ -248,6 +248,8 @@ assistant `stopReason:"aborted"`；tool 写 `toolResult.details.status:"aborted"
 | `PI_SIGMA_PANE_LIVENESS_AFTER_MS` | `45000` | 静默多久后开始读子会话 pane footer 的 `↑/↓` token 计数作为补充活动证据。`0` = 关闭该探针。只认两次采样之间的**计数变化**，且刻意排除时钟与 spinner；实测 footer 的 usage 累计也可能直到整条消息结束才跳，所以它不能覆盖 thinking-only 长回合 |
 | `PI_SIGMA_GENERATION_REFRESH_MS` | `15000` | 子进程内 `message_update` 生成心跳的最小发布间隔；实测 thinking-only 回合中 herdr 状态/计数器、转录 mtime、pane 正文和 footer usage 可同时静止 196s～462s，只有 provider delta 事件仍在动。只数事件次数，不读取正文；`tokens.sigma_gen` 带 TTL，孩子死亡后自行过期 |
 | `PI_SIGMA_GENERATION_BRIDGE` | 开 | `=0` 完全关闭通过 herdr `tokens` 通道发布的子进程生成心跳；默认与 footer 活性探针并存，任一出现**采样间变化**都算活动 |
+| `PI_SIGMA_TOOL_INFLIGHT` | 开 | 工具在飞期间也算活动（否则长而静默的命令会假报 stalled）。两条腿：孩子侧在同一个 `tokens` 心跳里发“工具在飞”心跳，父侧另有一条转录兜底（末条 assistant 以未配对 `toolCall` 结尾）。`=0` 同时关掉两条腿，退回旧行为 |
+| `PI_SIGMA_TOOL_INFLIGHT_MAX_MS` | `900000` | 从本轮第一个工具起算的上界：到点后不再算活动，token 自然 TTL 过期 → 真挂死的工具仍能被报出来。两条腿共用这一个值 |
 
 > herdr 的 `state_labels` 是固定词表，新键会被服务端拒收；任意键元数据（包括生成心跳）必须使用 `tokens`。
 | `PI_SIGMA_TAB_TTL_MS` | `300000` | 孩子结束后其 tab 的保留时长 |
@@ -362,7 +364,7 @@ npm run verify:pane:manager       # TaskManager 驱动 pane：duplicate guard、
 
 私有远端：[`Faith4ng/pi-sigma`](https://github.com/Faith4ng/pi-sigma)（GitHub，**private**；仓库与本地目录同名）。
 每个里程碑 `git push origin --all && git push origin --tags`；更细的备份口径、远端/本地对照方法见
-TODO.md「备份」节，**未推送量的正确算法以那里为准**（对着各自远端的对应分支算，别拿 main 当基准）。
+TODO.md §1.2，**未推送量的正确算法以那里为准**（对着各自远端的对应分支算，别拿 main 当基准）。
 
 ## 借鉴来源
 

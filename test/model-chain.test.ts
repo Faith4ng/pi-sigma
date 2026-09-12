@@ -1,6 +1,6 @@
 /**
- * Model fallback chain — Step 1 scope (spec and decision record: `TODO.md`
- * decision log H3c; design doc deleted): `resolveModelPlan`, the
+ * Model fallback chain — Step 1 scope (invariants: `TODO.md` §4.2; design doc
+ * deleted, recovery command in that file's §6): `resolveModelPlan`, the
  * `classifyProviderFailure` classifier and the `PI_SIGMA_MODEL_FALLBACKS`
  * budget. Step 1 never advances `plan.index`; the runtime advance is Step 2.
  *

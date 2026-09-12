@@ -1,8 +1,9 @@
 /**
- * Provider/model fallback chain — Step 1 + Step 2 of the feature whose spec and
- * decision record live in `TODO.md` (decision log H3c; the design doc itself is
- * deleted — the recovery command is in that file's §历史文档): dispatch-time
- * plan resolution, the provider-failure classifier, the
+ * Provider/model fallback chain — Step 1 + Step 2. The spec is this module plus
+ * `test/model-chain.test.ts` / `test/model-fallback.test.ts`; the design doc was
+ * deleted (recovery command in `TODO.md` §6) and the invariants it must not
+ * break are in `TODO.md` §4.2. Dispatch-time plan resolution, the
+ * provider-failure classifier, the
  * `PI_SIGMA_MODEL_FALLBACKS` budget (an upper bound only) and the runtime
  * tier-advance predicate (`nextModelTier` — the attempt loop itself lives in
  * `task-manager.ts`).

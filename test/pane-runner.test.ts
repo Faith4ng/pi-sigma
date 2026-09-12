@@ -6,7 +6,7 @@
  */
 import assert from "node:assert/strict";
 import type { ChildRunOptions } from "../runtime/types.ts";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, rmSync } from "node:fs";
 import { buildBlockedLabel, decodeBlockedSignal } from "../runtime/blocked-policy.ts";
 import { Herdr } from "../runtime/herdr.ts";
 import { join } from "node:path";
@@ -22,6 +22,9 @@ import {
   focusChildTab,
   generationEvidence,
   GENERATION_PHASE,
+  pendingToolCallEntry,
+  TOOL_PHASE,
+  transcriptToolInFlightMs,
   initializeChildTabReaping,
   FINISHED_PANE_TTL_MS,
   herdrStateCandidates,
@@ -138,14 +141,88 @@ test("activity-only phase names are shared constants, not stringly-typed contrac
   // them: renaming either must be one edit.
   assert.equal(PANE_LIVENESS_PHASE, "child is producing output");
   assert.equal(GENERATION_PHASE, "child provider generation heartbeat");
+  assert.equal(TOOL_PHASE, "child tool execution heartbeat");
+  assert.notEqual(TOOL_PHASE, GENERATION_PHASE, "a tool tick must not be reported as provider output");
 });
 
 test("generation metadata requires motion between parent samples", () => {
-  assert.deepEqual(generationEvidence(undefined, "0:42"), { value: "0:42", evidence: false });
-  assert.deepEqual(generationEvidence("0:42", "0:42"), { value: "0:42", evidence: false });
-  assert.deepEqual(generationEvidence("0:42", "0:43"), { value: "0:43", evidence: true });
-  assert.deepEqual(generationEvidence("0:43", undefined), { value: "0:43", evidence: false });
-  assert.deepEqual(generationEvidence("0:43", ""), { value: "0:43", evidence: false });
+  assert.deepEqual(generationEvidence(undefined, "0:42"), { value: "0:42", evidence: false, kind: "delta" });
+  assert.deepEqual(generationEvidence("0:42", "0:42"), { value: "0:42", evidence: false, kind: "delta" });
+  assert.deepEqual(generationEvidence("0:42", "0:43"), { value: "0:43", evidence: true, kind: "delta" });
+  assert.deepEqual(generationEvidence("0:43", undefined), { value: "0:43", evidence: false, kind: "delta" });
+  assert.deepEqual(generationEvidence("0:43", ""), { value: "0:43", evidence: false, kind: "delta" });
+});
+
+test("generation evidence says WHICH segment moved: a silent tool is not provider output", () => {
+  // The shape of the false positive this fixes: count frozen at 0, only `t` moving.
+  assert.deepEqual(generationEvidence("2:0:t7", "2:0:t8"), { value: "2:0:t8", evidence: true, kind: "tool" });
+  assert.deepEqual(generationEvidence("2:0:t8", "2:0:t8"), { value: "2:0:t8", evidence: false, kind: "delta" });
+  // A delta on its own stays attributed to the generation heartbeat.
+  assert.deepEqual(generationEvidence("2:41:t0", "2:42:t0"), { value: "2:42:t0", evidence: true, kind: "delta" });
+  // A turn boundary resets both counters; the delta is the stronger claim.
+  assert.deepEqual(generationEvidence("2:41:t9", "3:0:t0"), { value: "3:0:t0", evidence: true, kind: "delta" });
+
+  // Mixed-state formats, all of which must keep working:
+  //  - parent new / child old (a `/reload` while a pre-fix child is running)
+  //  - `PI_SIGMA_TOOL_INFLIGHT=0`, whose child publishes the old two-segment token
+  assert.deepEqual(generationEvidence("2:41", "2:42"), { value: "2:42", evidence: true, kind: "delta" });
+  assert.deepEqual(generationEvidence("2:0:t9", "3:0"), { value: "3:0", evidence: true, kind: "delta" });
+  assert.deepEqual(generationEvidence("3:0", "3:0:t1"), { value: "3:0:t1", evidence: true, kind: "delta" });
+
+  // Missing, blank, non-string and unchanged tokens preserve the baseline. None of
+  // them may manufacture motion, whatever their segment count.
+  for (const stale of [undefined, "", "   ", 42, {}, null]) {
+    assert.deepEqual(generationEvidence("3:0:t1", stale), { value: "3:0:t1", evidence: false, kind: "delta" }, String(stale));
+  }
+  // An expired-but-unchanged tool token is not evidence either: this is the case
+  // the ceiling relies on, where the wedged tool's token simply stops arriving.
+  assert.deepEqual(generationEvidence("3:0:t1", "3:0:t1"), { value: "3:0:t1", evidence: false, kind: "delta" });
+});
+
+test("an unanswered tool call is one predicate, shared by the report reader and the supervisor", () => {
+  const midWork = [user("go"), assistant(text("looking now"), toolCall())];
+  assert.notEqual(pendingToolCallEntry(midWork), undefined, "the newest message is an assistant tool call");
+  // The same shape `lastSettledReport` refuses to call a report.
+  assert.equal(lastSettledReport(midWork), null);
+
+  // Answered: the tool result is the newest message, so nothing is in flight.
+  assert.equal(pendingToolCallEntry([...midWork, toolResult()]), undefined);
+  // A settled report, and an unanswered steer, are both "no tool in flight".
+  assert.equal(pendingToolCallEntry([user("go"), assistant(text("done"))]), undefined);
+  assert.equal(pendingToolCallEntry([user("go"), assistant(text("a"), toolCall()), toolResult(), user("steer")]), undefined);
+  // No transcript, and non-message records only.
+  assert.equal(pendingToolCallEntry([]), undefined);
+  assert.equal(pendingToolCallEntry([user("go"), meta()]), undefined);
+  // A tool call inside a non-assistant message is not the child's work.
+  assert.equal(pendingToolCallEntry([{ type: "message", message: { role: "user", content: [toolCall()] } }]), undefined);
+  // A content field that is not an array must not throw out of a supervision tick.
+  assert.equal(pendingToolCallEntry([{ type: "message", message: { role: "assistant", content: null } }]), undefined);
+});
+
+test("the unanswered tool call carries the timestamp its ceiling is measured from", () => {
+  const root = tempDir("pi-sigma-tool-inflight-");
+  const path = join(root, "child.jsonl");
+  const startedAt = new Date(Date.now() - 5_000).toISOString();
+  writeFileSync(
+    path,
+    [
+      { type: "session", id: "s" },
+      { type: "message", timestamp: new Date().toISOString(), message: { role: "user", content: [text("go")] } },
+      { type: "message", timestamp: startedAt, message: { role: "assistant", content: [text("working"), toolCall()] } },
+    ].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
+    "utf8",
+  );
+  assert.equal(transcriptToolInFlightMs(path), Date.parse(startedAt));
+
+  // Answered -> no evidence at all.
+  appendFileSync(path, `${JSON.stringify(toolResult())}\n`, "utf8");
+  assert.equal(transcriptToolInFlightMs(path), undefined);
+
+  // A missing/unreadable transcript is no evidence either: the fallback must fail
+  // toward reporting the stall, never toward hiding it.
+  assert.equal(transcriptToolInFlightMs(undefined), undefined);
+  assert.equal(transcriptToolInFlightMs(join(root, "nope.jsonl")), undefined);
+  rmSync(root, { recursive: true, force: true });
 });
 
 test("pane footer liveness delay defaults, disables at zero, and rejects junk", () => {
@@ -237,11 +314,38 @@ test("childEnv forwards generation bridge controls into the explicit pane enviro
     } as ChildRunOptions);
     assert.equal(env.PI_SIGMA_GENERATION_BRIDGE, "0");
     assert.equal(env.PI_SIGMA_GENERATION_REFRESH_MS, "9000");
+    // An unset switch is forwarded as "", which the child reads as its default —
+    // never as an invented "0".
+    assert.equal(env.PI_SIGMA_TOOL_INFLIGHT, "");
+    assert.equal(env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS, "");
   } finally {
     if (previous.enabled === undefined) delete process.env.PI_SIGMA_GENERATION_BRIDGE;
     else process.env.PI_SIGMA_GENERATION_BRIDGE = previous.enabled;
     if (previous.refresh === undefined) delete process.env.PI_SIGMA_GENERATION_REFRESH_MS;
     else process.env.PI_SIGMA_GENERATION_REFRESH_MS = previous.refresh;
+  }
+});
+
+test("childEnv explicitly forwards the tool-in-flight switches the child's heartbeat reads", () => {
+  const previous = {
+    inflight: process.env.PI_SIGMA_TOOL_INFLIGHT,
+    max: process.env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS,
+  };
+  const options = { role: "explorer", taskId: "task", parentSessionPath: "parent", name: "child" } as ChildRunOptions;
+  try {
+    process.env.PI_SIGMA_TOOL_INFLIGHT = "0";
+    process.env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS = "45000";
+    const env = childEnv(options);
+    assert.equal(env.PI_SIGMA_TOOL_INFLIGHT, "0", "the off switch must survive into the child process");
+    assert.equal(env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS, "45000");
+    delete process.env.PI_SIGMA_TOOL_INFLIGHT;
+    delete process.env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS;
+    assert.equal(childEnv(options).PI_SIGMA_TOOL_INFLIGHT, "", "absent means the child's own default, i.e. on");
+  } finally {
+    if (previous.inflight === undefined) delete process.env.PI_SIGMA_TOOL_INFLIGHT;
+    else process.env.PI_SIGMA_TOOL_INFLIGHT = previous.inflight;
+    if (previous.max === undefined) delete process.env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS;
+    else process.env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS = previous.max;
   }
 });
 

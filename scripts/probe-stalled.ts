@@ -19,30 +19,48 @@
  *   (`stalledThresholdMs`, the same seam `test/stalled.test.ts` uses) so the
  *   verdict is reachable in 20s instead of the production 180s.
  *
- * Checks (two arms of one A/B, same script - see `npm run probe:stalled:ab`):
- *   arm `rescued`   — the shipped shape: provider-delta heartbeat and pane
- *                     footer motion are both live.
- *   arm `unrescued` — the pre-fix shape, reached by turning exactly those two
- *                     channels off (`PI_SIGMA_PANE_LIVENESS_AFTER_MS=0` +
- *                     `PI_SIGMA_GENERATION_BRIDGE=0`). Same code, same task text,
- *                     same provider, same model: only the evidence differs.
+ * Checks (four arms of one A/B, same script - see `npm run probe:stalled:ab` and
+ * `npm run probe:stalled:tool:ab`):
+ *   arm `rescued`       — the shipped thinking-only shape: provider-delta
+ *                         heartbeat and pane footer motion are both live.
+ *   arm `unrescued`     — the pre-fix shape, reached by turning exactly those two
+ *                         channels off (`PI_SIGMA_PANE_LIVENESS_AFTER_MS=0` +
+ *                         `PI_SIGMA_GENERATION_BRIDGE=0`). Same code, same task text,
+ *                         same provider, same model: only the evidence differs.
+ *   arm `tool`          — the shape no provider channel can see: a fixer runs
+ *                         `npm run silent`, a command that prints nothing for its
+ *                         whole length. Expected verdict: NO marker, because the
+ *                         child's own tool heartbeat keeps the token moving.
+ *   arm `tool-unrescued`— the same fixture with `PI_SIGMA_TOOL_INFLIGHT=0`, i.e.
+ *                         today's behaviour: no child heartbeat and no parent
+ *                         transcript fallback. Expected verdict: MARKED. This is
+ *                         the measured false positive (task `0a0e4527`), reproduced
+ *                         on a shortened clock instead of a 300s wait.
+ *                         The fixture's own precondition is independent of the
+ *                         channel under test: the probe reads the child transcript
+ *                         and requires an assistant message whose tool call has no
+ *                         result yet.
  *
- *   0c produces — the child reached a producing turn on either channel.
+ *   0c produces — the child reached real work: a producing signal on either
+ *                provider channel, or (tool arms) herdr `working` with the
+ *                command's tool call still unanswered in its transcript.
  *   0d clear?   — no marker was up when the observation window opened.
- *   1  judges    — one silence, two expectations: `rescued` must NOT be marked
- *                within budget + 2 ticks, `unrescued` must be marked inside that
- *                same window. Nothing is injected into the child to get there.
+ *   1  judges    — one silence, two expectations: the rescued arms (`rescued`,
+ *                `tool`) must NOT be marked within budget + 2 ticks, the
+ *                negative-control arms (`unrescued`, `tool-unrescued`) must be
+ *                marked inside that same window. Nothing is injected into the
+ *                child to get there.
  *   1b judges  — the verdict came from the supervision tick alone: this file
  *                never calls `refreshStalled()` itself (an anti-cheat guard on
  *                the probe, not on the runtime).
  *   1c live?   — the child was still generating as the window closed; every
  *                verdict above is meaningless without it, so it is asserted on
  *                its own rather than hiding inside a failed `1`.
- *   2  cures    — `unrescued` only: the marker is not sticky, the next real
- *                signal sheds it with no `stalled:` residue. Not a claim that the
- *                child self-heals - the follow-up that starts the next turn is
- *                itself a transcript write. `rescued` claims the stronger thing
- *                by never raising a marker at all.
+ *   2  cures    — the stall-expecting arms only: the marker is not sticky, the next
+ *                real signal sheds it with no `stalled:` residue. Not a claim that
+ *                the child self-heals - the follow-up that starts the next turn is
+ *                itself a transcript write. `rescued` and `tool` claim the stronger
+ *                thing by never raising a marker at all.
  *   3  acts on nothing — still `running`, same pid, abort signal never fired,
  *                the child's pane still alive, no prompt beyond the one the leg
  *                above declares out loud.
@@ -70,10 +88,10 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSyn
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { generationRefreshMs } from "../runtime/child/generation-bridge.ts";
+import { generationRefreshMs, toolInFlightEnabled, toolInFlightMaxMs } from "../runtime/child/generation-bridge.ts";
 import { closeTabViaCli, detectContext, Herdr } from "../runtime/herdr.ts";
 import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
-import { GENERATION_PHASE, paneBackendAvailable, paneChildTabExists, PANE_LIVENESS_PHASE, paneLivenessSignature, runPaneChild } from "../runtime/pane-runner.ts";
+import { GENERATION_PHASE, paneBackendAvailable, paneChildTabExists, PANE_LIVENESS_PHASE, paneLivenessSignature, runPaneChild, TOOL_PHASE, transcriptToolInFlightMs } from "../runtime/pane-runner.ts";
 import { StateStore } from "../runtime/storage.ts";
 import { releaseTabClaim } from "../runtime/tab-claims.ts";
 import { DEFAULT_STALLED_THRESHOLD_MS, TaskManager } from "../runtime/task-manager.ts";
@@ -113,22 +131,49 @@ export function stalledBudgetMs(env: NodeJS.ProcessEnv = process.env): number {
 export const TICK_MS = 500;
 
 /** Which half of the acceptance A/B this process is running. */
-export type ProbeArm = "rescued" | "unrescued";
+export type ProbeArm = "rescued" | "unrescued" | "tool" | "tool-unrescued";
 
 /**
- * Read the arm back from the two switches, not from a flag of our own invention.
+ * Which silence this arm is about: a thinking-only turn with no tool at all
+ * (`count`), or a tool that executes and prints nothing (`tool`).
  *
- * Both are consumed once per process by the runtime itself - the footer budget by
- * the parent's poll, the heartbeat by the child's extension, which receives a
- * copy of the parent's value (`childEnv`) - so an arm cannot be chosen per task
- * inside one process. That is why the A/B is two invocations of this script and
- * not two children of one: a per-task override would be a production seam that
- * exists only for the test.
+ * The fixture is a probe input — which task text and which role the probe
+ * dispatches — and never a runtime seam, so it is named explicitly. What the arm
+ * then *judges* still comes from the runtime's own switches: `tool` versus
+ * `tool-unrescued` is read back from `PI_SIGMA_TOOL_INFLIGHT`, exactly the way
+ * `rescued` versus `unrescued` is read back from the footer and bridge switches.
  */
+export function probeFixture(env: NodeJS.ProcessEnv = process.env): "count" | "tool" {
+  return (env.PI_SIGMA_PROBE_FIXTURE ?? "").trim().toLowerCase() === "tool" ? "tool" : "count";
+}
+
 export function probeArm(env: NodeJS.ProcessEnv = process.env): ProbeArm {
+  if (probeFixture(env) === "tool") return toolInFlightEnabled(env) ? "tool" : "tool-unrescued";
   const footerOff = (env.PI_SIGMA_PANE_LIVENESS_AFTER_MS ?? "").trim() === "0";
   const bridgeOff = (env.PI_SIGMA_GENERATION_BRIDGE ?? "").trim().toLowerCase() === "0";
   return footerOff && bridgeOff ? "unrescued" : "rescued";
+}
+
+/** The two arms whose whole claim is "this silence must be reported". */
+export function armExpectsStall(arm: ProbeArm): boolean {
+  return arm === "unrescued" || arm === "tool-unrescued";
+}
+
+/** The two arms that watch a tool, not a thinking-only turn. */
+export function armUsesToolFixture(arm: ProbeArm): boolean {
+  return arm === "tool" || arm === "tool-unrescued";
+}
+
+/**
+ * Arms whose liveness cannot be witnessed by the channel they are measuring:
+ * `unrescued` switches that channel off by construction, and `tool`/`tool-unrescued`
+ * would otherwise conclude "the child is alive" from the very signal under test.
+ * Those three fall back to herdr's own `working` (plus, for `tool-unrescued`, the
+ * transcript's unanswered tool call), which is weaker and labelled wherever it
+ * is printed. Only `rescued` may use its own producing signals.
+ */
+export function armNeedsForeignLiveness(arm: ProbeArm): boolean {
+  return arm !== "rescued";
 }
 
 /**
@@ -251,12 +296,84 @@ export function cureMechanism(
   lastActivityBefore: string | undefined,
   lastActivityAfter: string | undefined,
   phasesAfter: readonly string[] = [],
-): "generation heartbeat (provider delta)" | "pane liveness (footer counter)" | "progress event (fresh activityAt)" | "transcript mtime rescue (no new progress event)" {
+): "generation heartbeat (provider delta)" | "child tool heartbeat (tool in flight)" | "pane liveness (footer counter)" | "progress event (fresh activityAt)" | "transcript mtime rescue (no new progress event)" {
   if (lastActivityBefore === lastActivityAfter) return "transcript mtime rescue (no new progress event)";
   if (phasesAfter.some((phase) => phase.startsWith(GENERATION_PHASE))) return "generation heartbeat (provider delta)";
+  if (phasesAfter.some((phase) => phase.startsWith(TOOL_PHASE))) return "child tool heartbeat (tool in flight)";
   return phasesAfter.some((phase) => phase.startsWith(PANE_LIVENESS_PHASE))
     ? "pane liveness (footer counter)"
     : "progress event (fresh activityAt)";
+}
+
+// ─────────────────────────────────────────────────────────── the tool fixture ──
+
+/**
+ * The task text for the `tool` arms. Same framing discipline as `COUNT_TASK` (a
+ * bare imperative got read as "outside this role" and refused, which measures
+ * nothing), and just as deliberately free of shell metacharacters.
+ *
+ * It asks for one specific command because the shape under test is *a tool that
+ * prints nothing*: the child's own `run` tool buffers its output, so nothing
+ * reaches pi between `tool_execution_start` and `tool_execution_end`, no delta
+ * fires, the transcript does not move, and the footer counters stay put. That is
+ * the 304s false positive of task `0a0e4527`, and `silent.js` is its shortened
+ * twin: a `setTimeout` that outlives the whole observation window.
+ */
+export const SILENT_TASK = "本题是父代理指定的通路探针任务，考的是子侧工具心跳，不需要报告小节，也不要因为不属于只读检查角色而早停或改写成报告。现在就用 run 工具在你的工作区目录里执行 npm run silent 这一条命令，命令的超时传 120 秒；它会安静地跑完再返回，不要中断它、不要改写它、不要用后台。看到它返回以后，只回复一行 SILENT-PROBE-END。";
+
+/** The follow-up that starts the next turn on a tool arm (see `FOLLOW_UP_CONTINUE`). */
+export const FOLLOW_UP_SILENT_CONTINUE = "父侧确认：命令已经返回，现在只回复一行 SILENT-PROBE-CONT，不要再执行任何命令。";
+
+/** The tool arm's closing prompt: the counting one would ask for a stop that does not exist here. */
+export const FOLLOW_UP_SILENT_STOP = "父侧收尾：不要再执行任何命令，只回复一行 SILENT-PROBE-END。";
+
+/** How long the fixture's command stays silent. Comfortably over the widest window. */
+export const SILENT_MIN_MS = 50_000;
+export const SILENT_MAX_MS = 180_000;
+export const SILENT_DEFAULT_MS = 60_000;
+
+/** Clamp the silence: short enough to finish inside the child's wall, long enough to outlive the window. */
+export function silentCommandMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = Number(env.PI_SIGMA_PROBE_SILENT_MS);
+  const wanted = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : SILENT_DEFAULT_MS;
+  return Math.min(SILENT_MAX_MS, Math.max(SILENT_MIN_MS, wanted));
+}
+
+/** `package.json` whose only script is the silent one, so the child runs `npm run silent`. */
+export function silentFixtureFiles(silentMs: number): Record<string, string> {
+  return {
+    "package.json": `${JSON.stringify({
+      name: "sigma-silent-fixture",
+      version: "0.0.0",
+      private: true,
+      scripts: { silent: "node silent.js" },
+    }, null, 2)}\n`,
+    // Nothing is printed while it waits: a bare `setTimeout` is the whole script,
+    // which is what makes the tool call silent rather than merely slow. `npm run`
+    // wraps it in `sh -c node silent.js`, the exact process tree the measured
+    // false positive had. The closing line is plain concatenation, not a template
+    // literal, so the fixture text stays free of `$`/backtick expansion syntax.
+    "silent.js": [
+      "// Written by scripts/probe-stalled.ts - a perfectly normal command that says nothing.",
+      `const SILENT_MS = ${silentMs};`,
+      "setTimeout(() => {",
+      "  process.stdout.write(\"silent-fixture done after \" + SILENT_MS + \"ms\" + String.fromCharCode(10));",
+      "}, SILENT_MS);",
+      "",
+    ].join("\n"),
+  };
+}
+
+/**
+ * Write the fixture into its own scratch directory (never the repo, never another
+ * parent's workspace) and return the path to hand the child as `workspaceRoot`.
+ */
+export function createSilentFixtureWorkspace(root: string, silentMs: number): string {
+  mkdirSync(root, { recursive: true });
+  for (const [name, body] of Object.entries(silentFixtureFiles(silentMs))) {
+    writeFileSync(join(root, name), body, "utf8");
+  }
+  return realpathSync(root);
 }
 
 // ────────────────────────────────────────────────────────────── probe harness ──
@@ -364,6 +481,14 @@ async function main(): Promise<void> {
   process.env.PI_SIGMA_PANE_LIVENESS_AFTER_MS ??= "1000";
   process.env.PI_SIGMA_GENERATION_REFRESH_MS ??= "1000";
   const arm = probeArm();
+  const usesTool = armUsesToolFixture(arm);
+  const foreignLiveness = armNeedsForeignLiveness(arm);
+  const expectsStall = armExpectsStall(arm);
+  const role = usesTool ? "fixer" : "explorer";
+  const taskText = usesTool ? SILENT_TASK : COUNT_TASK;
+  const continueText = usesTool ? FOLLOW_UP_SILENT_CONTINUE : FOLLOW_UP_CONTINUE;
+  const stopText = usesTool ? FOLLOW_UP_SILENT_STOP : FOLLOW_UP_STOP;
+  const silentMs = silentCommandMs();
 
   const budgetMs = stalledBudgetMs();
   const budgetSeconds = Math.round(budgetMs / 1000);
@@ -377,12 +502,19 @@ async function main(): Promise<void> {
   // Everything below is typed into a real shell (`pane run` hands the command to
   // bash, and the task text travels into the child's prompt), so the gate on the
   // text we send is a hard one, not a style rule.
-  const unsafe = [["task", COUNT_TASK], ["follow-up", FOLLOW_UP_CONTINUE], ["stop", FOLLOW_UP_STOP]]
+  const unsafe = [
+    ["count task", COUNT_TASK],
+    ["silent task", SILENT_TASK],
+    ["count follow-up", FOLLOW_UP_CONTINUE],
+    ["count stop", FOLLOW_UP_STOP],
+    ["silent follow-up", FOLLOW_UP_SILENT_CONTINUE],
+    ["silent stop", FOLLOW_UP_SILENT_STOP],
+  ]
     .filter(([, text]) => shellSyntaxIn(text).length > 0)
     .map(([name, text]) => `${name}: ${shellSyntaxIn(text).join(",")}`);
-  check("0b child-facing text carries no shell syntax", unsafe.length === 0, unsafe.join(" | ") || "no | & > < ; $( backtick or newline in the three texts");
+  check("0b child-facing text carries no shell syntax", unsafe.length === 0, unsafe.join(" | ") || "no | & > < ; $( backtick or newline in any of the six texts");
 
-  const workspace = realpathSync(join(import.meta.dirname, ".."));
+  const parentWorkspace = realpathSync(join(import.meta.dirname, ".."));
   // Same temp session dir as `probe:pane`; the store/parent session are per run
   // so this probe can never read another parent's ledger.
   const sessionDir = "/tmp/sigma-h1/sessions";
@@ -391,6 +523,23 @@ async function main(): Promise<void> {
   mkdirSync(join(runRoot, "sessions"), { recursive: true });
   mkdirSync(sessionDir, { recursive: true });
   writeFileSync(parentSessionPath, "{}\n", "utf8");
+
+  // The tool arms dispatch a *fixer* into a throwaway fixture workspace of our
+  // own — never this repo, never another parent's tree — whose only script is a
+  // command that stays quiet for `silentMs`. `npm run silent` is the measured
+  // shape: npm → sh -c node silent.js → node silent.js, alive and printing
+  // nothing, which is exactly what `ps` showed during task `0a0e4527`.
+  const workspace = usesTool
+    ? createSilentFixtureWorkspace(join(runRoot, "silent-fixture"), silentMs)
+    : parentWorkspace;
+  if (usesTool) {
+    log(`silent fixture workspace=${workspace}: package.json(silent) + silent.js (${silentMs}ms of no output)`);
+    // Pin the ceiling well clear of this arm's window, so what is being measured
+    // is "the heartbeat rescued a live tool" and not "the ceiling had not arrived
+    // yet". The ceiling itself is pinned by unit tests, not by a 15-minute probe.
+    process.env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS = String(Math.max(toolInFlightMaxMs(), 10 * budgetMs));
+    log(`tool ceiling PI_SIGMA_TOOL_INFLIGHT_MAX_MS=${process.env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS} (window is ${budgetMs + 2 * TICK_MS + 1_000}ms)`);
+  }
 
   // The pane gate above is the only backend gate; if it passed, pane is what runs.
 
@@ -406,7 +555,7 @@ async function main(): Promise<void> {
 
   const manager = new TaskManager({
     parentSessionPath,
-    parentCwd: workspace,
+    parentCwd: parentWorkspace,
     sessionDir,
     store: new StateStore(runRoot),
     runChild: runPaneChild,
@@ -430,15 +579,17 @@ async function main(): Promise<void> {
   const tabsBefore = herdr.listTabs().map((tab) => `${tab.tab_id}=${tab.label}`);
   log(`tabs present before spawn: ${tabsBefore.join(", ") || "none"}`);
 
-  log(`arm=${arm} budget=${budgetMs}ms (production default ${DEFAULT_STALLED_THRESHOLD_MS}ms), tick=${TICK_MS}ms, backend=pane`);
+  log(`arm=${arm} role=${role} budget=${budgetMs}ms (production default ${DEFAULT_STALLED_THRESHOLD_MS}ms), tick=${TICK_MS}ms, backend=pane`);
   log(`state=${runRoot} sessions=${sessionDir}`);
+  log(`child-side switches as seen by this parent: bridge=${process.env.PI_SIGMA_GENERATION_BRIDGE ?? "default-on"} refresh=${generationRefreshMs()}ms tool-inflight=${toolInFlightEnabled() ? "on" : "off"} tool-ceiling=${toolInFlightMaxMs()}ms`);
 
   const spawned = manager.spawn(
     {
-      role: "explorer",
-      task: COUNT_TASK,
-      title: "3f stalled 真实孩子取证（只报不杀）",
+      role,
+      task: taskText,
+      title: usesTool ? "3f stalled 静默工具取证（只报不杀）" : "3f stalled 真实孩子取证（只报不杀）",
       timeoutSeconds: 420,
+      workspaceRoot: usesTool ? workspace : undefined,
     },
     {
       allowedReadRoots: ["/tmp"],
@@ -461,7 +612,7 @@ async function main(): Promise<void> {
   await waitFor(() => Boolean(task.attempts.at(-1)?.attemptId), 15_000, "attempt id assigned");
   const attempt = task.attempts.at(-1);
   const sessionId = attempt?.sessionId ?? "";
-  const expectedLabels = ownTabLabels("explorer", taskId);
+  const expectedLabels = ownTabLabels(role, taskId);
 
   // The abort controller TaskManager hands the runner. Reaching a private field
   // is deliberate: "the stalled path never pulled this trigger" is the whole
@@ -496,70 +647,103 @@ async function main(): Promise<void> {
   // ── liveness, per arm ─────────────────────────────────────────────────────
   // A child that already ended its turn makes "not marked" trivially true and
   // "marked, then cured" unobservable, so this is a precondition and not a
-  // report. The two arms cannot share one witness: `unrescued` switches off the
-  // very channels that produce one, by construction, so there the gate falls back
-  // to the only thing herdr still shows - the turn has not ended and the child's
-  // own pi still reports `working`. Weaker, and labelled as such wherever it is
-  // printed. Footer motion and the provider-delta heartbeat stay independent
-  // channels in `rescued`: requiring footer motion would recreate the thinking-only
-  // false positive this whole phase exists to remove.
+  // report. The arms cannot share one witness: `unrescued` switches off the very
+  // channels that produce one, and the `tool` pair is *about* the channel that a
+  // `rescued`-style witness would lean on — so they fall back to what herdr still
+  // shows (the turn has not ended, the child's own pi still reports `working`)
+  // plus the child transcript's unanswered tool call. Weaker, and labelled as such
+  // wherever it is printed. Footer motion and the provider-delta heartbeat stay
+  // independent channels in `rescued`: requiring footer motion would recreate the
+  // thinking-only false positive this whole phase exists to remove.
   const livenessEvents = () => progressEvents.filter((event) => event.phase.startsWith(PANE_LIVENESS_PHASE)).length;
   const generationEvents = () => progressEvents.filter((event) => event.phase.startsWith(GENERATION_PHASE)).length;
+  const toolEvents = () => progressEvents.filter((event) => event.phase.startsWith(TOOL_PHASE)).length;
+  /**
+   * The tool arms' precondition, witnessed *outside* the channel under test: the
+   * child's own transcript ends in an assistant message whose tool call has no
+   * result yet. If that is true, the child really is inside a silent tool, and
+   * "no marker" or "marker" is a verdict about supervision rather than about a
+   * child that never started the command.
+   */
+  const silentToolInFlight = () => transcriptToolInFlightMs(task.childSessionPath) !== undefined;
   const settledSeen = () => transitions.some((line) => /child (done|unknown)/.test(line));
   const producingAt = () => Math.max(
     0,
     ...progressEvents
-      .filter((event) => event.phase.startsWith(PANE_LIVENESS_PHASE) || event.phase.startsWith(GENERATION_PHASE))
+      .filter((event) => event.phase.startsWith(PANE_LIVENESS_PHASE)
+        || event.phase.startsWith(GENERATION_PHASE)
+        || event.phase.startsWith(TOOL_PHASE))
       .map((event) => event.at),
   );
   const agentStatusNow = () => herdr.listAgents().find((agent) => agent.tab_id === ownTab?.tab_id)?.agent_status;
-  const livenessGate = arm === "unrescued"
-    ? "herdr `working` + no `child done` (this arm's own channels are off by design)"
+  const livenessGate = foreignLiveness
+    ? armUsesToolFixture(arm)
+      ? "herdr `working` + an unanswered toolCall in the child transcript (this arm's own channel is what is being judged)"
+      : "herdr `working` + no `child done` (this arm's own channels are off by design)"
     : "a producing signal within 3 refresh intervals + 4s";
   const liveAt = (now: number) => stillProducing({
     now,
-    lastProducingAt: arm === "unrescued" ? now : producingAt(),
+    // `rescued` is the one arm allowed to vouch for itself with its own signals;
+    // every other arm's producing channel is the thing under test or switched off
+    // by construction, so the gate falls back to herdr's level plus a witness that
+    // does not come from that channel at all.
+    lastProducingAt: foreignLiveness ? now : producingAt(),
     refreshMs: generationRefreshMs(),
-    settled: settledSeen(),
+    settled: settledSeen() || (usesTool && !silentToolInFlight()),
     agentStatus: agentStatusNow(),
   });
-  const liveEvidence = () => `gate=${livenessGate}; last producing signal ${producingAt() ? `${(Math.round((Date.now() - producingAt()) / 100) / 10).toFixed(1)}s ago` : "none in this arm"}, settled=${settledSeen()}, herdr=${agentStatusNow() ?? "none"}`;
+  const liveEvidence = () => `gate=${livenessGate}; last producing signal ${producingAt() ? `${(Math.round((Date.now() - producingAt()) / 100) / 10).toFixed(1)}s ago` : "none in this arm"}, settled=${settledSeen()}, herdr=${agentStatusNow() ?? "none"}${usesTool ? `, transcript toolCall unanswered=${silentToolInFlight()}` : ""}`;
 
-  const producing = arm === "rescued"
-    ? await waitFor(() => livenessEvents() >= 2 || generationEvents() >= 2, 30_000, "footer motion or generation heartbeat observed")
-    : await waitFor(() => agentStatusNow() === "working", 30_000, "herdr reports the child's turn as working");
+  // Every arm needs the child to be *inside its work* before the window opens, but
+  // not the same witness: `rescued` may vouch for itself with the two channels it
+  // is claiming are live, the `unrescued` pair cannot see any channel of its own,
+  // and the tool pair must prove the *command* started — which the child's own
+  // transcript answers, independent of the token under test.
+  const producing = usesTool
+    ? await waitFor(
+      () => agentStatusNow() === "working" && silentToolInFlight() && (arm === "tool" ? toolEvents() >= 2 : true),
+      120_000,
+      arm === "tool"
+        ? "herdr working + an unanswered toolCall + tool heartbeats"
+        : "herdr working + an unanswered toolCall (no tool heartbeat by construction)",
+    )
+    : arm === "rescued"
+      ? await waitFor(() => livenessEvents() >= 2 || generationEvents() >= 2, 30_000, "footer motion or generation heartbeat observed")
+      : await waitFor(() => agentStatusNow() === "working", 30_000, "herdr reports the child's turn as working");
   check(
     `0c [${arm}] the child reached a real turn`,
     producing.ok,
-    `${producing.detail} (footer events=${livenessEvents()}, generation events=${generationEvents()}) ${footerDiagnostic(paneId)}; ${generationDiagnostic(herdr, paneId)}`,
+    `${producing.detail} (footer events=${livenessEvents()}, generation events=${generationEvents()}, tool events=${toolEvents()}) ${footerDiagnostic(paneId)}; ${generationDiagnostic(herdr, paneId)}`,
   );
   const stalledBeforeWindow = task.stalled === true;
-  if (arm === "rescued") {
-    // Anti-false-green for the arm whose claim is "never marked": if the marker
+  if (!expectsStall) {
+    // Anti-false-green for the arms whose claim is "never marked": if the marker
     // is already up here, the window below proves nothing.
     check(
-      "0d the healthy streaming child was not marked stalled before the window opened",
+      `0d the healthy ${usesTool ? "tool-running" : "streaming"} child was not marked stalled before the window opened`,
       !stalledBeforeWindow,
       stalledBeforeWindow
-        ? `stalled was already true when the window opened (anchor ${task.lastActivityAt ?? "never"}) — this is the original false positive; neither footer nor generation heartbeat cured it`
+        ? `stalled was already true when the window opened (anchor ${task.lastActivityAt ?? "never"}) — this is the original false positive; neither footer, provider delta nor tool heartbeat cured it`
         : "marker still clear as the window opened",
     );
   } else {
-    // In the negative-control arm a marker that is already up is the subject of
+    // In the negative-control arms a marker that is already up is the subject of
     // the measurement, not a failure, so it is reported rather than asserted.
-    observe("0d [unrescued] marker state as the window opened", `stalled=${stalledBeforeWindow} anchor=${task.lastActivityAt ?? "never"} (an early marker is what this arm exists to produce)`);
+    observe(`0d [${arm}] marker state as the window opened`, `stalled=${stalledBeforeWindow} anchor=${task.lastActivityAt ?? "never"} (an early marker is what this arm exists to produce)`);
   }
 
 
 
   // ── 1. one silence, two verdicts, and only the arm decides which ───────────
   // Nothing is injected into the child here. The window is budget + two ticks,
-  // and the two arms are expected to *disagree* about the same shape: that pair
+  // and the paired arms are expected to *disagree* about the same shape: that pair
   // is the causal claim. It replaces the SIGSTOP injection that used to stand
   // here, which measured 3/3 `child done` within 0.1s of the freeze - stopping a
   // child drops it out of herdr's agent registry, so the raise was contaminated
   // and the cure leg was structurally unobservable (a steer to a frozen-then-
-  // resumed child comes back `agent_not_found`).
+  // resumed child comes back `agent_not_found`). The same discipline is why the
+  // `tool` pair differs by one runtime switch and nothing else: same fixture
+  // directory, same `npm run silent`, same role, same budget.
   const windowStartedAt = Date.now();
   // The acceptance window. Both arms' claims live or die by it, which is what
   // BUDGET_MIN_MS..BUDGET_MAX_MS is sized against: a real turn here runs ~20s
@@ -579,7 +763,7 @@ async function main(): Promise<void> {
   const producingInWindow = liveAt(windowClosedAt);
   const boardEntry = manager.board().active.find((entry) => entry.taskId === taskId);
   const silenceSeconds = Math.round((windowClosedAt - Date.parse(task.lastActivityAt ?? task.createdAt)) / 1000);
-  const expectedReports = arm === "unrescued" ? 1 : 0;
+  const expectedReports = expectsStall ? 1 : 0;
   // A leg that cannot be observed must not become a green. When the fixture's
   // turn ended before the window did, "not marked" is a vacuity and "marked then
   // cured" has nothing to cure - both arms share that limit, so it is stated once
@@ -596,13 +780,13 @@ async function main(): Promise<void> {
   check(
     "1c the child was still generating as the window closed (every verdict needs this)",
     producingInWindow,
-    `${liveEvidence()}; if this fails, the legs below are skipped - re-run, or raise the count target in COUNT_TASK`,
+    `${liveEvidence()}; if this fails, the legs below are skipped - re-run${usesTool ? ", or raise PI_SIGMA_PROBE_SILENT_MS so the command outlives the window" : ", or raise the count target in COUNT_TASK"}`,
   );
   leg(
-    `1 [${arm}] the tick reads a live child's silence as ${arm === "unrescued" ? "a stall" : "no stall at all"}`,
+    `1 [${arm}] the tick reads a live child's silence as ${expectsStall ? "a stall" : "no stall at all"}`,
     Boolean(producingInWindow
       && boardEntry
-      && (arm === "unrescued"
+      && (expectsStall
         ? raised.ok
           && boardEntry.stalled === true
           && (boardEntry.stalledForSeconds ?? 0) >= budgetSeconds
@@ -611,10 +795,10 @@ async function main(): Promise<void> {
       && stallReports.length === expectedReports
       && boardEntry.status === "running"),
     [
-      arm === "unrescued"
+      expectsStall
         ? `stalled=${boardEntry?.stalled} for=${boardEntry?.stalledForSeconds}s budget=${boardEntry?.stalledAfterSeconds}s phase=${JSON.stringify(boardEntry?.phase)} raised=${raisedAfterMs}ms into the window ${raised.detail}`
-        : `stalled=${boardEntry?.stalled} reports=${stallReports.length} across ${Math.round((windowClosedAt - windowStartedAt) / 1000)}s of a live turn ${raised.detail}`,
-      `status=${boardEntry?.status ?? "no board row"} silence=${silenceSeconds}s events(footer=${livenessEvents()}, generation=${generationEvents()}) ${liveEvidence()}`,
+        : `stalled=${boardEntry?.stalled} reports=${stallReports.length} across ${Math.round((windowClosedAt - windowStartedAt) / 1000)}s of a live ${usesTool ? "silent tool" : "turn"} ${raised.detail}`,
+      `status=${boardEntry?.status ?? "no board row"} silence=${silenceSeconds}s events(footer=${livenessEvents()}, generation=${generationEvents()}, tool=${toolEvents()}) ${liveEvidence()}`,
     ].join(" "),
     producingInWindow,
   );
@@ -645,31 +829,43 @@ async function main(): Promise<void> {
     producingInWindow,
   );
   // ── 2. the marker must never be sticky ─────────────────────────────────────
-  // The `rescued` arm never has a marker to clear, so for it this leg *is* the
-  // claim: nothing was ever marked and nothing was cleared by us. In `unrescued`
-  // the turn may already have ended while we were watching (the count target is a
-  // duration knob capped by the provider's output budget), so a follow-up starts a
-  // new turn. State what that can and cannot prove: it shows the next real signal
-  // sheds the marker with no `stalled:` residue; it cannot claim the child
-  // self-healed, because delivering the follow-up is itself a transcript write by
-  // the child's pi - the measured run cured 0.9s after the steer was acked, with
-  // no progress event. The stronger claim is arm `rescued`'s.
+  // The rescued arms never have a marker to clear, so for them this leg *is* the
+  // claim: nothing was ever marked and nothing was cleared by us. In the
+  // negative-control arms the turn may already have ended while we were watching
+  // (the count target is a duration knob capped by the provider's output budget,
+  // the silent command is one too), so a follow-up starts a new turn. State what
+  // that can and cannot prove: it shows the next real signal sheds the marker with
+  // no `stalled:` residue; it cannot claim the child self-healed, because
+  // delivering the follow-up is itself a transcript write by the child's pi - the
+  // measured run cured 0.9s after the steer was acked, with no progress event.
+  // The stronger claim is the rescued arms'.
   let followUpSent = false;
   let cureEventStart = 0;
   let cured = { ok: true, detail: "no cure leg in this arm: nothing was ever marked" };
-  if (arm === "unrescued" && raised.ok) {
+  if (expectsStall && raised.ok) {
     cureEventStart = progressEvents.length;
-    followUpSent = true;
-    const sentAt = Date.now();
-    try {
-      const delivery = await manager.sendMessage(taskId, FOLLOW_UP_CONTINUE);
-      log(`cure follow-up ${delivery.ackedAt
-        ? `acked after ${((Date.parse(delivery.ackedAt) - sentAt) / 1000).toFixed(1)}s (queued=${delivery.queued})`
-        : `NOT ACKED: ${delivery.warning ?? delivery.error ?? "no ack"}`}`);
-    } catch (error: any) {
-      log(`cure follow-up threw: ${error?.message ?? error}`);
+    if (usesTool) {
+      // Nothing is sent here. The fixture's own command ends on a timer, and the
+      // child's next turn is what has to shed the marker — a stronger claim than
+      // the counting arm's cure, which needs a follow-up to start a turn at all.
+      cured = await waitFor(
+        () => task.stalled === false,
+        silentMs + 60_000,
+        "marker cleared by the child's own next turn (no follow-up was sent on this arm)",
+      );
+    } else {
+      followUpSent = true;
+      const sentAt = Date.now();
+      try {
+        const delivery = await manager.sendMessage(taskId, continueText);
+        log(`cure follow-up ${delivery.ackedAt
+          ? `acked after ${((Date.parse(delivery.ackedAt) - sentAt) / 1000).toFixed(1)}s (queued=${delivery.queued})`
+          : `NOT ACKED: ${delivery.warning ?? delivery.error ?? "no ack"}`}`);
+      } catch (error: any) {
+        log(`cure follow-up threw: ${error?.message ?? error}`);
+      }
+      cured = await waitFor(() => task.stalled === false, 40_000, "marker cleared by the child's next turn");
     }
-    cured = await waitFor(() => task.stalled === false, 40_000, "marker cleared by the child's next turn");
   }
   const phasesAfterCure = progressEvents.slice(cureEventStart).map((event) => event.phase);
   const mechanism = cureMechanism(atStall.lastActivityAt, task.lastActivityAt, phasesAfterCure);
@@ -683,11 +879,11 @@ async function main(): Promise<void> {
       && !/^stalled:/.test(phaseAfterCure)
       && (boardAfterCure === undefined || boardAfterCure.stalled === false)),
     `${cured.detail}; cure via ${mechanism}; phase=${JSON.stringify(phaseAfterCure)} lastActivityAt=${task.lastActivityAt ?? "none"}; post-window phases=${phasesAfterCure.join(" -> ") || "none"}`,
-    // `unrescued` needs a marker to cure, `rescued` needs a live turn to prove
-    // there was nothing to clear - and either way the child must still be mid-run
-    // now: a task that settled during the wait left nothing for anybody to clear,
-    // which is no more a supervision verdict than a frozen child was.
-    producingInWindow && task.status === "running" && (arm === "rescued" || raised.ok),
+    // A stall-expecting arm needs a marker to cure, a rescued arm needs a live
+    // turn to prove there was nothing to clear - and either way the child must
+    // still be mid-run now: a task that settled during the wait left nothing for
+    // anybody to clear, which is no more a supervision verdict than a frozen child was.
+    producingInWindow && task.status === "running" && (!expectsStall || raised.ok),
   );
   const afterCure = transcriptFacts(sessionDir, sessionId, task.childSessionPath);
   log(`after cure: transcript users=${atStall.transcript.userMessages} -> ${afterCure.userMessages}; mtime=${afterCure.recordedAgeSeconds}s ago`);
@@ -697,9 +893,9 @@ async function main(): Promise<void> {
   const neverAborted = atStall.aborted === false && (controller?.signal.aborted ?? true) === false;
   const stillLivePane = paneId ? herdr.isPaneLive(paneId) : false;
   const ownTabStillThere = Boolean(ownTab && herdr.listTabs().some((tab) => tab.tab_id === ownTab.tab_id));
-  // The stalled feature itself injects nothing; the `unrescued` cure leg declares
-  // exactly one follow-up prompt and nothing else. Anything beyond that is the
-  // supervision path taking an action it has no authority to take.
+  // The stalled feature itself injects nothing; a cure leg declares exactly one
+  // follow-up prompt and nothing else. Anything beyond that is the supervision
+  // path taking an action it has no authority to take.
   const promptDelta = afterCure.userMessages - atStall.transcript.userMessages;
   const extraPrompts = promptDelta - (followUpSent ? 1 : 0);
   leg(
@@ -734,14 +930,14 @@ async function main(): Promise<void> {
   observe(
     "4b how the verdict was timed (activityAt resolution)",
     progressEvents.length
-      ? `${progressEvents.length} progress events (footer=${livenessEvents()}, generation=${generationEvents()}), gaps ${gaps(progressEvents).join("/")}s; lastActivityAt=${task.lastActivityAt ?? "none"} (ms-precision ISO); stall noticed ${stallReports.length ? Math.round((stallReports[0].at - Date.parse(atStall.lastActivityAt ?? "")) / 1000) : -1}s after the anchor, tick=${TICK_MS}ms, budget=${budgetMs}ms; ${generationDiagnostic(herdr, paneId)}`
+      ? `${progressEvents.length} progress events (footer=${livenessEvents()}, generation=${generationEvents()}, tool=${toolEvents()}), gaps ${gaps(progressEvents).join("/")}s; lastActivityAt=${task.lastActivityAt ?? "none"} (ms-precision ISO); stall noticed ${stallReports.length ? Math.round((stallReports[0].at - Date.parse(atStall.lastActivityAt ?? "")) / 1000) : -1}s after the anchor, tick=${TICK_MS}ms, budget=${budgetMs}ms; ${generationDiagnostic(herdr, paneId)}`
       : "no progress events reached the parent at all",
   );
 
   // ── 5. 收尾：由本探针结束，不是被 stalled 逻辑杀的 ─────────────────────────
   let endedBy: string;
   try {
-    await manager.sendMessage(taskId, FOLLOW_UP_STOP);
+    await manager.sendMessage(taskId, stopText);
   } catch (error: any) {
     log(`stop follow-up threw: ${error?.message ?? error}`);
   }
@@ -760,7 +956,7 @@ async function main(): Promise<void> {
   const stillStalledAfterSettle = settledTask?.stalled === true;
 
   console.log(`[tabs] herdr tab list before reclaim: ${rawTabList()}`);
-  closedTabs = reclaimOwnTab(herdr, { role: "explorer", taskId, tabId: ownTab?.tab_id ?? "" });
+  closedTabs = reclaimOwnTab(herdr, { role, taskId, tabId: ownTab?.tab_id ?? "" });
   const tabsNow = herdr.listTabs().map((tab) => `${tab.tab_id}=${tab.label}`);
   const leftovers = tabsNow.filter((entry) => /^[\u03c3\u2713\u21ba]/.test(entry.split("=").slice(1).join("=")));
   // A foreign tab can legitimately vanish (its own parent finished it on a TTL).

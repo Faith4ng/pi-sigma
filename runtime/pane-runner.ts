@@ -36,6 +36,11 @@ import {
 } from "./herdr.ts";
 import { claimTab, classifyClaim, pruneTabClaims, readTabClaim, releaseTabClaim } from "./tab-claims.ts";
 import { decodeBlockedSignal, withWaitingMark } from "./blocked-policy.ts";
+// The wire format of the generation token has exactly one home — the child side
+// that writes it. Importing the parser instead of re-deriving it here is what
+// keeps a parent/reload mixed state (new parent, old child) from being guessed
+// at twice. See `runtime/child/generation-bridge.ts`.
+import { generationTokenToolTicks } from "./child/generation-bridge.ts";
 import { reportSuppressed } from "./timer-guard.ts";
 import {
   ROLE_TOOLS,
@@ -90,16 +95,45 @@ export const PANE_LIVENESS_PHASE = "child is producing output";
 export const GENERATION_PHASE = "child provider generation heartbeat";
 
 /**
+ * Child-internal "a tool is in flight right now" motion: the same token, the
+ * `tN` segment. Activity-only like the two above — it says the child is alive,
+ * never what the tool is doing, and must never become durable Job Board text.
+ */
+export const TOOL_PHASE = "child tool execution heartbeat";
+
+/** Which segment of the generation token moved. */
+export type GenerationEvidenceKind = "delta" | "tool";
+
+/**
  * A generation token is evidence only after it changes between parent samples.
  * Missing/expired tokens preserve the baseline and never manufacture motion.
+ *
+ * `kind` attributes the motion so the board/`onProgress` phase says what actually
+ * moved: `tool` when only the `tN` segment changed (a silent tool executing),
+ * `delta` when the epoch/count changed. A legacy `epoch:count` token has no `t`
+ * segment at all and therefore always reads as `delta` — which is also the
+ * parent-new/child-old mixed state after a `/reload`.
  */
 export function generationEvidence(
   previous: string | undefined,
   current: unknown,
-): { value: string | undefined; evidence: boolean } {
-  if (typeof current !== "string" || current.trim() === "") return { value: previous, evidence: false };
-  if (previous === undefined) return { value: current, evidence: false };
-  return { value: current, evidence: current !== previous };
+): { value: string | undefined; evidence: boolean; kind: GenerationEvidenceKind } {
+  if (typeof current !== "string" || current.trim() === "") return { value: previous, evidence: false, kind: "delta" };
+  if (previous === undefined) return { value: current, evidence: false, kind: "delta" };
+  if (current === previous) return { value: current, evidence: false, kind: "delta" };
+  const before = generationTokenToolTicks(previous);
+  const after = generationTokenToolTicks(current);
+  const movedEpochOrCount = generationTokenDeltaPart(previous) !== generationTokenDeltaPart(current);
+  const kind: GenerationEvidenceKind = before !== undefined && after !== undefined && before !== after && !movedEpochOrCount
+    ? "tool"
+    : "delta";
+  return { value: current, evidence: true, kind };
+}
+
+/** The `epoch:count` half of a token — the part that is *not* the tool segment. */
+function generationTokenDeltaPart(token: string): string {
+  const parts = token.split(":");
+  return parts.length === 3 ? `${parts[0]}:${parts[1]}` : token;
 }
 
 /**
@@ -301,10 +335,39 @@ export function subagentDispatchBlocker(): string | undefined {
   return `subagent dispatch requires a herdr environment (the pane backend is Pi Sigma's only backend): ${gate.reason ?? "herdr unavailable"}`;
 }
 
-interface TranscriptEntry {
+export interface TranscriptEntry {
   type?: string;
   timestamp?: string;
   message?: any;
+}
+
+/** The newest `type: "message"` entry, or `undefined`: pi appends, so this is the tail. */
+export function newestMessageEntry(entries: TranscriptEntry[]): TranscriptEntry | undefined {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    if (entries[index]?.type === "message") return entries[index];
+  }
+  return undefined;
+}
+
+/**
+ * The transcript's unresolved tool call: the newest message is an assistant turn
+ * carrying a `toolCall` block that no `toolResult` message has answered yet.
+ *
+ * ONE definition, two very different consumers, which is the whole reason it
+ * lives here:
+ *  - `lastSettledReport` refuses to treat such a message as the child's report;
+ *  - `TaskManager`'s fallback evidence B treats the same shape as "the child's
+ *    tool is still in flight" and postpones the stalled marker (bounded by
+ *    `PI_SIGMA_TOOL_INFLIGHT_MAX_MS`, off with `PI_SIGMA_TOOL_INFLIGHT=0`).
+ * Two copies of this predicate would drift the moment pi grows a new block type.
+ *
+ * Returns the entry so callers can also read *when* it was written.
+ */
+export function pendingToolCallEntry(entries: TranscriptEntry[]): TranscriptEntry | undefined {
+  const newest = newestMessageEntry(entries);
+  if (newest?.message?.role !== "assistant") return undefined;
+  const blocks = Array.isArray(newest.message.content) ? newest.message.content : [];
+  return blocks.some((block: any) => block?.type === "toolCall") ? newest : undefined;
 }
 
 /**
@@ -397,25 +460,52 @@ export function lastSettledReport(entries: TranscriptEntry[]): string | null {
   // a child mid-stream absorbs a steer only at the next turn boundary, so
   // without this rule the runner returns the pre-steer answer and the
   // correction is silently dropped.
-  let newest: TranscriptEntry | undefined;
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    if (entries[index].type === "message") {
-      newest = entries[index];
-      break;
-    }
-  }
+  const newest = newestMessageEntry(entries);
   if (!newest || newest.message?.role !== "assistant") return null;
 
   const message = newest.message;
   const blocks = Array.isArray(message.content) ? message.content : [];
   // An assistant message that ends in a tool call is mid-work, not a report.
-  if (blocks.some((block: any) => block?.type === "toolCall")) return null;
+  // One definition with the supervisor's fallback activity evidence — see
+  // `pendingToolCallEntry`.
+  if (pendingToolCallEntry(entries) !== undefined) return null;
   const text = blocks
     .filter((block: any) => block?.type === "text" && String(block.text ?? "").trim())
     .map((block: any) => String(block.text))
     .join("\n\n")
     .trim();
   return text || null;
+}
+
+/**
+ * Fallback evidence B's reader: when did the child's transcript record a tool
+ * call that still has no result? `undefined` = no in-flight tool, or the
+ * transcript cannot be read — i.e. this fails *toward* reporting the stall, never
+ * toward hiding it.
+ *
+ * This is a STATE, not motion, and it exists only for the case where the child's
+ * own tool heartbeat (`runtime/child/generation-bridge.ts`, the primary evidence)
+ * is unavailable. Same ceiling, same off switch; see `toolInFlightAnchorMs`.
+ */
+export function transcriptToolInFlightMs(sessionPath: string | undefined): number | undefined {
+  if (!sessionPath) return undefined;
+  let entries: TranscriptEntry[];
+  try {
+    entries = readEntries(sessionPath);
+  } catch {
+    return undefined;
+  }
+  const pending = pendingToolCallEntry(entries);
+  if (!pending) return undefined;
+  const stamped = Date.parse(String(pending.timestamp ?? ""));
+  if (Number.isFinite(stamped)) return stamped;
+  // No usable entry timestamp: the file's own mtime is the next-best record of
+  // the moment pi appended that message.
+  try {
+    return statSync(sessionPath).mtimeMs;
+  } catch {
+    return undefined;
+  }
 }
 
 function userMessages(entries: TranscriptEntry[]): string[] {
@@ -718,6 +808,12 @@ export function childEnv(options: ChildRunOptions): Record<string, string> {
     // env map, so these controls must be forwarded rather than assumed inherited.
     PI_SIGMA_GENERATION_BRIDGE: process.env.PI_SIGMA_GENERATION_BRIDGE ?? "",
     PI_SIGMA_GENERATION_REFRESH_MS: process.env.PI_SIGMA_GENERATION_REFRESH_MS ?? "",
+    // The tool-in-flight half of that heartbeat, and the ceiling on it. Forwarded
+    // for the same reason as the two above — and because the parent's own
+    // transcript fallback reads the *same* switch, a `=0` that failed to reach
+    // the child would leave half of the feature on by accident.
+    PI_SIGMA_TOOL_INFLIGHT: process.env.PI_SIGMA_TOOL_INFLIGHT ?? "",
+    PI_SIGMA_TOOL_INFLIGHT_MAX_MS: process.env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS ?? "",
     // Librarian egress trust is a *parent* decision: both explicit IPv4/IPv6
     // CIDRs and proxy mode are forwarded because `createChildTab` supplies an
     // explicit env map. Web credentials and the web provider selection are
@@ -1887,8 +1983,10 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
     const generation = generationEvidence(lastGenerationToken, current?.tokens?.sigma_gen);
     lastGenerationToken = generation.value;
     // Like footer counters, mere token presence is only a baseline. A change
-    // between polls is the child-internal proof that provider deltas continued.
-    if (generation.evidence) progress(GENERATION_PHASE, generation.value, true);
+    // between polls is the child-internal proof that the child kept working —
+    // either in provider deltas or, with nothing else moving, with a tool in
+    // flight. The two are reported apart so the board says which one it saw.
+    if (generation.evidence) progress(generation.kind === "tool" ? TOOL_PHASE : GENERATION_PHASE, generation.value, true);
     if (statusName !== lastSeenStatus) {
       lastSeenStatus = statusName;
       progress(`child ${statusName}`, statusName === "blocked" ? blockedDetail ?? undefined : undefined);

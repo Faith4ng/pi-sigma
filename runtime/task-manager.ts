@@ -16,7 +16,8 @@ import {
 import { CHILD_CONTEXT_SOURCES, createAttemptId, makeChildPrompt, makeChildSessionName, makeContinuationPrompt, makeRevivePrompt, makeSystemSnapshot } from "./child-prompt.ts";
 import { looksLikeProviderQuotaError, classifyProviderFailure, nextModelTier } from "./model-chain.ts";
 import { loadRoleProfile } from "./role-profile.ts";
-import { findSessionFile, GENERATION_PHASE, newestSessionFile, PANE_LIVENESS_PHASE, runPaneChild } from "./pane-runner.ts";
+import { findSessionFile, GENERATION_PHASE, newestSessionFile, PANE_LIVENESS_PHASE, runPaneChild, TOOL_PHASE, transcriptToolInFlightMs } from "./pane-runner.ts";
+import { toolInFlightEnabled, toolInFlightMaxMs } from "./child/generation-bridge.ts";
 import { reportSuppressed, runGuarded } from "./timer-guard.ts";
 import type {
   AttemptRecord,
@@ -110,8 +111,14 @@ export function stalledThresholdMsFor(role: SigmaRole, env: NodeJS.ProcessEnv = 
 
 export const STALLED_THRESHOLD_MS = stalledThresholdMs();
 
-/** Transient signals that refresh activity but never become durable board text. */
-const ACTIVITY_ONLY_PHASES = new Set([PANE_LIVENESS_PHASE, GENERATION_PHASE]);
+/**
+ * Transient signals that refresh activity but never become durable board text.
+ * All three are "the child is alive" readings from a channel that cannot describe
+ * its own content (footer counters, provider deltas, tool-in-flight ticks); none
+ * of them is a statement about the task, so none may replace the Job Board phase
+ * — and when one of them clears a stall, the pre-stall phase comes back.
+ */
+const ACTIVITY_ONLY_PHASES = new Set([PANE_LIVENESS_PHASE, GENERATION_PHASE, TOOL_PHASE]);
 
 /** How often the supervision loop re-reads activity (floored, so a typo in the env cannot spin the event loop). */
 export const STALLED_TICK_MS = Math.max(250, positiveMs(process.env.PI_SIGMA_STALLED_TICK_MS, 5_000));
@@ -501,6 +508,11 @@ export class TaskManager {
    * the *current* attempt. Same per-round rule as `attemptDurationSeconds`: the
    * idle gap between two rounds belongs to neither of them, so a resumed child
    * is never born already-stalled by the silence of its previous life.
+   *
+   * The last step is fallback B for a silent, in-flight tool (see
+   * `toolInFlightAnchorMs`): the anchor is moved forward to the ceiling instead of
+   * the marker being suppressed, so a wedged tool is still reported the moment
+   * that ceiling passes.
    */
   private activityAnchorMs(task: TaskRecord, now: number, thresholdMs: number): number {
     const roundStart = parseTime(task.attempts.at(-1)?.startedAt)
@@ -511,8 +523,16 @@ export class TaskManager {
     // Healthy children cost nothing: only a task that already looks silent gets
     // the (cheap, once per tick) look at its own transcript mtime.
     if (now - anchor < thresholdMs) return anchor;
-    const transcript = transcriptActivityMs(task, this.options.sessionDir);
-    if (transcript !== undefined && transcript > anchor) anchor = transcript;
+    const transcript = newestTranscriptPath(task, this.options.sessionDir);
+    if (transcript !== undefined && transcript.mtimeMs > anchor) anchor = transcript.mtimeMs;
+    if (transcript !== undefined && toolInFlightEnabled(process.env)) {
+      const postponed = toolInFlightAnchorMs({
+        now,
+        startedAtMs: transcriptToolInFlightMs(transcript.path),
+        maxMs: toolInFlightMaxMs(process.env),
+      });
+      if (postponed !== undefined && postponed > anchor) anchor = postponed;
+    }
     return Number.isFinite(anchor) ? anchor : now;
   }
 
@@ -1996,6 +2016,17 @@ function parseTime(value: string | undefined): number | undefined {
  * `pane-runner.ts` is therefore required alongside it.
  */
 export function transcriptActivityMs(task: TaskRecord, sessionDir?: string): number | undefined {
+  return newestTranscriptPath(task, sessionDir)?.mtimeMs;
+}
+
+/**
+ * Every plausible transcript for the current attempt, in the order the record
+ * trusts them (see `transcriptActivityMs`), resolved to path + mtime.
+ */
+export function newestTranscriptPath(
+  task: TaskRecord,
+  sessionDir?: string,
+): { path: string; mtimeMs: number } | undefined {
   const attempt = task.attempts.at(-1);
   const candidates = [
     attempt?.sessionPath,
@@ -2003,17 +2034,47 @@ export function transcriptActivityMs(task: TaskRecord, sessionDir?: string): num
     task.childSessionPath,
     sessionDir && attempt?.sessionId ? newestSessionFile(sessionDir, attempt.sessionId) : undefined,
   ];
-  let newest: number | undefined;
+  let newest: { path: string; mtimeMs: number } | undefined;
   for (const path of new Set(candidates)) {
     if (!path) continue;
     try {
-      const mtime = statSync(path).mtimeMs;
-      if (newest === undefined || mtime > newest) newest = mtime;
+      const mtimeMs = statSync(path).mtimeMs;
+      if (newest === undefined || mtimeMs > newest.mtimeMs) newest = { path, mtimeMs };
     } catch {
       // Missing/unreadable candidates are no evidence; inspect every fallback.
     }
   }
   return newest;
+}
+
+/**
+ * Fallback B: "the child's transcript still ends in an unanswered tool call", read
+ * as an activity anchor. This is the parent-side safety net for the *primary*
+ * evidence, which is the child's own tool heartbeat in
+ * `runtime/child/generation-bridge.ts`; it exists for the case where that channel
+ * is switched off (`PI_SIGMA_TOOL_INFLIGHT=0`), unavailable, or lost with a pane
+ * that died before its TTL did.
+ *
+ * It is deliberately weaker than the heartbeat and labelled as such: an
+ * unanswered tool call is a *state*, not motion — pi wrote that message some time
+ * ago and nothing about re-reading it proves the tool is progressing. So the
+ * postponement is finite: the evidence carries the child to
+ * `toolStartedAt + maxMs` and no further, which is the same
+ * `PI_SIGMA_TOOL_INFLIGHT_MAX_MS` ceiling the child publishes under and the same
+ * `PI_SIGMA_TOOL_INFLIGHT=0` kill switch turns both off. Past the ceiling this
+ * returns `undefined` and the marker raises against the real (stale) anchor, so
+ * `stalledSinceAt` and the reported idle stay honest.
+ */
+export function toolInFlightAnchorMs(input: {
+  now: number;
+  startedAtMs: number | undefined;
+  maxMs: number;
+}): number | undefined {
+  const startedAt = input.startedAtMs;
+  if (startedAt === undefined || !Number.isFinite(startedAt) || !Number.isFinite(input.maxMs)) return undefined;
+  const ceiling = startedAt + input.maxMs;
+  if (input.now >= ceiling) return undefined;
+  return ceiling;
 }
 
 /** F1: is a *live* child currently degraded? Never reads as true for a settled task. */

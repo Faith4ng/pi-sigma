@@ -13,10 +13,11 @@ import {
   stalledPhase,
   stalledThresholdMs,
   stalledThresholdMsFor,
+  toolInFlightAnchorMs,
   transcriptActivityMs,
 } from "../runtime/task-manager.ts";
 import { TASK_STATUSES } from "../runtime/types.ts";
-import { generationEvidence, GENERATION_PHASE, PANE_LIVENESS_PHASE } from "../runtime/pane-runner.ts";
+import { generationEvidence, GENERATION_PHASE, PANE_LIVENESS_PHASE, TOOL_PHASE } from "../runtime/pane-runner.ts";
 import type {
   ChildRunOptions,
   ChildRunResult,
@@ -447,6 +448,275 @@ test("generation token motion cures a stall without replacing the durable phase"
     harness.finishChild();
     cleanup(harness);
   }
+});
+
+test("a silent tool with a live child-side heartbeat is never marked, and its ceiling still marks it", async () => {
+  const harness = createHarness();
+  try {
+    const spawned = harness.manager.spawn(request(harness, "a run command that prints nothing"), {});
+    const child = await harness.entered();
+    child.onStarted?.(process.pid, undefined);
+    const task = harness.manager.get(spawned.task.taskId)!;
+    const activityAt = Date.now();
+    harness.progress(child, "child working", activityAt);
+    harness.manager.refreshStalled(activityAt + 240_000);
+    assert.equal(task.stalled, true, "4 minutes of silence is a stall until something proves otherwise");
+
+    // The child-side heartbeat under a silent tool: `count` stays at 0 because the
+    // model produced nothing, and only the `t` segment moves. The parent must read
+    // that as its own channel, and attribute it apart from provider output.
+    let previous = generationEvidence(undefined, "4:0:t0").value;
+    assert.equal(generationEvidence(undefined, "4:0:t0").evidence, false, "a first read is only a baseline");
+    const raisedBeforeTheTool = harness.reports.length;
+    let lastBeatAt = 0;
+    for (let tick = 1; tick <= 9; tick += 1) {
+      lastBeatAt = activityAt + 250_000 + tick * 50_000;
+      const sample = generationEvidence(previous, `4:0:t${tick}`);
+      assert.equal(sample.evidence, true, `tick ${tick} must be evidence`);
+      assert.equal(sample.kind, "tool", `tick ${tick} moved only the tool segment`);
+      child.onProgress?.({
+        phase: sample.kind === "tool" ? TOOL_PHASE : GENERATION_PHASE,
+        detail: sample.value,
+        activityAt: new Date(lastBeatAt).toISOString(),
+        transient: true,
+      });
+      previous = sample.value;
+    }
+
+    assert.equal(task.stalled, false, "the first tool tick cured the marker and the rest kept it cured");
+    assert.equal(task.currentPhase, "child working", "a tool tick never replaces the durable board phase");
+    harness.manager.refreshStalled(lastBeatAt + 100_000);
+    assert.equal(task.stalled, false, "the quiet round is 750s old, but a tool tick landed 100s ago");
+    assert.equal(
+      harness.reports.length,
+      raisedBeforeTheTool,
+      "the measured false positive is gone: no new report while a live tool keeps beating",
+    );
+
+    // The ceiling: the child stops publishing, herdr's TTL retires the token, and
+    // a wedged tool is reported like any other silence. Missing evidence is never
+    // evidence, and the stale token must not launder the hang.
+    for (const stale of [undefined, "", "4:0:t9"]) {
+      assert.equal(generationEvidence(previous, stale).evidence, false, `${String(stale)} is not motion`);
+    }
+    harness.manager.refreshStalled(lastBeatAt + 240_000);
+    assert.equal(task.stalled, true, "past the ceiling the stall is reported, tool or no tool");
+    assert.equal(harness.reports.length, raisedBeforeTheTool + 1);
+    assert.equal(child.signal.aborted, false, "still report-only");
+  } finally {
+    harness.finishChild();
+    cleanup(harness);
+  }
+});
+
+/**
+ * Write the transcript shape the whole fix is about: an assistant message whose
+ * `toolCall` block has no `toolResult` after it. `answered: true` is the control.
+ */
+function writeToolCallTranscript(path: string, toolCallAtMs: number, { answered }: { answered: boolean }): void {
+  const entries: Array<Record<string, any>> = [
+    { type: "session", id: "s", timestamp: new Date(toolCallAtMs - 2_000).toISOString() },
+    {
+      type: "message",
+      timestamp: new Date(toolCallAtMs - 1_000).toISOString(),
+      message: { role: "user", content: [{ type: "text", text: "run the quiet command" }] },
+    },
+    {
+      type: "message",
+      timestamp: new Date(toolCallAtMs).toISOString(),
+      message: { role: "assistant", content: [{ type: "text", text: "running it now" }, { type: "toolCall", name: "run", arguments: {} }] },
+    },
+  ];
+  if (answered) {
+    entries.push({
+      type: "message",
+      timestamp: new Date(toolCallAtMs + 1_000).toISOString(),
+      message: { role: "toolResult", toolName: "run", content: [] },
+    });
+  }
+  writeFileSync(path, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`, "utf8");
+  // pi's transcript mtime is the moment it appended that message, which is what
+  // the existing mtime rescue reads too.
+  const mtime = new Date(toolCallAtMs + (answered ? 1_000 : 0));
+  utimesSync(path, mtime, mtime);
+}
+
+test("the same silence with the tool heartbeat switched off is reported at the plain budget", async () => {
+  const saved = {
+    inflight: process.env.PI_SIGMA_TOOL_INFLIGHT,
+    max: process.env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS,
+  };
+  process.env.PI_SIGMA_TOOL_INFLIGHT = "0";
+  delete process.env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS;
+  const harness = createHarness({
+    runChild: async (childOptions, control) => {
+      childOptions.onStarted?.(process.pid, join(harness.sessionDir, "tool-off.jsonl"));
+      control.entered(childOptions);
+      return control.hang();
+    },
+  });
+  const sessionPath = join(harness.sessionDir, "tool-off.jsonl");
+  // The exact shape of the measured false positive: the transcript's newest
+  // message is an assistant turn whose tool call has no result yet.
+  const toolCallAt = Date.now() - 240_000;
+  writeToolCallTranscript(sessionPath, toolCallAt, { answered: false });
+  try {
+    const spawned = harness.manager.spawn(request(harness, "today's behaviour: no tool evidence at all"), {});
+    const child = await harness.entered();
+    const task = harness.manager.get(spawned.task.taskId)!;
+    backdate(task, 300_000);
+
+    harness.manager.refreshStalled();
+    assert.equal(task.stalled, true, "=0 restores today's verdict, transcript tool call included");
+    assert.equal(harness.reports.length, 1);
+    assert.match(task.currentPhase ?? "", /^stalled: no activity for/);
+    assert.equal(child.signal.aborted, false);
+  } finally {
+    if (saved.inflight === undefined) delete process.env.PI_SIGMA_TOOL_INFLIGHT;
+    else process.env.PI_SIGMA_TOOL_INFLIGHT = saved.inflight;
+    if (saved.max === undefined) delete process.env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS;
+    else process.env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS = saved.max;
+    harness.finishChild();
+    cleanup(harness);
+  }
+});
+
+test("tool-in-flight activity is activity-only: it restores the phase it interrupted", async () => {
+  const harness = createHarness();
+  try {
+    const spawned = harness.manager.spawn(request(harness, "the phase before the stall survives"), {});
+    const child = await harness.entered();
+    const task = harness.manager.get(spawned.task.taskId)!;
+    const activityAt = Date.now();
+    harness.progress(child, "verifying the patched runtime", activityAt);
+    harness.manager.refreshStalled(activityAt + 240_000);
+    assert.equal(task.stalled, true);
+    assert.match(task.currentPhase ?? "", /^stalled: no activity for 240s/);
+    assert.equal(task.phaseBeforeStall, "verifying the patched runtime");
+
+    child.onProgress?.({
+      phase: TOOL_PHASE,
+      detail: "9:0:t2",
+      activityAt: new Date(activityAt + 300_000).toISOString(),
+      transient: true,
+    });
+    assert.equal(task.stalled, false);
+    assert.equal(task.currentPhase, "verifying the patched runtime", "the heartbeat text never becomes the board phase");
+    assert.doesNotMatch(JSON.stringify(harness.manager.board(activityAt + 300_000)), /tool execution heartbeat/);
+  } finally {
+    harness.finishChild();
+    cleanup(harness);
+  }
+});
+
+/**
+ * Fallback B: the parent-side "the transcript ends in an unanswered tool call"
+ * reading. It is a *state*, not motion, so the ceiling is the whole design: the
+ * marker is postponed to `toolStartedAt + PI_SIGMA_TOOL_INFLIGHT_MAX_MS` and then
+ * raised against the real anchor. The child-side heartbeat stays the primary
+ * evidence; these cases pin the net, not the flimsy alternative.
+ */
+test("fallback B: an unanswered tool call postpones the marker until the ceiling", async () => {
+  const saved = {
+    inflight: process.env.PI_SIGMA_TOOL_INFLIGHT,
+    max: process.env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS,
+  };
+  process.env.PI_SIGMA_TOOL_INFLIGHT = "1";
+  process.env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS = "600000";
+  const harness = createHarness({
+    runChild: async (childOptions, control) => {
+      childOptions.onStarted?.(process.pid, join(harness.sessionDir, "pending.jsonl"));
+      control.entered(childOptions);
+      return control.hang();
+    },
+  });
+  const sessionPath = join(harness.sessionDir, "pending.jsonl");
+  try {
+    // 1. Unanswered -> suppressed, even though the budget is long gone.
+    const startedAt = Date.now() - 240_000;
+    writeToolCallTranscript(sessionPath, startedAt, { answered: false });
+    const spawned = harness.manager.spawn(request(harness, "a quiet tool is in flight"), {});
+    await harness.entered();
+    const task = harness.manager.get(spawned.task.taskId)!;
+    backdate(task, 300_000);
+    harness.manager.refreshStalled();
+    assert.equal(task.stalled, false, "an in-flight tool is activity, not just 'not a report'");
+    assert.deepEqual(harness.reports, []);
+
+    // 2. Past the ceiling -> reported, with the idle measured from the real anchor.
+    const pastCeiling = startedAt + 601_000;
+    harness.manager.refreshStalled(pastCeiling);
+    assert.equal(task.stalled, true, "the ceiling is what keeps a wedged tool reportable");
+    assert.ok(
+      Math.abs(Date.parse(task.stalledSinceAt ?? "") - startedAt) < 5_000,
+      `the stall is timed from the last real signal, got ${task.stalledSinceAt}`,
+    );
+    assert.equal(harness.reports.length, 1);
+
+    // 3. Past the ceiling with a *fresh* round: nothing is postponed twice on the
+    //    strength of one old tool call.
+    harness.manager.refreshStalled(pastCeiling + 1_000);
+    assert.equal(harness.reports.length, 1, "one episode, one report, ceiling or no ceiling");
+  } finally {
+    if (saved.inflight === undefined) delete process.env.PI_SIGMA_TOOL_INFLIGHT;
+    else process.env.PI_SIGMA_TOOL_INFLIGHT = saved.inflight;
+    if (saved.max === undefined) delete process.env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS;
+    else process.env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS = saved.max;
+    harness.finishChild();
+    cleanup(harness);
+  }
+});
+
+test("fallback B: an answered tool call is not in flight and must not hide the stall", async () => {
+  const saved = {
+    inflight: process.env.PI_SIGMA_TOOL_INFLIGHT,
+    max: process.env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS,
+  };
+  process.env.PI_SIGMA_TOOL_INFLIGHT = "1";
+  process.env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS = "600000";
+  const harness = createHarness({
+    runChild: async (childOptions, control) => {
+      childOptions.onStarted?.(process.pid, join(harness.sessionDir, "answered.jsonl"));
+      control.entered(childOptions);
+      return control.hang();
+    },
+  });
+  const answeredPath = join(harness.sessionDir, "answered.jsonl");
+  writeToolCallTranscript(answeredPath, Date.now() - 240_000, { answered: true });
+  try {
+    const spawned = harness.manager.spawn(request(harness, "the tool came back a long time ago"), {});
+    const child = await harness.entered();
+    const task = harness.manager.get(spawned.task.taskId)!;
+    backdate(task, 300_000);
+
+    harness.manager.refreshStalled();
+    assert.equal(task.stalled, true, "a transcript whose tool result landed proves nothing about a tool");
+    assert.match(task.currentPhase ?? "", /^stalled: no activity for/);
+    assert.equal(child.signal.aborted, false);
+  } finally {
+    if (saved.inflight === undefined) delete process.env.PI_SIGMA_TOOL_INFLIGHT;
+    else process.env.PI_SIGMA_TOOL_INFLIGHT = saved.inflight;
+    if (saved.max === undefined) delete process.env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS;
+    else process.env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS = saved.max;
+    harness.finishChild();
+    cleanup(harness);
+  }
+});
+
+test("the fallback ceiling arithmetic is a pure function with a fail-open direction", () => {
+  const maxMs = 900_000;
+  // Under the ceiling: the anchor moves to the ceiling, so the ordinary threshold
+  // arithmetic cannot raise the marker before it.
+  assert.equal(toolInFlightAnchorMs({ now: 1_000, startedAtMs: 0, maxMs }), maxMs);
+  // At and past the ceiling: no evidence, so the marker raises against the real
+  // (stale) anchor instead of being postponed forever.
+  assert.equal(toolInFlightAnchorMs({ now: maxMs, startedAtMs: 0, maxMs }), undefined);
+  assert.equal(toolInFlightAnchorMs({ now: maxMs + 10_000, startedAtMs: 0, maxMs }), undefined);
+  // No unanswered tool call, an unreadable transcript, a junk ceiling: all "no
+  // evidence", which is the side that reports.
+  assert.equal(toolInFlightAnchorMs({ now: 1_000, startedAtMs: undefined, maxMs }), undefined);
+  assert.equal(toolInFlightAnchorMs({ now: 1_000, startedAtMs: Number.NaN, maxMs }), undefined);
+  assert.equal(toolInFlightAnchorMs({ now: 1_000, startedAtMs: 0, maxMs: Number.NaN }), undefined);
 });
 
 test("a proven-dead child never raises the stalled marker (liveness gate)", async () => {

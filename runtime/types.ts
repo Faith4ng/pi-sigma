@@ -291,7 +291,7 @@ export interface TaskRecord {
   timeoutSeconds: number;
   model?: string;
   /**
-   * Dispatch-time model chain (spec: `TODO.md` decision log H3c). Absent on
+   * Dispatch-time model chain (invariants: `TODO.md` §4.2). Absent on
    * pre-chain records: "no chain", behaviour exactly as before the feature
    * existed. The manager never synthesizes one.
    */

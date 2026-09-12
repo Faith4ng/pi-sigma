@@ -769,11 +769,11 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
           const completed = await runtime.manager.awaitTerminal(taskId, waitSignal);
           if (completed) {
             runtime.manager.reconcile(completed.task.taskId);
-            // H3b known gap (TODO.md:113): the blocking branch never said which
-            // model the child ran on. Same sentence family as the dispatch
-            // text, and the same chain line — gated exactly like the dispatch
-            // text on `tiers.length > 1`. The notice keeps its position after
-            // the report body.
+            // H3b known gap: the blocking branch never said which model the
+            // child ran on. Same sentence family as the dispatch text, and the
+            // same chain line — gated exactly like the dispatch text on
+            // `tiers.length > 1`. The notice keeps its position after the
+            // report body.
             const modelLine = `Pi Sigma ${completed.task.role} task ${completed.task.taskId} ran on model ${completed.task.model ?? "<pi default>"}.`;
             const chainLine = spawnContext.modelPlan.tiers.length > 1
               ? `Model chain: tier 1/${spawnContext.modelPlan.tiers.length}; fallbacks: ${spawnContext.modelPlan.tiers.slice(1).map((tier) => tier.declared).join(" -> ")}.`

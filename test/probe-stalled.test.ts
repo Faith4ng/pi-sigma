@@ -20,20 +20,32 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
+  armExpectsStall,
+  armNeedsForeignLiveness,
+  armUsesToolFixture,
   BUDGET_MAX_MS,
   BUDGET_MIN_MS,
   COUNT_TASK,
   FOLLOW_UP_CONTINUE,
+  FOLLOW_UP_SILENT_CONTINUE,
+  FOLLOW_UP_SILENT_STOP,
   FOLLOW_UP_STOP,
-  TICK_MS,
-  cureMechanism,
-  generationDiagnostic,
-  stillProducing,
   probeArm,
+  probeFixture,
   isOwnChildTab,
   ownTabLabels,
   shellSyntaxIn,
+  silentCommandMs,
+  silentFixtureFiles,
+  SILENT_DEFAULT_MS,
+  SILENT_MAX_MS,
+  SILENT_MIN_MS,
+  SILENT_TASK,
+  stillProducing,
   stalledBudgetMs,
+  TICK_MS,
+  cureMechanism,
+  generationDiagnostic,
 } from "../scripts/probe-stalled.ts";
 import { DEFAULT_STALLED_THRESHOLD_MS } from "../runtime/task-manager.ts";
 
@@ -185,6 +197,104 @@ test("the arm is decided by the runtime's own two switches", () => {
     probeArm({ PI_SIGMA_PANE_LIVENESS_AFTER_MS: "0", PI_SIGMA_GENERATION_BRIDGE: "0" }),
     "unrescued",
     "no channel left: this is the pre-fix shape",
+  );
+  // The tool pair is a different silence, judged by the runtime's own switch.
+  assert.equal(probeArm({ PI_SIGMA_PROBE_FIXTURE: "tool" }), "tool");
+  assert.equal(probeArm({ PI_SIGMA_PROBE_FIXTURE: "tool", PI_SIGMA_TOOL_INFLIGHT: "0" }), "tool-unrescued");
+  // `=0` alone does not invent a tool arm: with the counting fixture the child
+  // never calls a tool, so the ceiling switch changes nothing observable.
+  assert.equal(probeArm({ PI_SIGMA_TOOL_INFLIGHT: "0" }), "rescued");
+  assert.equal(probeFixture({}), "count", "the default fixture is the thinking-only turn");
+  assert.equal(probeFixture({ PI_SIGMA_PROBE_FIXTURE: "TOOL " }), "tool", "read the way the runtime reads its switches");
+  assert.equal(probeFixture({ PI_SIGMA_PROBE_FIXTURE: "soon" }), "count", "junk is the default, not a silent tool arm");
+});
+
+test("the tool arms keep the A/B discipline: one switch apart, and never self-certifying", () => {
+  assert.deepEqual(
+    ["rescued", "unrescued", "tool", "tool-unrescued"].map(armExpectsStall),
+    [false, true, false, true],
+    "the negative controls must be marked, the rescued shapes must not",
+  );
+  assert.deepEqual(
+    ["rescued", "unrescued", "tool", "tool-unrescued"].map(armUsesToolFixture),
+    [false, false, true, true],
+  );
+  // The circularity guard: only the shipped `rescued` arm may vouch for its own
+  // liveness with the channels it is claiming are live.
+  assert.deepEqual(
+    ["rescued", "unrescued", "tool", "tool-unrescued"].map(armNeedsForeignLiveness),
+    [false, true, true, true],
+    "an arm must not conclude the child is alive from the signal under test",
+  );
+});
+
+test("the silent-command fixture is a real npm script that prints nothing while it waits", () => {
+  const files = silentFixtureFiles(45_000);
+  assert.deepEqual(Object.keys(files).sort(), ["package.json", "silent.js"]);
+  const pkg = JSON.parse(files["package.json"]) as { scripts: Record<string, string> };
+  // The command the measured false positive ran, spelled the same way.
+  assert.equal(pkg.scripts.silent, "node silent.js");
+  const script = files["silent.js"];
+  assert.match(script, /setTimeout/u, "the wait is a timer, so nothing is ever written");
+  assert.match(script, /45000/u, "the duration is baked in from the probe's own budget");
+  const writeAt = script.indexOf("process.stdout.write");
+  assert.equal(writeAt, script.lastIndexOf("process.stdout.write"), "exactly one write");
+  assert.ok(
+    writeAt > script.indexOf("setTimeout("),
+    "the write happens only when the timer fires - nothing is printed while it waits",
+  );
+  assert.doesNotMatch(script, /console\./u, "no chatter while it waits");
+  assert.doesNotMatch(script, /[`$]/u, "no template-literal/expansion syntax: the fixture text is never a shell hole");
+});
+
+test("the silent fixture's duration is clamped inside the observation window and the child's wall", () => {
+  assert.equal(silentCommandMs({}), SILENT_DEFAULT_MS);
+  assert.equal(silentCommandMs({ PI_SIGMA_PROBE_SILENT_MS: "70000" }), 70_000);
+  // Too short and the command returns before the window closes, which would make
+  // "no marker" a vacuity; too long and the child runs out of wall clock.
+  assert.equal(silentCommandMs({ PI_SIGMA_PROBE_SILENT_MS: "1000" }), SILENT_MIN_MS);
+  assert.equal(silentCommandMs({ PI_SIGMA_PROBE_SILENT_MS: "9999999" }), SILENT_MAX_MS);
+  for (const garbage of ["", "soon", "0", "-5", "NaN"]) {
+    assert.equal(silentCommandMs({ PI_SIGMA_PROBE_SILENT_MS: garbage }), SILENT_DEFAULT_MS, garbage);
+  }
+  // The silence must outlive the widest legal window, including the re-arm ticks.
+  assert.ok(SILENT_MIN_MS > 3 * (BUDGET_MAX_MS + 2 * TICK_MS + 1_000), "a short window can never outrun the fixture");
+  assert.ok(SILENT_MAX_MS < 300_000, "the fixture stays inside the run tool's own default wall");
+});
+
+test("the tool arm's child-facing text is shell-free and says what it is measuring", () => {
+  assert.deepEqual(shellSyntaxIn(SILENT_TASK), []);
+  assert.deepEqual(shellSyntaxIn(FOLLOW_UP_SILENT_CONTINUE), []);
+  assert.deepEqual(shellSyntaxIn(FOLLOW_UP_SILENT_STOP), []);
+  // The command itself, because that shape is the whole fixture.
+  assert.match(SILENT_TASK, /npm run silent/u, "it must run the silent command, not print for a while");
+  // The framing lessons from the counting arm apply verbatim: without it the child
+  // reads a strange brief as "outside this role" and answers instead of working.
+  assert.match(SILENT_TASK, /父代理指定/u);
+  assert.match(SILENT_TASK, /不要因为不属于只读检查角色而早停/u);
+  // And it must forbid the workarounds that would end the silence early.
+  assert.match(SILENT_TASK, /不要中断/u);
+  assert.match(SILENT_TASK, /后台/u);
+});
+
+test("a cure is attributed to the tool heartbeat when that is what produced it", () => {
+  assert.equal(
+    cureMechanism(
+      "2026-01-01T00:00:00.000Z",
+      "2026-01-01T00:00:20.000Z",
+      ["child tool execution heartbeat: 4:0:t7"],
+    ),
+    "child tool heartbeat (tool in flight)",
+  );
+  // Provider deltas keep their own attribution: the two channels stay separable in
+  // the report even when both are moving.
+  assert.equal(
+    cureMechanism(
+      "2026-01-01T00:00:00.000Z",
+      "2026-01-01T00:00:20.000Z",
+      ["child tool execution heartbeat: 4:0:t7", "child provider generation heartbeat: 5:9"],
+    ),
+    "generation heartbeat (provider delta)",
   );
 });
 
