@@ -101,7 +101,7 @@ test("threaded current scope does not promote filtered children past collapsed p
   }
 });
 
-test("session picker defaults to the current project and Tab still reaches all sessions", async () => {
+test("session picker defaults to the current project and Tab / Ctrl+I still reach all sessions", async () => {
   const current = row("/sessions/current.jsonl", "/projects/current", "Current project session");
   const unrelated = row("/sessions/unrelated.jsonl", "/projects/other", "Unrelated project session");
   const forest: SessionForest = { roots: [current, unrelated], rows: [current, unrelated] };
@@ -130,6 +130,24 @@ test("session picker defaults to the current project and Tab still reaches all s
     const afterTab = picker.render(160).join("\n");
     assert.match(afterTab, /Scope: All sessions/);
     assert.match(afterTab, /Unrelated project session/);
+
+    // Legacy terminals report Ctrl+I as the same 0x09 byte as Tab, so pressing
+    // it twice must walk the scope back and forth.
+    picker.handleInput("\t");
+    assert.match(picker.render(160).join("\n"), /Scope: Current folder/);
+
+    // A terminal that negotiated the Kitty keyboard protocol (or
+    // modifyOtherKeys) reports Ctrl+I as its own key. Without the explicit
+    // `ctrl+i` binding this byte sequence would fall through into the search
+    // field and the scope would never move.
+    picker.handleInput("\x1b[105;5u");
+    assert.match(picker.render(160).join("\n"), /Scope: All sessions/);
+    picker.handleInput("\x1b[27;5;105~");
+    assert.match(picker.render(160).join("\n"), /Scope: Current folder/);
+
+    // A plain `i` is a search character, not Ctrl+I: it must not move scope.
+    picker.handleInput("i");
+    assert.match(picker.render(160).join("\n"), /Scope: Current folder/);
   } finally {
     picker.dispose();
   }

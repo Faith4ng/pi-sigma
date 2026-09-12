@@ -4,27 +4,31 @@ import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 export type PickerOpener = (ctx: ExtensionCommandContext) => void | Promise<void>;
 
 let originalShowSessionSelector: Function | undefined;
-let originalHandleSessionCommand: Function | undefined;
 let patchedShowSessionSelector: Function | undefined;
-let patchedHandleSessionCommand: Function | undefined;
 let activeOpener: PickerOpener | undefined;
 
 /**
- * Replace the interactive native session entry points when their private
- * shape is recognizable. The native methods remain the fallback on mismatch.
+ * Replace the interactive native session selector when its private shape is
+ * recognizable. The native method remains the fallback on mismatch.
+ *
+ * Only `/resume` is taken over. The native `/session` stays pi's own: pi
+ * dispatches builtin slash commands before extension commands, so an
+ * extension can never own that name by registering it (pi reports it as a
+ * builtin conflict and skips it in autocomplete), and patching that method
+ * away would cost the user pi's only token/cost readout. The board is a
+ * registered command: `/board`.
  */
 export function installSessionCompatibility(opener: PickerOpener): boolean {
   activeOpener = opener;
-  if (originalShowSessionSelector || originalHandleSessionCommand) return true;
+  if (originalShowSessionSelector) return true;
 
   const prototype = (InteractiveMode as any)?.prototype;
-  if (!prototype || typeof prototype.showSessionSelector !== "function" || typeof prototype.handleSessionCommand !== "function") {
+  if (!prototype || typeof prototype.showSessionSelector !== "function") {
     activeOpener = undefined;
     return false;
   }
 
   originalShowSessionSelector = prototype.showSessionSelector;
-  originalHandleSessionCommand = prototype.handleSessionCommand;
   patchedShowSessionSelector = function (this: unknown) {
     const context = getCommandContext(this);
     if (!context || !activeOpener) {
@@ -34,17 +38,7 @@ export function installSessionCompatibility(opener: PickerOpener): boolean {
       context.ui.notify(`Pi Sigma session picker failed: ${error instanceof Error ? error.message : String(error)}`, "error");
     });
   };
-  patchedHandleSessionCommand = function (this: unknown) {
-    const context = getCommandContext(this);
-    if (!context || !activeOpener) {
-      return originalHandleSessionCommand?.call(this);
-    }
-    void Promise.resolve(activeOpener(context)).catch((error) => {
-      context.ui.notify(`Pi Sigma session picker failed: ${error instanceof Error ? error.message : String(error)}`, "error");
-    });
-  };
   prototype.showSessionSelector = patchedShowSessionSelector;
-  prototype.handleSessionCommand = patchedHandleSessionCommand;
   return true;
 }
 
@@ -54,14 +48,9 @@ export function uninstallSessionCompatibility(): void {
     if (patchedShowSessionSelector && prototype.showSessionSelector === patchedShowSessionSelector) {
       prototype.showSessionSelector = originalShowSessionSelector;
     }
-    if (patchedHandleSessionCommand && prototype.handleSessionCommand === patchedHandleSessionCommand) {
-      prototype.handleSessionCommand = originalHandleSessionCommand;
-    }
   }
   originalShowSessionSelector = undefined;
-  originalHandleSessionCommand = undefined;
   patchedShowSessionSelector = undefined;
-  patchedHandleSessionCommand = undefined;
   activeOpener = undefined;
 }
 

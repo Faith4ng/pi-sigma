@@ -29,7 +29,41 @@ npm test                    # 255 项单测 + typecheck，不调模型
 | `subagent_message` | 给还在跑的孩子补一句指令或更正 | 孩子会把这条 follow-up 记进 lineage，并在 transcript 里可见 ack |
 | `/tasks` | Job Board：活跃/排队/未对账、follow-up、revive 次数、可续跑标记 | |
 | `/live` | 把 herdr 焦点切到孩子的真实 tab；tab 已回收则按 session 重开只读 `↺` tab；都不适用才回落只读 overlay | 多个孩子在跑时进 chooser：`↑/↓` 选、Enter/1-9 跳 tab、`t` 看 transcript、`r` 刷新、Esc 关（提示串在 `runtime/live-viewer.ts:344`） |
-| `/session-info` | 看当前会话与父子关系 | |
+| `/board` | 会话 board（本扩展的 session picker）：父子森林 + 搜索 + 折叠 + 改名 + 删组；`/resume` 也走它 | 键位见下表 |
+
+原生 `/session`（pi builtin，打印 tokens / 费用统计）**不再被接管**：pi 先分发 builtin 命令、再看扩展命令，
+扩展抢不到这个名字（早先的 `/session` 劫持只能靠改 `InteractiveMode.prototype` 做到，代价是丢掉 pi 唯一的
+ token/费用读数）。所以会话 board 是注册出来的 `/board`，原先那个更弱的 `/session-info`（只有 id / 消息数 /
+路径，没有 tokens 与费用）已删除。
+
+#### `/board` 键位
+
+| 键 | 行为 | 出处 / 备注 |
+|---|---|---|
+| 打字 | 搜索（标题 / 路径 / cwd 子串）；搜索态强制成树并把命中链自动展开 | `rebuild()` |
+| `↑` / `↓` | 在可见行之间循环移动 | `move()`；走 `tui.select.up/down`，**可**改 |
+| `←` / `→` | 折叠 / 展开当前行（只有带子节点的行有意义） | `collapseCurrent()` / `expandCurrent()` |
+| `Space` | 折叠状态取反 | `toggleCurrent()` |
+| `Enter` | 选中——正在跑的孩子进 `/live`，其余 `switchSession` 切过去 | `selectCurrent()`；走 `tui.select.confirm`，**可**改 |
+| `Esc` | 关闭 | 走 `tui.select.cancel`，**可**改 |
+| `Tab` / `Ctrl+I` | 切作用域：`All sessions` ↔ `Current folder` | 见下「Ctrl+I 就是 Tab」 |
+| `Ctrl+S` | 切排序：`threaded`（父子树）↔ `recent`（按修改时间拍平） | recent 态会清掉折叠 |
+| `Ctrl+N` | 只看已命名的（被本扩展管的孩子会话也算） | |
+| `Ctrl+P` | 显示完整 session 路径 ↔ 显示 `cwd · 日期 · 消息数` | 与 pi 全局的模型循环切换无关，面板内专用 |
+| `Ctrl+R` | 改名（弹输入框，写进该 session 的 JSONL） | |
+| `Ctrl+D` | 删除整组（连子会话一起）；随后 `Enter` 确认 / `Esc` 取消 | **含当前会话的组拒删** |
+| `*` 前缀 | 标记“这一行就是当前会话” | 只读标记，不是按键 |
+
+- **能改的键只有四个**：`↑/↓/Enter/Esc` 通过 `tui.select.*` 走 `~/.pi/agent/keybindings.json`；其余全部硬编码在
+  `runtime/picker.ts` 的 `handleInput()` 里，改配置文件无效。
+- **Ctrl+I 就是 Tab**：传统终端把 Ctrl+I 报成 0x09，pi 直接解析成 `tab`（`pi-tui/dist/keys.js`），两者本来就是同一个键。
+  `handleInput()` 额外显式匹配了 `ctrl+i`，这样协商了 Kitty 键盘协议 / modifyOtherKeys 的终端（那里 Ctrl+I 是独立键）
+  也能用；否则它会掉进 fallback，被当成正往搜索框里敲一串转义序列。
+- **搜索框打不进空格**：`Space` 在“折叠取反”那一步就被截获，永远到不了 fallback 的输入处理，所以带空格的查询词
+  无法直接输入 —— 改用不含空格的词，或者上 `Ctrl+N`。
+- **面板自己吃掉所有按键**：除了上表，其余输入全部落进搜索框；但改名 / 删组在进行中（`busy`）时按键会被直接丢弃，
+  而 `Ctrl+D` 后的确认态只认 `Enter` / `Esc`，其他键一律不响应。
+- 面板底栏那两行提示是这套键位的**运行时镜像**（`render()` 里的 muted 行），两边不一致时以实现为准。
 
 `resume` 有上限（3 次），且**沿用原任务的权限根**；`model` 可覆盖，用于"原 provider 挂了/配额耗尽"时换模型继续。
 

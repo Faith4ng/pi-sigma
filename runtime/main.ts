@@ -952,9 +952,9 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
     },
   });
 
-  pi.registerCommand("session-info", {
-    description: "Show the native session information summary",
-    handler: async (_args, ctx) => showSessionInfo(ctx),
+  pi.registerCommand("board", {
+    description: "Open the Pi Sigma session board (keys shown in the panel footer)",
+    handler: async (_args, ctx) => openPicker(ctx),
   });
 
   pi.registerCommand("live", {
@@ -1060,15 +1060,6 @@ async function authorizeChildPaths(
     if (!granted) throw new WorkspacePolicyError(`authorization denied for child ${accessKind} path: ${raw}`);
   }
   return resolveAuthorizedReadRoots(ctx.cwd, workspaceRoot, requestedPaths);
-}
-
-async function showSessionInfo(ctx: ExtensionCommandContext): Promise<void> {
-  const entries = ctx.sessionManager.getEntries();
-  const messages = entries.filter((entry) => entry.type === "message");
-  const user = messages.filter((entry: any) => entry.message?.role === "user").length;
-  const assistant = messages.filter((entry: any) => entry.message?.role === "assistant").length;
-  const file = ctx.sessionManager.getSessionFile() ?? "In-memory";
-  ctx.ui.notify(`Session ${ctx.sessionManager.getSessionId()} · ${messages.length} messages (${user} user / ${assistant} assistant)\n${file}`, "info");
 }
 
 async function showTasks(ctx: ExtensionCommandContext, manager: TaskManager | undefined): Promise<void> {

@@ -123,7 +123,11 @@ export class SigmaSessionPicker implements Component, Focusable {
       this.expandCurrent();
     } else if (matchesKey(data, "space")) {
       this.toggleCurrent();
-    } else if (matchesKey(data, "tab")) {
+    } else if (matchesKey(data, "tab") || matchesKey(data, "ctrl+i")) {
+      // Legacy terminals report Ctrl+I as the 0x09 Tab byte, so "tab" already
+      // covers it. A terminal that negotiated the Kitty keyboard protocol or
+      // modifyOtherKeys sends a distinct Ctrl+I, which would otherwise fall
+      // through into the search field. Bind both spellings.
       this.scope = this.scope === "all" ? "current" : "all";
       this.rebuild();
     } else if (matchesKey(data, "ctrl+s")) {
@@ -172,7 +176,7 @@ export class SigmaSessionPicker implements Component, Focusable {
       }
     }
 
-    lines.push("", muted("↑/↓ move · ←/→ fold · Space toggle · Enter resume/live · Tab scope"));
+    lines.push("", muted("↑/↓ move · ←/→ fold · Space toggle · Enter resume/live · Tab/Ctrl+I scope · type to search"));
     lines.push(this.pendingDeleteGroup
       ? this.theme.fg("warning", `Delete ${this.pendingDeleteGroup.length} session${this.pendingDeleteGroup.length === 1 ? "" : "s"} group? Enter confirm · Esc cancel`)
       : muted("Ctrl+S sort · Ctrl+N named · Ctrl+P path · Ctrl+R rename · Ctrl+D delete group · Esc cancel"));
