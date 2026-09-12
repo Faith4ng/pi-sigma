@@ -28,7 +28,8 @@ import {
   TICK_MS,
   cureMechanism,
   generationDiagnostic,
-  stillProducingAtFreeze,
+  stillProducing,
+  probeArm,
   isOwnChildTab,
   ownTabLabels,
   shellSyntaxIn,
@@ -44,13 +45,15 @@ const codeLines = probeSource
   .join("\n");
 
 test("the injected budget stays inside the observation window and never reaches the production one", () => {
-  assert.equal(stalledBudgetMs({}), BUDGET_MIN_MS + 5_000, "default is the middle of the window");
-  assert.equal(stalledBudgetMs({ PI_SIGMA_PROBE_STALLED_MS: "23000" }), 23_000);
-  assert.equal(stalledBudgetMs({ PI_SIGMA_PROBE_STALLED_MS: "9000" }), BUDGET_MIN_MS);
+  // The middle of the band, derived from the band: retuning the knob must not
+  // break the test that guards it.
+  assert.equal(stalledBudgetMs({}), (BUDGET_MIN_MS + BUDGET_MAX_MS) / 2, "default is the middle of the window");
+  assert.equal(stalledBudgetMs({ PI_SIGMA_PROBE_STALLED_MS: "12000" }), 12_000);
+  assert.equal(stalledBudgetMs({ PI_SIGMA_PROBE_STALLED_MS: "3000" }), BUDGET_MIN_MS);
   assert.equal(stalledBudgetMs({ PI_SIGMA_PROBE_STALLED_MS: "600000" }), BUDGET_MAX_MS);
   // Garbage falls back instead of disabling the observation.
   for (const garbage of ["", "soon", "0", "-5", "NaN", "Infinity".slice(0, 3)]) {
-    assert.equal(stalledBudgetMs({ PI_SIGMA_PROBE_STALLED_MS: garbage }), BUDGET_MIN_MS + 5_000, `garbage: ${garbage}`);
+    assert.equal(stalledBudgetMs({ PI_SIGMA_PROBE_STALLED_MS: garbage }), (BUDGET_MIN_MS + BUDGET_MAX_MS) / 2, `garbage: ${garbage}`);
   }
   const budget = stalledBudgetMs({});
   assert.ok(budget < DEFAULT_STALLED_THRESHOLD_MS, "the probe must not wait out the production budget");
@@ -64,12 +67,16 @@ test("everything the probe types at a child is free of shell syntax", () => {
   // Positive control: the guard is not vacuous — it does catch a real command.
   assert.ok(shellSyntaxIn("sleep 90 & echo hi > /tmp/x | cat; ls").length >= 4);
   // The no-tool turn is load-bearing: pi appends its JSONL message only after
-  // streaming, while footer counters move until SIGSTOP freezes the process.
+  // streaming, while footer counters only move when a whole message lands.
   assert.match(COUNT_TASK, /不要调用任何工具/);
-  // The target is the duration knob: it must keep one turn running past the
-  // probe's 15-25s budget window, so if the child model speeds up this number
-  // goes up too (see the fixture docstring for the measured basis).
-  assert.match(COUNT_TASK, /4200/);
+  // The target is the duration knob: one turn has to outlive the widest legal
+  // window (~16s). The binding ceiling is the provider output budget, not this
+  // number: measured 22.8KB / 21s of stream at 4200, and an 11s turn at 20000, so
+  // turning it up past a full message buys nothing (see the fixture docstring).
+  // A floor parsed out of the string, so retuning the knob cannot break the test
+  // that guards it - which is what a hard-coded /4200/ did.
+  const target = Number(COUNT_TASK.match(/数到\s*(\d+)/)?.[1] ?? 0);
+  assert.ok(target >= 3_000, `COUNT_TASK must outlive the widest window; got a target of ${target}`);
   // The framing is load-bearing, not decoration (2026-09-10 drift): without it the
   // child read the counting brief as "outside the explorer role", answered with a
   // refusal report and never produced the quiet turn — the probe then failed for a
@@ -152,20 +159,44 @@ test("the probe never raises or clears the marker by hand and never sweeps forei
   // …and it really does inject the seam instead of editing the runtime.
   assert.ok(codeLines.includes("stalledThresholdMs:") && codeLines.includes("stalledTickMs:"));
   assert.ok(codeLines.includes("runChild: runPaneChild"), "a real pane child, not a fake runner");
-  assert.ok(codeLines.includes('process.kill(stoppedPid, "SIGSTOP")'), "raise must freeze the real child");
-  assert.ok(codeLines.includes('process.kill(stoppedPid, "SIGCONT")'), "cure must resume the same child");
-  assert.ok(codeLines.includes("} finally {"), "SIGCONT must be protected by finally");
+  // Nothing is injected into the child's process any more. Measured 2026-09-13:
+  // SIGSTOP made herdr drop the child's agent record within 0.1s of the freeze in
+  // 3/3 runs, and a steer to the resumed child came back `agent_not_found` - so
+  // the "frozen child" negative control was really measuring "a child herdr no
+  // longer sees", and its cure leg could not be observed at all. The arms below
+  // differ only by the runtime's own two switches.
+  assert.equal(
+    /process\.kill\([^,]+,\s*"SIG/.test(codeLines),
+    false,
+    "the probe must not signal-inject into a live child",
+  );
+  assert.ok(codeLines.includes("probeArm("), "the A/B must read the runtime's own switches, not its own flag");
 });
 
-test("the cure leg is only observable while the child is genuinely mid-turn", () => {
+test("the arm is decided by the runtime's own two switches", () => {
+  // `rescued` is the shipped shape; `unrescued` needs BOTH channels off, because
+  // either one alone still proves the child is generating. The values are matched
+  // the way the runtime reads them: an empty `PI_SIGMA_GENERATION_BRIDGE` means
+  // enabled, and only footer `0` switches the pane sampling off.
+  assert.equal(probeArm({}), "rescued", "defaults are the shipped shape");
+  assert.equal(probeArm({ PI_SIGMA_GENERATION_BRIDGE: "0" }), "rescued", "footer motion alone still counts");
+  assert.equal(probeArm({ PI_SIGMA_PANE_LIVENESS_AFTER_MS: "0" }), "rescued", "the heartbeat alone still counts");
+  assert.equal(
+    probeArm({ PI_SIGMA_PANE_LIVENESS_AFTER_MS: "0", PI_SIGMA_GENERATION_BRIDGE: "0" }),
+    "unrescued",
+    "no channel left: this is the pre-fix shape",
+  );
+});
+
+test("every verdict needs a child that is still generating when the window closes", () => {
   const base = { now: 100_000, lastProducingAt: 99_000, refreshMs: 1_000, settled: false };
-  // A fixture child that already answered `child done` cannot be cured by SIGCONT.
-  assert.equal(stillProducingAtFreeze({ ...base, settled: true }), false, "a settled child is never a valid freeze");
-  assert.equal(stillProducingAtFreeze({ ...base, agentStatus: "idle" }), false, "herdr says the turn ended");
-  assert.equal(stillProducingAtFreeze({ ...base, agentStatus: "working" }), true, "mid-turn and a signal 1s old");
+  // A fixture child that already answered `child done` proves nothing either way.
+  assert.equal(stillProducing({ ...base, settled: true }), false, "a settled child is not a live window");
+  assert.equal(stillProducing({ ...base, agentStatus: "idle" }), false, "herdr says the turn ended");
+  assert.equal(stillProducing({ ...base, agentStatus: "working" }), true, "mid-turn and a signal 1s old");
   // 3 refresh intervals + 4s of slack: the heartbeat is a cadence, not a stream.
-  assert.equal(stillProducingAtFreeze({ ...base, lastProducingAt: 93_000 }), true, "7s stale is exactly the window edge");
-  assert.equal(stillProducingAtFreeze({ ...base, lastProducingAt: 92_999 }), false, "just past the window is not mid-turn");
+  assert.equal(stillProducing({ ...base, lastProducingAt: 93_000 }), true, "7s stale is exactly the window edge");
+  assert.equal(stillProducing({ ...base, lastProducingAt: 92_999 }), false, "just past the window is not mid-turn");
   // A slower heartbeat widens the window instead of faking an invalid fixture.
-  assert.equal(stillProducingAtFreeze({ ...base, refreshMs: 15_000, lastProducingAt: 130_000 - 40_000, now: 130_000 }), true);
+  assert.equal(stillProducing({ ...base, refreshMs: 15_000, lastProducingAt: 130_000 - 40_000, now: 130_000 }), true);
 });

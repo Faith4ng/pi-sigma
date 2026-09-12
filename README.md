@@ -319,7 +319,9 @@ npm run verify:install            # 安装态校验（packages 登记 + 入口�
 
 ```bash
 npm run probe:pane                # pane runner 全量 20 项（就绪判定、投递、steer、取消、清扫）
-npm run probe:stalled             # 7 项：stalled 只报不杀
+npm run probe:stalled             # 10 项，arm=rescued：心跳+footer 开着，健康孩子不得被抬标
+npm run probe:stalled:unrescued   # 同一段沉默，关掉那两个通道（=修复前的形态），必须抬标再自愈
+npm run probe:stalled:ab          # 两个臂连着跑，这一对才是因果结论
 npm run probe:blocked             # 23 项：等待标签 / 通知预算 / ⏸ / 谁能写标签
 npm run probe:agent-state         # 孩子状态上报（herdr lamp）
 npm run verify:pane:resume        # resume 续跑同一 transcript，恰好一次投递

@@ -375,10 +375,29 @@ prune 的两条存在性判据，缺一不可，各对应一个真实踩过的�
    （`rename` 不是状态上报，不碰 `runtime/pane-runner.ts:1157-1163` 的 D21 钉子）。
    上述行号为当时快照（现 `idle|done` 判据在 `:1414`）；而“误判成 `missing_report`”这一步本身已由
    V13 修掉：`done` 不再当场终局化，见上文「已修：V13」。
+5. **SIGSTOP 会把孩子从 herdr 名册上抹掉，不是"只冻住信号"**：`probe:stalled` 曾用 SIGSTOP 造阴性
+   对照，3/3 次在冻结后 0.1s 内出现 `child done` → `child unknown`，SIGCONT 之后再 steer 报
+   `agent_not_found`；同期未冻结的孩子可连续 `working` 数分钟。所以"抬标"混进了"herdr 已看不见
+   这个 agent"，而"自愈"那条腿结构上不可观测。对照实验也已排除心跳写入的嫌疑：以 `herdr:pi` 身份、
+   `seq` 远小于 pane 现有 `state_change_seq` 写 `pane.report_metadata`，`agent_status` 与
+   `state_change_seq` 全程不动（idle→idle、12→12），只 `revision` 随 pane 走 ——
+   `runtime/herdr.ts:1363` 那句"newest seq per pane"至少不构成 metadata 写入的拦截门。
+   验收改用双臂 A/B：`npm run probe:stalled:ab`。
+6. **单个回合的长度被 provider 输出上限封死**：探针 fixture 实测 4200 个数 = 22.8KB / 21s（~200/s），
+   把目标提到 20000 反而 11s 就收（模型自行压缩）。⇒ 任何"依赖一个回合持续 N 秒"的真机 fixture，
+   N 必须明显小于 ~20s；`probe:stalled` 的预算带因此从 15-25s 收到 8-14s（窗口 = 预算 + 2 tick + 1s）。
 
 ## P3 — 功能增量（按需，非欠债）
 
-5. **H4 `/live` 跳转体验**：`runtime/live-policy.ts` 目前只管“选哪个 tab”；等真人的孩子除了
+5. **静默长工具仍然没有活动证据**（未修，已知会误报）：`run` 里一次六分钟不出输出的 `npm test`，
+   四个通道同时静止 —— 心跳只数 provider delta（工具执行期无 delta，`tool_result` 被白名单显式排除，
+   `test/generation-bridge.test.ts:21`）、footer 的 usage 计数只在整条消息结束时跳、transcript 只在
+   消息落盘时动、herdr 只在等级切换时说话。超预算（fixer 300s）必抬标并 steer 醒父会话。
+   最小方案：孩子侧把"工具在飞"并入同一个 `tokens` 心跳（父侧 `ACTIVITY_ONLY_PHASES` 零改动）；
+   次选：父侧解析 transcript 末条 = toolCall 且无对应 toolResult（`runtime/pane-runner.ts:383-386`
+   已把该形态当 mid-work，但没人把它当活动证据）。注意 `test/stalled.test.ts` 里也没有这个形状的用例。
+
+6. **H4 `/live` 跳转体验**：`runtime/live-policy.ts` 目前只管“选哪个 tab”；等真人的孩子除了
    `⏸` tab 标记与 Job Board 的 `awaiting input` phase 外无入口区分，待定是否给 `⏸` 优先跳转权。
 
 ## 未验证（环境依赖，遇到再验，不主动排期）
