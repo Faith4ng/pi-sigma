@@ -19,12 +19,27 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { tempDir, test } from "./temp-dir.ts";
 import { runPaneChild, __testOnly, createDoneWindow, doneGraceMs, doneVerdict, DEFAULT_DONE_GRACE_MS } from "../runtime/pane-runner.ts";
-import type { ChildRunOptions, ProgressUpdate } from "../runtime/types.ts";
+import type { ChildInterruptOutcome, ChildRunOptions, ProgressUpdate } from "../runtime/types.ts";
 
 const user = (text: string) => ({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
 const assistant = (...blocks: any[]) => ({ type: "message", message: { role: "assistant", content: blocks } });
 const text = (value: string) => ({ type: "text", text: value });
 const toolCall = () => ({ type: "toolCall", name: "read", arguments: {} });
+const aborted = () => ({ type: "message", message: { role: "assistant", content: [], stopReason: "aborted" } });
+const toolAborted = () => ({
+  type: "message",
+  message: {
+    role: "toolResult",
+    toolName: "run",
+    content: [{ type: "text", text: "status=aborted signal=SIGTERM" }],
+    details: { status: "aborted", aborted: true, signal: "SIGTERM" },
+  },
+});
+const assistantError = () => ({ type: "message", message: { role: "assistant", content: [], stopReason: "error" } });
+const ordinaryToolResult = () => ({
+  type: "message",
+  message: { role: "toolResult", toolName: "run", content: [], details: { status: "passed", aborted: false } },
+});
 
 /** One poll of the scripted herdr: the status it reports, plus whatever the
  * "child" writes to its transcript at that moment. */
@@ -32,6 +47,8 @@ interface Step {
   status: string;
   append?: any[];
   live?: boolean;
+  /** Synthetic monotonic time for interrupt-attribution tests. */
+  clockMs?: number;
 }
 
 interface Fake {
@@ -39,13 +56,22 @@ interface Fake {
   socket: any;
   notes: string[];
   statuses: string[];
+  nowMs: () => number;
 }
 
-function makeFake(sessionDir: string, sessionId: string, steps: Step[]): Fake {
+function makeFake(
+  sessionDir: string,
+  sessionId: string,
+  steps: Step[],
+  options: { appendAbortedOnInterrupt?: boolean; interruptEntries?: any[] } = {},
+): Fake {
   const statuses: string[] = [];
   const notes: string[] = [];
   let cursor = -1; // -1 = still in the readiness/delivery phase
   let live = true;
+  let delivered = false;
+  let interruptIssued = false;
+  let nowMs = 0;
 
   const transcript = (): string => {
     for (const name of readdirSync(sessionDir)) {
@@ -67,6 +93,7 @@ function makeFake(sessionDir: string, sessionId: string, steps: Step[]): Fake {
     cursor += 1;
     const step = steps[Math.min(cursor, steps.length - 1)];
     statuses.push(step.status);
+    if (step.clockMs !== undefined) nowMs = step.clockMs;
     if (step.live !== undefined) live = step.live;
     if (step.append?.length) append(step.append);
     return step;
@@ -110,18 +137,21 @@ function makeFake(sessionDir: string, sessionId: string, steps: Step[]): Fake {
     quit: () => {},
     interrupt: () => {
       notes.push("interrupt");
+      interruptIssued = true;
+      if (options.appendAbortedOnInterrupt !== false) append(options.interruptEntries ?? [aborted()]);
     },
     readAgent: () => "fake pane tail",
     // The delivery contract is transcript-based, so a real append is what makes
     // `promptLanded()` hold — exactly the D17 rule the shipped code checks.
     promptAsync: async (_target: string, _prompt: string) => {
       append([user("the delivered task")]);
-      cursor = 0; // the supervision loop starts at step 0
+      delivered = true;
+      cursor = -1; // the supervision loop starts at step 0
       return {};
     },
     isPaneLive: () => live,
-    get: () => agentFor(statuses[statuses.length - 1] ?? "idle"),
-    getAsync: async () => agentFor(cursor < 0 ? "idle" : nextStep().status),
+    get: () => agentFor(interruptIssued ? nextStep().status : (statuses[statuses.length - 1] ?? "idle")),
+    getAsync: async () => agentFor(delivered ? nextStep().status : "idle"),
   };
 
   const socket: any = {
@@ -134,13 +164,24 @@ function makeFake(sessionDir: string, sessionId: string, steps: Step[]): Fake {
     close: () => {},
     removeAllListeners: () => {},
   };
-  return { herdr, socket, notes, statuses };
+  return { herdr, socket, notes, statuses, nowMs: () => nowMs };
 }
 
-async function drive(steps: Step[], env: Record<string, string> = {}): Promise<{
+interface DriveOptions {
+  interruptAtStatus?: string;
+  manualInterruptAtStatus?: string;
+  manualBeforeInterruptCall?: boolean;
+  appendAbortedOnInterrupt?: boolean;
+  interruptEntries?: any[];
+  timeoutSeconds?: number;
+}
+
+async function drive(steps: Step[], env: Record<string, string> = {}, driveOptions: DriveOptions = {}): Promise<{
   result: Awaited<ReturnType<typeof runPaneChild>>;
   phases: string[];
   fake: Fake;
+  interruptOutcome?: ChildInterruptOutcome;
+  interruptObservations: Array<{ at: string; attributedTo: "this-call" | "transcript-evidence" }>;
 }> {
   const sessionDir = tempDir("sigma-done-grace-");
   mkdirSync(sessionDir, { recursive: true });
@@ -151,9 +192,13 @@ async function drive(steps: Step[], env: Record<string, string> = {}): Promise<{
   const merged = { PI_SIGMA_TMP_ROOT: tempDir("sigma-done-grace-claims-"), ...env };
   const previous = { ...envSnapshot(Object.keys(merged)) };
   for (const [key, value] of Object.entries(merged)) process.env[key] = value;
-  const fake = makeFake(sessionDir, sessionId, steps);
+  const fake = makeFake(sessionDir, sessionId, steps, {
+    appendAbortedOnInterrupt: driveOptions.appendAbortedOnInterrupt,
+    interruptEntries: driveOptions.interruptEntries,
+  });
   __testOnly.herdrFactory = () => fake.herdr;
   __testOnly.socketFactory = () => fake.socket;
+  __testOnly.nowMs = fake.nowMs;
   const phases: string[] = [];
   const options: ChildRunOptions = {
     role: "explorer",
@@ -166,16 +211,37 @@ async function drive(steps: Step[], env: Record<string, string> = {}): Promise<{
     sessionDir,
     sessionId,
     taskId,
-    timeoutSeconds: 120,
+    timeoutSeconds: driveOptions.timeoutSeconds ?? 120,
     signal: new AbortController().signal,
     onProgress: (update: ProgressUpdate) => phases.push(update.phase),
   };
+  let interruptSender: (() => Promise<any>) | undefined;
+  const interruptObservations: Array<{ at: string; attributedTo: "this-call" | "transcript-evidence" }> = [];
+  options.onInterruptReady = (sender) => { interruptSender = sender; };
+  options.onInterrupted = (observation) => interruptObservations.push(observation);
   try {
-    const result = await runPaneChild(options);
-    return { result, phases, fake };
+    const pending = runPaneChild(options);
+    let interruptOutcome: any;
+    const interruptStatus = driveOptions.interruptAtStatus ?? driveOptions.manualInterruptAtStatus;
+    if (interruptStatus) {
+      const deadline = Date.now() + 10_000;
+      while ((!interruptSender || !fake.statuses.includes(interruptStatus)) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.ok(interruptSender, "interrupt channel became ready");
+      assert.ok(fake.statuses.includes(interruptStatus), `runner observed ${interruptStatus}`);
+      if (driveOptions.manualInterruptAtStatus) fake.herdr.interrupt("fake-child");
+      else {
+        if (driveOptions.manualBeforeInterruptCall) fake.herdr.interrupt("fake-child");
+        interruptOutcome = await interruptSender!();
+      }
+    }
+    const result = await pending;
+    return { result, phases, fake, interruptOutcome, interruptObservations };
   } finally {
     __testOnly.herdrFactory = null;
     __testOnly.socketFactory = null;
+    __testOnly.nowMs = null;
     for (const key of Object.keys(merged)) {
       if (previous[key] === undefined) delete process.env[key];
       else process.env[key] = previous[key];
@@ -237,6 +303,199 @@ test("PI_SIGMA_DONE_GRACE_MS=0 restores the old immediate judgement", async () =
     { PI_SIGMA_DONE_GRACE_MS: "0" },
   );
   assert.equal(result.failureKind, "missing_report");
+  assert.equal(result.exitCode, 1);
+});
+
+// ── explicit parent interrupt: run-owned terminal hold ──────────────────────
+
+test("interrupt refuses a blocked human dialog before sending ESC", async () => {
+  const { interruptOutcome } = await drive(
+    [{ status: "blocked" }],
+    {},
+    { interruptAtStatus: "blocked", timeoutSeconds: 1 },
+  );
+  assert.equal(interruptOutcome?.took, false);
+  assert.equal(interruptOutcome?.before, "blocked");
+  assert.match(interruptOutcome?.reason ?? "", /human to answer/);
+});
+
+test("an aborted record already present at call time is attributed as already-interrupted and sends no second ESC", async () => {
+  const { result, interruptOutcome, fake } = await drive(
+    [
+      { status: "working" },
+      { status: "idle" },
+      { status: "idle", append: [assistant(text("report after manual ESC"))] },
+    ],
+    {},
+    { interruptAtStatus: "working", manualBeforeInterruptCall: true },
+  );
+  assert.equal(interruptOutcome?.took, true);
+  assert.equal(interruptOutcome?.attributedTo, "already-interrupted");
+  assert.equal(fake.notes.filter((note) => note === "interrupt").length, 1, "only the simulated human ESC was sent");
+  assert.equal(result.report, "report after manual ESC");
+});
+
+test("parent ESC to idle holds the run until a post-interrupt report arrives", async () => {
+  const { result, interruptOutcome, fake } = await drive(
+    [
+      { status: "working" },
+      { status: "idle" },
+      { status: "idle" },
+      { status: "idle", append: [assistant(text("## Report\n\nredirect complete"))] },
+    ],
+    {},
+    { interruptAtStatus: "working" },
+  );
+
+  assert.equal(interruptOutcome?.took, true);
+  assert.equal(fake.notes.filter((note) => note === "interrupt").length, 1, "the active interrupt closure sends one ESC");
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(result.report, "## Report\n\nredirect complete");
+  assert.match(result.stderr, /interrupt evidence observed/);
+});
+
+test("parent tool-aborted evidence starts one report epoch and ignores the trailing assistant error", async () => {
+  const { result, interruptOutcome, interruptObservations } = await drive(
+    [
+      { status: "working", append: [assistant(text("pre-interrupt partial report"))] },
+      { status: "idle" },
+      { status: "idle", append: [assistant(text("fresh report after tool interruption"))] },
+    ],
+    {},
+    { interruptAtStatus: "working", interruptEntries: [toolAborted(), assistantError()] },
+  );
+
+  assert.equal(interruptOutcome?.took, true);
+  assert.equal(interruptOutcome?.via, "aborted-record");
+  assert.equal(interruptOutcome?.abortedRecord, true);
+  assert.deepEqual(interruptObservations.map((entry) => entry.attributedTo), ["this-call"]);
+  assert.equal(result.report, "fresh report after tool interruption");
+  assert.notEqual(result.report, "pre-interrupt partial report");
+});
+
+test("human tool-aborted evidence is attributed to the transcript and fences old text", async () => {
+  const { result, interruptObservations } = await drive(
+    [
+      { status: "working", append: [assistant(text("old partial before human ESC"))] },
+      { status: "idle" },
+      { status: "idle", append: [assistant(text("human tool-interrupt recovery report"))] },
+    ],
+    {},
+    { manualInterruptAtStatus: "working", interruptEntries: [toolAborted(), assistantError()] },
+  );
+
+  assert.deepEqual(interruptObservations.map((entry) => entry.attributedTo), ["transcript-evidence"]);
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(result.report, "human tool-interrupt recovery report");
+  assert.notEqual(result.report, "old partial before human ESC");
+});
+
+test("ordinary tool results and assistant errors are not interruption evidence", async () => {
+  const { result, interruptObservations } = await drive(
+    [
+      { status: "working" },
+      { status: "done", append: [ordinaryToolResult(), assistantError()] },
+    ],
+    { PI_SIGMA_DONE_GRACE_MS: "0" },
+  );
+
+  assert.deepEqual(interruptObservations, []);
+  assert.equal(result.failureKind, "missing_report");
+  assert.doesNotMatch(result.stderr, /interrupt evidence observed/);
+});
+
+test("a status-confirmed ESC claims a delayed aborted record inside the attribution window", async () => {
+  const { result, interruptOutcome, interruptObservations } = await drive(
+    [
+      { status: "working", clockMs: 0 },
+      { status: "idle", clockMs: 100 }, // confirms the call before JSONL flush
+      { status: "idle", clockMs: 9_999, append: [aborted()] },
+      { status: "idle", clockMs: 10_000, append: [assistant(text("report after delayed abort"))] },
+    ],
+    {},
+    { interruptAtStatus: "working", appendAbortedOnInterrupt: false },
+  );
+
+  assert.equal(interruptOutcome?.via, "status");
+  assert.equal(interruptOutcome?.abortedRecord, false);
+  assert.deepEqual(interruptObservations.map((entry) => entry.attributedTo), ["this-call"]);
+  assert.equal(result.report, "report after delayed abort");
+});
+
+test("an aborted record after the attribution deadline is transcript evidence", async () => {
+  const { result, interruptOutcome, interruptObservations } = await drive(
+    [
+      { status: "working", clockMs: 0 },
+      { status: "idle", clockMs: 100 }, // confirms the call before JSONL flush
+      { status: "idle", clockMs: 10_001, append: [aborted()] },
+      { status: "idle", clockMs: 10_002, append: [assistant(text("report after late human abort"))] },
+    ],
+    {},
+    { interruptAtStatus: "working", appendAbortedOnInterrupt: false },
+  );
+
+  assert.equal(interruptOutcome?.via, "status");
+  assert.equal(interruptOutcome?.abortedRecord, false);
+  assert.deepEqual(interruptObservations.map((entry) => entry.attributedTo), ["transcript-evidence"]);
+  assert.equal(result.report, "report after late human abort");
+});
+
+test("parent ESC to done outlives done grace while the pane remains live", async () => {
+  const { result, interruptOutcome } = await drive(
+    [{ status: "working" }, { status: "done" }, { status: "done" }],
+    { PI_SIGMA_DONE_GRACE_MS: "0" },
+    { interruptAtStatus: "working", timeoutSeconds: 1 },
+  );
+
+  assert.equal(interruptOutcome?.took, true);
+  assert.equal(result.failureKind, "wall_timeout", result.stderr);
+  assert.notEqual(result.failureKind, "missing_report");
+  assert.match(result.stderr, /interrupt evidence observed/);
+});
+
+test("assistant text already on disk before parent interruption is never accepted as the new final report", async () => {
+  const { result } = await drive(
+    [
+      { status: "working", append: [assistant(text("half of the old answer"))] },
+      { status: "idle" },
+      { status: "idle" },
+      { status: "idle", append: [assistant(text("fresh final report"))] },
+    ],
+    {},
+    { interruptAtStatus: "working" },
+  );
+
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(result.report, "fresh final report");
+  assert.notEqual(result.report, "half of the old answer");
+});
+
+test("a human ESC is recognized from transcript evidence and fences off pre-interrupt text", async () => {
+  const { result, interruptObservations } = await drive(
+    [
+      { status: "working", append: [assistant(text("old partial answer"))] },
+      { status: "idle" },
+      { status: "idle", append: [assistant(text("human-interrupt recovery report"))] },
+    ],
+    {},
+    { manualInterruptAtStatus: "working" },
+  );
+
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(result.report, "human-interrupt recovery report");
+  assert.notEqual(result.failureKind, "missing_report");
+  assert.deepEqual(interruptObservations.map((entry) => entry.attributedTo), ["transcript-evidence"]);
+});
+
+test("a dead pane still terminates a parent-interrupted run instead of hanging forever", async () => {
+  const { result, interruptOutcome } = await drive(
+    [{ status: "working" }, { status: "idle", live: false }],
+    {},
+    { interruptAtStatus: "working", timeoutSeconds: 5 },
+  );
+
+  assert.equal(interruptOutcome?.took, true);
+  assert.equal(result.failureKind, "premature_exit", result.stderr);
   assert.equal(result.exitCode, 1);
 });
 

@@ -12,6 +12,7 @@
     "probe:herdr": "node scripts/probe-herdr.ts",
     "probe:pane": "node scripts/probe-pane-runner.ts",
     "probe:stalled": "node scripts/probe-stalled.ts",
+    "probe:interrupt": "node scripts/probe-interrupt.ts",
     "probe:stalled:unrescued": "env PI_SIGMA_PANE_LIVENESS_AFTER_MS=0 PI_SIGMA_GENERATION_BRIDGE=0 node scripts/probe-stalled.ts",
     "probe:stalled:ab": "npm run probe:stalled; npm run probe:stalled:unrescued",
     "probe:agent-state": "node scripts/probe-agent-state.ts",

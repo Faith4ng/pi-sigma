@@ -44,6 +44,8 @@ import { StateStore } from "./storage.ts";
 import { TaskManager, attemptDurationSeconds, isStalled, looksLikeProviderQuotaError, stalledForSeconds, stalledPhase } from "./task-manager.ts";
 import { ROLES, type ModelPlan, type ModelTierSource, type SigmaRole, type TaskRecord } from "./types.ts";
 
+const INTERRUPTED_CUSTOM_TYPE = "sigma_interrupted";
+
 /**
  * H2: the terminal (`sigma_result`) and stalled (`sigma_stalled`) pushes render
  * as a structured result card instead of a wall of prose.
@@ -351,7 +353,8 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       // `undefined` and keeps the pure time+transcript judgment.
       isChildAlive: (task) => paneChildTabExists(task.role, task.taskId),
       // F1: report a degrading child once per episode and change nothing else.
-      // No cancel, no interrupt, no tab close — the user's exit stays /live -> x.
+      // This stalled path never cancels, interrupts, or closes a tab. A parent
+      // may separately choose the explicit subagent_interrupt action below.
       onActivityStalled: (task, info) => {
         const count = stalledPushes.get(task.taskId) ?? 0;
         if (!stalledPushEnabled || count >= STALLED_PUSH_LIMIT) return;
@@ -371,7 +374,8 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
               + `(idle threshold ${info.thresholdSeconds}s). It is still running and has NOT been cancelled.\n\n`
               + `Last phase before going quiet: ${task.phaseBeforeStall ?? task.currentPhase ?? "unknown"}\n\n`
               + `Decide with this, not by guessing: watch it with /live ${task.taskId.slice(0, 8)}, ask it what it is waiting for `
-              + `with subagent_message, or cancel it with x in /live. A long single model round-trip or one long-running command `
+              + `with subagent_message, use subagent_interrupt with a redirect asking it to report its current state to stop a working turn, `
+              + `or cancel it with x in /live. A long single model round-trip or one long-running command `
               + `also looks like this, so treat it as a prompt to look, not as a failure.`,
             display: true,
             details: {
@@ -388,9 +392,33 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
           { triggerTurn: true, deliverAs: "steer" },
         );
       },
-      // H5: a child published a "waiting for a human" label. Report it, and only
-      // it: no cancel, no interrupt, no answering, no tab close, no status
-      // change — `blocked` is a marker on the record exactly like `stalled`, and
+      onChildInterrupted: (task, info) => {
+        if (!interruptPushEnabled) return;
+        if (activeSessionFile && resolve(activeSessionFile) !== key) {
+          pushNotifier.notifySuppressed({ kind: "interrupt", role: task.role, taskId: task.taskId, episodeKey: info.at });
+          return;
+        }
+        const origin = info.attributedTo === "this-call"
+          ? "the parent's explicit subagent_interrupt call"
+          : "an aborted transcript record (for example, ESC pressed in the child tab)";
+        deliverPiMessage(
+          {
+            customType: INTERRUPTED_CUSTOM_TYPE,
+            content:
+              `Pi Sigma ${task.role} ${task.taskId.slice(0, 8)} was interrupted by ${origin}. `
+              + `The task is still running but the child is stopped at its prompt with nobody driving it.\n\n`
+              + `You must send the next real work step or request a truthful progress report with subagent_message ${task.taskId.slice(0, 8)}. `
+              + `Do not send a mere OK/acknowledgement: it can be mistaken for the final report. Without direction, the child will remain silent until the 180s stalled reminder and ultimately its wall timeout.`,
+            display: true,
+            details: { taskId: task.taskId, role: task.role, status: task.status, interruptedAt: info.at, attributedTo: info.attributedTo },
+          },
+          { triggerTurn: true, deliverAs: "steer" },
+        );
+      },
+      // H5: a child published a "waiting for a human" label. This reporting
+      // path only reports: no cancel, interrupt, answer, tab close, or status
+      // change. The separate explicit interrupt action rejects blocked panes —
+      // `blocked` is a marker on the record exactly like `stalled`, and
       // the human in the child's tab is the only thing that can end the wait.
       // Called both when the wait is raised (immediate first notice) and on the
       // supervision tick (the repeats); the notifier's budget decides which of
@@ -437,6 +465,8 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
     return Number.isFinite(configured) && configured >= 0 ? Math.floor(configured) : 2;
   })();
   const stalledPushEnabled = process.env.PI_SIGMA_STALLED_PUSH !== "0";
+  /** Report-only; every new aborted transcript record gets its own manager episode. */
+  const interruptPushEnabled = process.env.PI_SIGMA_INTERRUPT_PUSH !== "0";
 
   const suppressPush = (taskIds: readonly string[]): void => {
     for (const taskId of taskIds) pushSuppressed.add(taskId);
@@ -913,6 +943,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
     promptGuidelines: [
       "Use only for running or retrying work and identify the task by full id or an unambiguous prefix.",
       "The message supplements the original task; it does not change role, workspace, or authorization roots.",
+      "Give a real next work step or request a truthful progress report—never send mere OK/acknowledgement chatter, because any short non-empty assistant reply can be accepted as the task's final report.",
       "If delivery is rejected because the child is settling, inspect subagent_status before choosing a new task or revive.",
     ],
     executionMode: "parallel",
@@ -947,6 +978,55 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         return {
           content: [{ type: "text", text: `Pi Sigma follow-up rejected: ${message}` }],
           details: { queued: false, reason: message },
+        };
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "subagent_interrupt",
+    label: "Pi Sigma Interrupt",
+    description: "Interrupt one active Pi Sigma child's current working turn with a single ESC while keeping the task alive; optionally redirect it immediately.",
+    promptSnippet: "Stop a working child turn without cancelling the task, then optionally steer its next turn",
+    promptGuidelines: [
+      "Only a child currently observed as working can be interrupted; idle, done, unknown, or unreadable state is rejected.",
+      "A blocked child is always rejected because it is showing a human-owned permission dialog; the parent may cancel but may not approve it.",
+      "One invocation sends exactly one ESC. If took:false, do not retry blindly—inspect the child tab first.",
+      "The task remains running after interruption. Supply redirect, or accept responsibility for a child stopped at its prompt until the stalled reminder and wall clock fallback.",
+      "A redirect must continue real work or request a truthful progress report—never ask for mere OK/acknowledgement chatter, because that short reply can be accepted as the final report.",
+    ],
+    executionMode: "parallel",
+    parameters: Type.Object({
+      taskId: Type.String({ minLength: 1, description: "Exact task id or an unambiguous id prefix for an active task" }),
+      redirect: Type.Optional(Type.String({ minLength: 1, maxLength: 20_000, description: "New direction to deliver through the existing acknowledged follow-up channel after interruption" })),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const runtime = getRuntime(ctx);
+      if (!runtime) {
+        return {
+          content: [{ type: "text", text: "Pi Sigma interruption requires a persisted parent session." }],
+          details: { took: false, reason: "parent session is not persisted" },
+        };
+      }
+      try {
+        const outcome = await runtime.manager.interrupt(params.taskId, params.redirect);
+        const redirect = outcome.redirect
+          ? ` Redirect ${outcome.redirect.queued ? "queued" : "not queued"}${outcome.redirect.ackedAt ? ` and acknowledged at ${outcome.redirect.ackedAt}` : ""}.`
+          : "";
+        return {
+          content: [{
+            type: "text",
+            text: outcome.took
+              ? `Pi Sigma interrupted ${outcome.taskId} via ${outcome.via}; task remains running.${redirect} ${outcome.guidance}`
+              : `Pi Sigma interrupt did not take for ${outcome.taskId} (${outcome.before} -> ${outcome.after}): ${outcome.reason ?? outcome.guidance}`,
+          }],
+          details: outcome,
+        };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return {
+          content: [{ type: "text", text: `Pi Sigma interrupt rejected: ${message}` }],
+          details: { took: false, reason: message },
         };
       }
     },

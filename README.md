@@ -27,6 +27,11 @@ npm test                    # 255 项单测 + typecheck，不调模型
 | `subagent` | 派发孩子。默认**发射后不管**，它settled 时报告自动以 steer 唤醒父回合 | `wait: true` 同步等；`resume: <taskId>` 续跑同一个会话 |
 | `subagent_status` | 看 Job Board、看单任务、`includeReport` 取报告、`waitFor` 等多个孩子 | 经此读走的报告**不再重复推送**（不灌两遍上下文）；等待超时不杀任务 |
 | `subagent_message` | 给还在跑的孩子补一句指令或更正 | 孩子会把这条 follow-up 记进 lineage，并在 transcript 里可见 ack |
+| `subagent_interrupt` | 向 `working` 孩子当前回合只注入一次 ESC，可选立即 `redirect` | 打断工具/生成但任务仍是 `running`；`took:false` 先看 tab，不得盲重试 |
+
+`subagent_message` 的消息和 `subagent_interrupt.redirect` 必须让孩子继续做**真实工作**，或要求它给出**真实进度报告**；
+不要发“回答 OK / 收到请回复”之类寒暄。任意一句非空、且不以 toolCall 结尾的 assistant 短回复都会被
+`lastSettledReport` 当作定稿，任务可能就以一句空话 exit 0。
 | `/tasks` | Job Board：活跃/排队/未对账、follow-up、revive 次数、可续跑标记 | |
 | `/live` | 把 herdr 焦点切到孩子的真实 tab；tab 已回收则按 session 重开只读 `↺` tab；都不适用才回落只读 overlay | 多个孩子在跑时进 chooser：`↑/↓` 选、Enter/1-9 跳 tab、`t` 看 transcript、`r` 刷新、Esc 关（提示串在 `runtime/live-viewer.ts:344`） |
 | `/board` | 会话 board（本扩展的 session picker）：父子森林 + 搜索 + 折叠 + 改名 + 删组；`/resume` 也走它 | 键位见下表 |
@@ -195,11 +200,16 @@ pi 里只有扩展自己的对话框（`ctx.ui.select/confirm/input/editor/custo
    `ui_prompt_start/end` 生灭）
 2. 父侧**独立于 agent 状态机**读这个标签：Job Board 显示 `awaiting input`、孩子 tab 标题加 `⏸`、
    桌面通知**首次立即 + 每 5 分钟一次、上限 6 次**后静默（等待态一直留在板上）
-3. **父侧只有取消权，没有批准权**。要放行必须你本人进 tab 操作；程序化提交在这种时刻会被 herdr 拒
-   （`agent prompt` → `agent_blocked`），只能 `herdr agent send-keys <pane> enter`
+3. 父侧有三种严格分开的权力：**取消权**结束任务；**打断权**只能对 `working` 回合发一次 ESC、不得进入
+   `blocked` 权限框；**批准权仍只在真人**。要放行必须你本人进 tab 操作；程序化 prompt 在这种时刻会被
+   herdr 拒（`agent prompt` → `agent_blocked`），只能由真人在 tab 中确认。
 
-为什么不直接用 herdr 的 `blocked` 状态：实测释放它时 4 次有 3 次会插入一个 `done`，而 `done` 对
-supervisor 是终止信号——那等于"你刚答完话，任务就被判死"。完整实测记录见 TODO 的
+为什么不直接用 herdr 的 `blocked` 状态：实测释放它时 4 次有 3 次会插入一个 `done`。ESC 也属于
+`send-keys` 家族。runner 不依赖调用者身份，而是识别 transcript 的两种结构化中断证据：generation 写
+assistant `stopReason:"aborted"`；tool 写 `toolResult.details.status:"aborted"` + `aborted:true`。无论父侧工具
+还是你在孩子 tab 里亲手按 ESC，随后 live pane 的 `done`/`idle` 都由 run 级中断证据挂起终局，直到孩子
+收到新方向并产出中断后的真报告；pane 死亡与墙钟仍兜底。若无人驱动，父会话会收到
+一次 report-only steer 提醒（任务仍 running），之后 stalled 仍照常提醒。完整实测记录见 TODO 的
 「herdr 线上事实」一节，**改这块之前先读它**。
 
 ## 配置
@@ -209,11 +219,12 @@ supervisor 是终止信号——那等于"你刚答完话，任务就被判死"�
 | 环境变量 | 默认 | 作用 |
 |---|---|---|
 | `PI_SIGMA_CARD_LINES` | `5`（限 1-20） | 折叠结果卡显示几行报告；展开态（ctrl+o）始终给完整报告 |
-| `PI_SIGMA_DONE_GRACE_MS` | `30000` | herdr 在孩子还在产出时插 `done` 的宽限期；`0` 退回旧行为（当场判 `missing_report`） |
-| `PI_SIGMA_STALLED_MS` | `180000` | 非 fixer 角色多久无活动算 stalled（**只报不杀**） |
+| `PI_SIGMA_DONE_GRACE_MS` | `30000` | 一般 `done` 无报告的宽限期；`0` 仅让一般 `done` 退回当场 `missing_report`，不关闭结构化中断证据触发的挂起 |
+| `PI_SIGMA_STALLED_MS` | `180000` | 非 fixer 角色多久无活动算 stalled（**只报不杀**；`subagent_interrupt` 是人/父显式发起的另一件事，stalled 路径自身绝不打断） |
 | `PI_SIGMA_STALLED_MS_FIXER` | `300000` | fixer 单独的无活动阈值：它的合法静默含长 `run` 与多文件编辑空档，默认 5 分钟（实测 09e92d3a 静默 3m03s 仍健康完成） |
 | `PI_SIGMA_STALLED_TICK_MS` | `5000` | stalled 巡检节拍 |
 | `PI_SIGMA_STALLED_PUSH` | 开 | `=0` 完全关闭 stalled 推送（标记仍留在板上） |
+| `PI_SIGMA_INTERRUPT_PUSH` | 开 | `=0` 关闭“孩子已被 ESC 中断但无人给下一步”的父侧 steer 提醒；不影响中断识别与终局挂起 |
 | `PI_SIGMA_STALLED_PUSH_LIMIT` | `2` | 同一次 silence 最多推送几次 |
 | `PI_SIGMA_PANE_LIVENESS_AFTER_MS` | `45000` | 静默多久后开始读子会话 pane footer 的 `↑/↓` token 计数作为补充活动证据。`0` = 关闭该探针。只认两次采样之间的**计数变化**，且刻意排除时钟与 spinner；实测 footer 的 usage 累计也可能直到整条消息结束才跳，所以它不能覆盖 thinking-only 长回合 |
 | `PI_SIGMA_GENERATION_REFRESH_MS` | `15000` | 子进程内 `message_update` 生成心跳的最小发布间隔；实测 thinking-only 回合中 herdr 状态/计数器、转录 mtime、pane 正文和 footer usage 可同时静止 196s～462s，只有 provider delta 事件仍在动。只数事件次数，不读取正文；`tokens.sigma_gen` 带 TTL，孩子死亡后自行过期 |

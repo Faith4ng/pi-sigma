@@ -298,11 +298,14 @@ test("prompt assembly order is envelope → profile body → code-injected disci
   const discipline = prompt.indexOf(CHILD_DISCIPLINE[0]);
   assert.ok(0 <= envelope && envelope < task && task < contract && contract < body, "profile body comes after the envelope");
   assert.ok(body < discipline, "discipline clauses come after the profile body");
-  assert.ok(discipline < prompt.indexOf(CHILD_DISCIPLINE[1]), "both discipline clauses are present, in order");
+  for (let index = 0; index < CHILD_DISCIPLINE.length; index += 1) {
+    assert.equal(prompt.split(CHILD_DISCIPLINE[index]).length - 1, 1, `discipline clause ${index} is injected exactly once`);
+    if (index > 0) assert.ok(prompt.indexOf(CHILD_DISCIPLINE[index - 1]) < prompt.indexOf(CHILD_DISCIPLINE[index]));
+  }
 
-  // The clauses are code's, exactly once — a profile can neither drop them
-  // nor duplicate them by repeating the wording in its own body.
-  assert.equal(prompt.split("If the task is outside your role").length - 1, 1);
+  // The clauses are code's — a profile can neither drop them nor replace Task
+  // priority with the old topical rejection rule.
+  assert.doesNotMatch(prompt, /If the task is outside your role/);
   assert.equal(prompt.split("PROFILE_BODY_MARKER_XYZZY").length - 1, 1);
 
   // Built-in fallback keeps the same order and the same single injection.

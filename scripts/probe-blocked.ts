@@ -402,8 +402,8 @@ try {
   check("(e4) nothing in this probe approved or answered on the human's behalf", /send-keys/.test(keyReply) && fixtureSawAnswer !== undefined, `fixture answered=${fixtureSawAnswer} (the only input sent was \`agent send-keys <pane> enter\`)`);
 
   // Release the simulated runner: this probe owns the task it created, and
-  // nothing else. (A real parent's only exit is `/live` -> `x`, which is what
-  // `TaskManager.cancel` implements; nothing here approves a child's dialog.)
+  // nothing else. (A blocked dialog may be cancelled with `/live` -> `x`;
+  // explicit interruption rejects blocked, and nothing here approves it.)
   await manager.cancel(taskId, "probe finished").catch(() => undefined);
   observe("manager", `final status ${manager.get(taskId)?.status ?? "gone"}`);
 } catch (error: any) {

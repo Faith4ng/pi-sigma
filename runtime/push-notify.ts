@@ -22,8 +22,8 @@ import {
 } from "./blocked-policy.ts";
 import { reportSuppressed } from "./timer-guard.ts";
 
-/** The two suppression branches that strand a report/observation on the board. */
-export type SuppressedPushKind = "terminal" | "stalled";
+/** Suppression branches that strand a report/observation in another session. */
+export type SuppressedPushKind = "terminal" | "stalled" | "interrupt";
 
 /** Mirrors `Herdr.notify`'s sound parameter so main.ts can wire it directly. */
 export type NotifySound = "none" | "done" | "request";
@@ -34,6 +34,8 @@ export interface SuppressedPushNotice {
   kind: SuppressedPushKind;
   role: string;
   taskId: string;
+  /** Per-episode identity for repeatable observations such as manual ESC. */
+  episodeKey?: string;
 }
 
 export function suppressedPushTitle(notice: SuppressedPushNotice): string {
@@ -43,7 +45,9 @@ export function suppressedPushTitle(notice: SuppressedPushNotice): string {
 export function suppressedPushBody(notice: SuppressedPushNotice): string {
   const what = notice.kind === "terminal"
     ? "The child's terminal report is kept on the Job Board (the session switched, so it was not pushed)."
-    : "The child's stalled observation is kept on the Job Board (the session switched, so it was not pushed).";
+    : notice.kind === "stalled"
+      ? "The child's stalled observation is kept on the Job Board (the session switched, so it was not pushed)."
+      : "The child's interruption notice could not wake its parent because the active session switched.";
   return `${what} Retrieve it with subagent_status using the taskId prefix ${notice.taskId.slice(0, 8)}.`;
 }
 
@@ -62,11 +66,11 @@ export class SuppressedPushNotifier {
 
   /**
    * Fire the one-shot desktop notice. Returns true when this call was the
-   * first attempt for (kind, taskId) — dedupe is recorded before notify is
+   * first attempt for (kind, taskId, episodeKey) — dedupe is recorded before notify is
    * touched, so even a throwing callback is counted as attempted.
    */
   notifySuppressed(notice: SuppressedPushNotice): boolean {
-    const key = `${notice.kind}\u0000${notice.taskId}`;
+    const key = `${notice.kind}\u0000${notice.taskId}\u0000${notice.episodeKey ?? "task"}`;
     if (this.attempted.has(key)) return false;
     this.attempted.add(key);
     try {
@@ -130,7 +134,7 @@ export function blockedWaitBody(notice: BlockedWaitNotice): string {
   const prefix = notice.taskId.slice(0, 8);
   const ask = notice.detail?.trim() || notice.kind?.trim() || "(标签无正文)";
   const waited = notice.waitingSeconds !== undefined ? `，已等待 ${notice.waitingSeconds}s` : "";
-  return `孩子停在对话框上等真人${waited}。\n\n${ask}\n\n进入 tab 处理：/live ${prefix}（父侧只有取消权，不会代答、代批）。`;
+  return `孩子停在对话框上等真人${waited}。\n\n${ask}\n\n进入 tab 处理：/live ${prefix}（父侧可取消；打断权拒绝 blocked，批准权仍只在真人，不会代答、代批）。`;
 }
 
 export interface BlockedWaitNotifierOptions {

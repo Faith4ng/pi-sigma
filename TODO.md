@@ -95,11 +95,11 @@
 - `git commit` 必须先经用户确认，message 用英文 conventional commits；**做完一条 TODO 就删该条，不留删除线**
 
 **五条已付费的教训（重读比重新踩便宜）**
-1. herdr 线上四条事实见 §herdr 线上事实——尤其 `pane.report_agent.message` 不在线上、
+1. herdr 线上事实见 §herdr 线上事实——尤其 `pane.report_agent.message` 不在线上、
    `blocked` 释放沿可以产生 `done`（这就是 V13 的成因）
 2. "渲染出来的卡片文本"和"模型正文里引用卡片文本"不是一回事，grep 的首个命中不是证据
 3. 协议字段是否存在要看实测，不能因为 runtime 读了它就假定有生产者（`state_labels` 曾被读了很久而无人写）
-4. 等待态绝不能终局化一个活孩子（V13 的全部教训；"`idle|done` 皆终态"这个旧假设已废，`done` 有宽限、`idle` 没有）
+4. 等待态绝不能终局化一个活孩子（V13 的全部教训）；通常 `done` 有宽限而 `idle` 无宽限，但 transcript 一旦新增结构化中断证据（generation 的 assistant `stopReason:"aborted"`，或 tool 的 `toolResult.details.status:"aborted"` + `aborted:true`；父工具或真人 ESC 都一样），run 级中断证据会同时挂起 live pane 的 `idle|done`，直到打断后的真报告
 5. 未复现的"偶发 fail"不改测试（V14）：先保住 `✖` 块全文（`AssertionError`/`actual`/`expected`/`at`）再动手
 
 ## 决策留档（已闭环，只留理由，不是待办）
@@ -129,7 +129,7 @@ recursive grep 不再可用，孩子必须传如 `*.ts` 的 glob 或搜索 speci
 `~/miniconda3` 及 `PI_SIGMA_WRITE_DENY_ROOTS` 扩展根永久 read-only；write assertion、authorized write root
 与 workspace resolution 三处同判，显式授权不能覆盖禁令。
 
-审计基线：V2 主干（pane 后端、3 工具面、push 交付、stalled 只报不杀、pane resume）与 E1-E8 全部已实现；
+审计基线：V2 主干（pane 后端、4 工具面、push 交付、stalled 只报不杀、pane resume）与 E1-E8 全部已实现；
 P0 stale-ctx 崩溃已修（`8787834`）；tab 身份已统一到 taskId（`c39669e`）；P1 两条已收口（stalled 判定加活体门 isChildAlive，pane 查 tab）；
 P2 两条已收口：推送被抑制（session 切换）时经 `runtime/push-notify.ts` 发一次性 herdr 桌面通知指向
 Job Board（去重 + notify 注入 + 静默降级）。
@@ -355,8 +355,7 @@ prune 的两条存在性判据，缺一不可，各对应一个真实踩过的�
 
 ## herdr 线上事实（H5 实测，别再试探）
 
-四条均由 `npm run probe:blocked`（23/23）与 `scripts/spike-blocked*.ts` 实测得到。每一条都推翻过
-一个看似合理的设计，记住比重新验证便宜：
+下列事实来自对应探针与 `scripts/spike-blocked*.ts`；每一条都推翻过一个看似合理的设计，记住比重新验证便宜：
 
 1. **`pane.report_agent` 的 `message` 不在线上**：事件 schema 没有 `message` 属性
    （`herdr api schema --json`：`PaneReportAgentParams` 有、`PaneAgentStatusChangedEvent` 无），
@@ -386,6 +385,10 @@ prune 的两条存在性判据，缺一不可，各对应一个真实踩过的�
 6. **单个回合的长度被 provider 输出上限封死**：探针 fixture 实测 4200 个数 = 22.8KB / 21s（~200/s），
    把目标提到 20000 反而 11s 就收（模型自行压缩）。⇒ 任何"依赖一个回合持续 N 秒"的真机 fixture，
    N 必须明显小于 ~20s；`probe:stalled` 的预算带因此从 15-25s 收到 8-14s（窗口 = 预算 + 2 tick + 1s）。
+7. **父侧 ESC 后 herdr 状态取决于被打断的阶段，不能假定单一值**。2026-09-12 真机 `probe:interrupt`：
+   generation 腿 `working → done`、`via=status`（屏幕数到 16 后停止，assistant `stopReason:"aborted"`）；
+   silent `run` 腿 `working → working`、`via=aborted-record`（`toolResult.details.aborted:true`，进程收到
+   `SIGTERM`）。因此实现覆盖 live pane 的 `idle|done`，并以 transcript 结构化证据而非状态值建立 report epoch。
 
 ## P3 — 功能增量（按需，非欠债）
 
@@ -425,11 +428,13 @@ herdr 会在**孩子还在产出**时插一个 `done`（`npm run probe:blocked` 
 只会产生 `blocked|working|idle`），而旧判据把「`done` + 转写无定稿」直接终态化 →
 `missing_report`，孩子随后产出的真报告被永久丢弃。
 
-修复只收紧 `done` 这一条（`idle` 分支逐字不变，`idle|done` 的**识别**也未动）：命中 `done` 且仍无定稿时
-先进入**有界宽限窗口**，窗口内继续轮询；出现定稿 → 成功。只有 (a) 窗口到期或 (b) `isPaneLive` 为假才落
-`missing_report`，墙钟 `wall_timeout` 仍是最终兜底。窗口起点用单调时钟（`monotonicMs()`），事件以
+V13 当时只收紧 `done` 一条；现在一般路径仍如此：命中 `done` 且无定稿先进入有界宽限，窗口到期或 pane
+死亡才落 `missing_report`，一般 `idle` 无定稿仍继续轮询。但有一个新增且显式的例外：transcript 新增结构化中断证据后（generation 的 assistant `stopReason:"aborted"`，或 tool 的 `toolResult.details.status:"aborted"` + `aborted:true`；不区分父工具与真人按 ESC），run 级 `interruptedAt` 同时挂起 live pane 的 `idle|done` 终局，且定稿只接受该证据边界之后追加的 assistant
+正文；pane 死亡与墙钟仍兜底。该标记只在内存中，不新增 status/failureKind/TaskRecord 字段。无人给后续 ack 时
+每条新中断证据会 report-only 推醒父回合一次；成功 redirect 则不推。V13 窗口起点用
+单调时钟（`monotonicMs()`），事件以
 `mid-run done` phase + stderr note 暴露给 Job Board；**不新增失败类别、不动 `TASK_STATUSES` /
-`CHILD_FAILURE_KINDS`**。开关 `PI_SIGMA_DONE_GRACE_MS`（默认 30000，`0` = 完全退回旧行为，垃圾值回落默认）。
+`CHILD_FAILURE_KINDS`**。开关 `PI_SIGMA_DONE_GRACE_MS`（默认 30000，`0` = 一般 `done` 退回旧行为；有 aborted 证据的挂起不受它关闭，垃圾值回落默认）。
 
 - 代码：判据 `runtime/pane-runner.ts:1430-1462`（`done` 分支），窗口状态 `:1376`，
   `DEFAULT_DONE_GRACE_MS` / `doneGraceMs()` / `monotonicMs()` / `doneVerdict()` `:103-165`。
@@ -441,9 +446,10 @@ herdr 会在**孩子还在产出**时插一个 `done`（`npm run probe:blocked` 
   `the grace is measured on a monotonic clock and closes on a dead pane immediately`。
   修复前 2 例 fail（`actual: 'missing_report'`），修复后 `npm test` 202/202（基线 197 + 5）。
 - 注入缝：`runtime/pane-runner.ts` 的 `__testOnly`（herdr/socket 工厂）。仅测试赋值，生产路径上始终为
-  `null`；被替换的只是两个 I/O 源，驱动的是生产轮询循环本体（含 `settledTranscript()` 与终局后的
+  `null`；被替换的只是两个 I/O 源，驱动的是生产轮询循环本体（含 `settledTranscript()`、显式打断挂起与终局后的
   interrupt/兜底块）。H5 的四条静态钉子（`test/pane-runner.test.ts`）全部仍绿，`reportAgentState()`
   钉子未被触碰。
+- 显式中断回归：`test/done-grace.test.ts` 驱动 parent ESC→idle/done、generation/tool 两种结构化证据、打断前文本隔离、pane-dead 兜底、迟到证据归因窗口、真人 ESC 与 already-interrupted；`test/interrupt.test.ts` 钉住 TaskManager 三门、并发双 ESC 防护、沉降竞态、blocked/took:false、不 abort/不改 status/不删 follow-up，以及 redirect ack 不推送。2026-09-12 真机 `probe:interrupt` 全部通过：计数 generation ESC、silent tool `SIGTERM` + acknowledged redirect、真人 ESC + once-only push；无 `missing_report`/`wall_timeout`。
 - 实测回归：`npm run probe:pane` 20/20，正常路径的 `done` 仍在 `task delivered` 之后立即定稿
   （`child ready in pane | child at a stable prompt | child working | task delivered | child done`，exit=0）。
 

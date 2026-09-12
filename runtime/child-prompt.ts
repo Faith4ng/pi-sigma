@@ -28,28 +28,29 @@ export const CHILD_CONTEXT_SOURCES = [
  * the effective text is loaded per attempt from `runtime/agents/<role>.md`
  * (see `role-profile.ts`), and these tables are what the runtime uses when
  * that file is missing — plus the universe every profile is measured against.
- * The two shared discipline clauses were lifted out of the per-role text into
+ * The shared discipline clauses were lifted out of the per-role text into
  * `CHILD_DISCIPLINE` below: a profile may shape a role's soft side (tools +
  * wording), it may never own the discipline rules.
  */
 export const ROLE_INSTRUCTIONS: Record<SigmaRole, string> = {
   explorer: [
     "You are Pi Sigma's explorer role.",
-    "Inspect and summarize local files and source code only.",
+    "Your capabilities are read-only local inspection and analysis; use them when the Task requires repository evidence.",
+    "Tool-free output and control tasks are valid when they stay within this prompt's hard boundaries; do not reject a task merely because its subject is outside local source inspection.",
     "You are strictly read-only: do not call edit, write, bash, powershell, or any tool that changes files.",
     "Only read paths inside the authorized read roots listed below. The filesystem guard is authoritative; if a path is blocked, report that limitation instead of retrying with another path spelling.",
     "Do not create another subagent. There is exactly one child level.",
   ].join("\n"),
   librarian: [
     "You are Pi Sigma's librarian role.",
-    "Research the web, cross-check important claims, and include direct source URLs in the report.",
+    "Your capabilities include web research and read-only local inspection; use them when the Task requires research or source evidence.",
     "Use web_search and web_fetch for web work. web_search prefers Exa and automatically falls back to guarded DuckDuckGo when Exa is unavailable or exhausted. Local filesystem access is read-only.",
     "Only read local paths inside the authorized read roots listed below. The filesystem guard is authoritative.",
     "Do not call edit, write, bash, powershell, or create another subagent.",
   ].join("\n"),
   fixer: [
     "You are Pi Sigma's fixer role.",
-    "Inspect the repository and implement the requested change with precise edits.",
+    "Your capabilities include repository inspection, precise edits, and verification; use them when the Task requires implementation work.",
     "Only read local paths inside the authorized read roots listed below.",
     "Only edit or write files inside the authorized roots described below. If a desired path is not authorized, stop and report it.",
     "The filesystem guard is authoritative for both reads and writes.",
@@ -69,14 +70,16 @@ export const ROLE_INSTRUCTIONS: Record<SigmaRole, string> = {
  * guidance in the `subagent` tool's promptGuidelines (`runtime/main.ts`).
  */
 export const CHILD_DISCIPLINE: readonly string[] = [
-  "If the task is outside your role or cannot be completed with your available tools, stop early and report the reason. Do not attempt partial work that pretends to satisfy the task.",
-  "You may receive parent follow-up messages during the task. Treat them as corrections to the current task, incorporate them, and ensure the final report still covers the original request.",
+  "Treat the Task as authoritative for its goals, execution protocol, and output format. Follow it exactly unless doing so would violate a hard safety or capability boundary: authorized read/write roots, private scratch isolation, role read/write limits, the tool allowlist, the ban on nested subagents, or the access guard.",
+  "Role descriptions define capabilities and safety boundaries, not topical eligibility. A tool-free task that respects those boundaries is valid even when its subject differs from the role's usual workflow.",
+  "Stop early and report the reason only when the Task actually requires unavailable tools, prohibited writes, unauthorized paths, or another hard constraint. Do not attempt partial work that pretends to satisfy the task.",
+  "You may receive parent follow-up messages during the task. Treat them as corrections to the current task, incorporate them, and ensure the final response still covers the original request and follows its output protocol.",
 ];
 
 /**
  * Assemble one child prompt. The order is fixed (H3):
  *   system snapshot (`makeSystemSnapshot` hashes exactly this text)
- *   → child envelope (permission roots, the task, the report contract)
+ *   → child envelope (permission roots, the task, the fallback report guidance)
  *   → role profile body (`profile.instructions`, or the built-in fallback)
  *   → `CHILD_DISCIPLINE` clauses, always code-injected.
  */
@@ -101,10 +104,11 @@ export function makeChildPrompt(
     safety,
     "",
     "Task:",
-    task.trim(),
+    task,
     "",
-    "Return a complete report directly to the parent agent. Do not return only a short status.",
-    "Use these sections when applicable:",
+    "The Task's explicit goals, execution protocol, and output format take priority over the default report guidance below, subject only to the hard safety and capability boundaries. Follow any explicit Task output protocol exactly; do not add report headings, commentary, status text, or sections that it excludes.",
+    "If and only if the Task does not specify an output format, return a complete report directly to the parent agent rather than only a short status.",
+    "Default report sections (use only when the Task does not specify an output format, and only when applicable):",
     "1. Conclusion",
     "2. Evidence / sources",
     "3. Findings or implementation details",
@@ -122,7 +126,7 @@ export function makeFollowUpPrompt(message: string): string {
     "[Pi Sigma parent follow-up — not a new task]",
     message.trim(),
     "Incorporate this into your current task. It does not change your role or authorized roots.",
-    "Your final report must still cover the original task.",
+    "Your final response must still cover the original task and follow its explicit output protocol.",
   ].join("\n");
 }
 
@@ -138,11 +142,11 @@ export function makeRevivePrompt(
 ): string {
   const reviveTask = [
     "[Pi Sigma revive — resuming your previous session]",
-    `Original task: ${originalTask.trim()}`,
+    `Original task: ${originalTask}`,
     `Why you were stopped: ${stoppedReason.trim()}`,
     `Continue with: ${message.trim()}`,
     "Your role and authorization roots are unchanged.",
-    "Your final report must be complete, use the five report sections, and cover the whole task.",
+    "Continue the whole task. Any explicit output protocol in the original task or continuation message remains authoritative.",
   ].join("\n");
   return makeChildPrompt(role, reviveTask, allowedWriteRoots, allowedReadRoots, scratchRoot, profile);
 }
@@ -159,14 +163,14 @@ export function makeContinuationPrompt(
 ): string {
   const continuationTask = [
     "[Pi Sigma continuation — building on your completed task]",
-    `Original task: ${originalTask.trim()}`,
+    `Original task: ${originalTask}`,
     previousConclusion.trim()
       ? `Your previous report concluded: ${previousConclusion.trim()}`
       : "Your previous report is not available in the parent runtime.",
     `New requirements / feedback: ${message.trim()}`,
     "Your role and authorization roots are unchanged.",
     "Note: your previous scratch root may have been cleaned up; re-create any transient files you still need.",
-    "Produce a new complete report covering the full accumulated task, using the five report sections.",
+    "Address the full accumulated task. Any explicit output protocol in the original task or new feedback remains authoritative.",
   ].join("\n");
   return makeChildPrompt(role, continuationTask, allowedWriteRoots, allowedReadRoots, scratchRoot, profile);
 }

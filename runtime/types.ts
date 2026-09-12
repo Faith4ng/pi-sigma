@@ -139,6 +139,35 @@ export interface FollowUpDelivery extends ChildFollowUpResult {
   deliveredToAttempt: string;
 }
 
+export type InterruptVia = "status" | "aborted-record" | "unknown";
+
+/** Result of the single ESC injection owned by one live child run. */
+export interface ChildInterruptOutcome {
+  took: boolean;
+  via: InterruptVia;
+  before: string;
+  after: string;
+  abortedRecord: boolean;
+  attributedTo: "this-call" | "already-interrupted";
+  reason?: string;
+}
+
+/** One newly observed aborted assistant record in this run's transcript. */
+export interface ChildInterruptObservation {
+  at: string;
+  attributedTo: "this-call" | "transcript-evidence";
+}
+
+export type ChildInterruptSender = () => Promise<ChildInterruptOutcome>;
+
+/** TaskManager facade result; redirect delivery uses the existing follow-up ack. */
+export interface InterruptDelivery extends ChildInterruptOutcome {
+  taskId: string;
+  deliveredToAttempt: string;
+  redirect?: FollowUpDelivery;
+  guidance: string;
+}
+
 export interface RevivedFrom {
   taskId: string;
   attemptId: string;
@@ -516,6 +545,8 @@ export interface ChildRunOptions {
   onStarted?: (pid: number | undefined, sessionPath: string | undefined) => void;
   onProgress?: (update: ProgressUpdate) => void;
   onFollowUpReady?: (sender: ChildFollowUpSender) => void;
+  onInterruptReady?: (sender: ChildInterruptSender) => void;
+  onInterrupted?: (observation: ChildInterruptObservation) => void;
   onFollowUpAcknowledged?: (requestId: string, ackedAt: string) => void;
   onFollowUpClosed?: () => void;
 }

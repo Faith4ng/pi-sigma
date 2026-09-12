@@ -22,12 +22,15 @@ import type {
   AttemptRecord,
   ChildFollowUpResult,
   ChildFollowUpSender,
+  ChildInterruptSender,
+  ChildInterruptObservation,
   ChildRunOptions,
   ChildRunResult,
   CollectItem,
   CollectResult,
   FollowUpDelivery,
   FollowUpRecord,
+  InterruptDelivery,
   ModelPlan,
   PendingRevive,
   ProgressUpdate,
@@ -148,16 +151,23 @@ interface TaskManagerOptions {
   stalledTickMs?: number;
   /**
    * F1: fired once per stall episode, after the marker and phase are persisted.
-   * Report-only by contract — it must not cancel, interrupt or close anything.
+   * Report-only by contract — this stalled callback itself must not cancel,
+   * interrupt or close anything. Parent interruption is a separate explicit action.
    */
   onActivityStalled?: (task: TaskRecord, info: { idleSeconds: number; thresholdSeconds: number }) => void;
   /**
    * H5: fired once per **waiting episode**, after the marker is persisted, and
    * again from the supervision tick while the wait is still up (report-only by
-   * contract — it must not cancel, interrupt or close anything). The repeat
+   * contract — this waiting path itself must not cancel, interrupt or close
+   * anything). Explicit parent interruption is separate and rejects blocked panes. The repeat
    * budget lives in the notifier, not here.
    */
   onBlockedWaiting?: (task: TaskRecord, info: { waitingSeconds: number }) => void;
+  /**
+   * Report-only notification for one newly observed aborted assistant record.
+   * It never steers or changes lifecycle; explicit follow-up remains the parent's job.
+   */
+  onChildInterrupted?: (task: TaskRecord, info: ChildInterruptObservation) => void;
   /**
    * P1 (stalled liveness gate): best-effort verdict on whether `task`'s child
    * still exists outside this process's bookkeeping — a live pane/tab for the
@@ -186,6 +196,16 @@ interface ActiveFollowUpChannel {
   send: ChildFollowUpSender;
 }
 
+interface ActiveInterruptChannel {
+  attemptId: string;
+  interrupt: ChildInterruptSender;
+}
+
+interface InterruptEpisode extends ChildInterruptObservation {
+  attemptId: string;
+  pushed: boolean;
+}
+
 /**
  * Owns the bounded task queue for one parent session.
  *
@@ -200,6 +220,13 @@ export class TaskManager {
   private readonly taskOptions = new Map<string, SubmitOptions>();
   private readonly waiters = new Map<string, Waiter[]>();
   private readonly followUpChannels = new Map<string, ActiveFollowUpChannel>();
+  /** Run-scoped only: interruption never widens the persisted TaskRecord schema. */
+  private readonly interruptChannels = new Map<string, ActiveInterruptChannel>();
+  private readonly interruptEpisodes = new Map<string, InterruptEpisode>();
+  /** Per-task mutex: one in-flight manager call may own the run's ESC channel. */
+  private readonly interruptInFlight = new Set<string>();
+  private readonly interruptRedirectPending = new Set<string>();
+  private readonly redirectedInterruptCredits = new Map<string, number>();
   private pumping = false;
   /** F1 supervision tick; armed only while a child is live. */
   private stalledTimer: NodeJS.Timeout | undefined;
@@ -334,9 +361,11 @@ export class TaskManager {
    * F1: re-evaluate the activity of every live child and raise or clear the
    * report-only `stalled` marker. Returns the tasks whose marker **changed**.
    *
-   * Nothing in here kills, interrupts, cancels or closes a tab. A stall is a
-   * statement about a signal we stopped receiving, never evidence that the
-   * child is gone, so the parent's only exit stays `/live` -> `x`.
+   * Nothing in this stalled path kills, interrupts, cancels or closes a tab. A
+   * stall is a statement about a signal we stopped receiving, never evidence
+   * that the child is gone. `interrupt()` is deliberately a separate explicit
+   * parent action; stalls continue to fire after one so a paused child still
+   * reminds the parent to provide direction.
    *
    * Public, and taking `now`, because the computation has to be drivable
    * deterministically: the interval tick calls it with the wall clock, the
@@ -637,6 +666,139 @@ export class TaskManager {
       followUpId: followUp.followUpId,
       deliveredToAttempt: attempt.attemptId,
     };
+  }
+
+  private observeInterrupted(task: TaskRecord, attemptId: string, observation: ChildInterruptObservation): void {
+    const latest = task.attempts.at(-1);
+    if (!latest || latest.attemptId !== attemptId || !isChildActive(task.status)) return;
+    // Replacing the episode is the reset: every distinct aborted record gets at
+    // most one push, unlike a process-lifetime counter that would suppress later
+    // human ESCs in the same run.
+    this.interruptEpisodes.set(task.taskId, { ...observation, attemptId, pushed: false });
+    this.maybeReportInterrupted(task);
+  }
+
+  private maybeReportInterrupted(task: TaskRecord): void {
+    const episode = this.interruptEpisodes.get(task.taskId);
+    if (!episode || episode.pushed || this.interruptRedirectPending.has(task.taskId)) return;
+    const acknowledgedAfter = task.followUps?.some((followUp) =>
+      followUp.attemptId === episode.attemptId
+      && followUp.ackedAt !== undefined
+      && Date.parse(followUp.ackedAt) >= Date.parse(episode.at)
+    ) === true;
+    const credits = this.redirectedInterruptCredits.get(task.taskId) ?? 0;
+    if (acknowledgedAfter || (episode.attributedTo === "this-call" && credits > 0)) {
+      episode.pushed = true;
+      if (credits > 0) this.redirectedInterruptCredits.set(task.taskId, credits - 1);
+      return;
+    }
+    episode.pushed = true;
+    runGuarded("TaskManager interrupted-child notice", () => this.options.onChildInterrupted?.(task, {
+      at: episode.at,
+      attributedTo: episode.attributedTo,
+    }));
+  }
+
+  /**
+   * Interrupt one active child turn without cancelling its task. The three
+   * gates intentionally mirror sendMessage: task identity, active lifecycle,
+   * then exact-attempt channel ownership.
+   */
+  async interrupt(idOrPrefix: string, redirect?: string): Promise<InterruptDelivery> {
+    const task = this.resolveTask(idOrPrefix);
+    if (!task) throw new Error(`Pi Sigma task not found: ${idOrPrefix}`);
+    if (task.status !== "running" && task.status !== "retrying") {
+      throw new Error(`task ${task.taskId} is ${task.status}; only running or retrying work can be interrupted`);
+    }
+
+    const normalizedRedirect = redirect?.trim();
+    if (redirect !== undefined && !normalizedRedirect) throw new Error("interrupt redirect must not be empty");
+    if (normalizedRedirect && normalizedRedirect.length > 20_000) {
+      throw new Error("interrupt redirect exceeds the 20,000 character limit");
+    }
+    const channel = this.interruptChannels.get(task.taskId);
+    const attempt = task.attempts.at(-1);
+    // One message for three different causes is how a timing problem gets filed
+    // as a broken feature: name the cause that actually applies.
+    if (!attempt) {
+      throw new Error(`task ${task.taskId} has no attempt yet; nothing is running to interrupt`);
+    }
+    if (!channel) {
+      throw new Error(`task ${task.taskId} has not published an interrupt channel yet (the runner publishes it once the child's follow-up channel is ready); retry shortly`);
+    }
+    if (channel.attemptId !== attempt.attemptId) {
+      throw new Error(`task ${task.taskId} is between attempts (channel ${channel.attemptId.slice(0, 8)}, current attempt ${attempt.attemptId.slice(0, 8)}); the next attempt publishes its own`);
+    }
+    if (this.interruptInFlight.has(task.taskId)) {
+      // Reject like the other tool preconditions rather than queueing a second
+      // ESC behind the first. Pi interprets two ESCs within 500ms as /tree.
+      throw new Error(`task ${task.taskId} already has an interrupt in progress; wait for it to settle before retrying`);
+    }
+
+    this.interruptInFlight.add(task.taskId);
+    try {
+      if (normalizedRedirect) this.interruptRedirectPending.add(task.taskId);
+      let outcome: Awaited<ReturnType<ChildInterruptSender>>;
+      let delivery: FollowUpDelivery | undefined;
+      try {
+        outcome = await channel.interrupt();
+        if (outcome.took && normalizedRedirect) {
+          // Reuse the ordinary steer path so lineage and transcript acknowledgement
+          // remain one invariant rather than a second ad-hoc delivery protocol.
+          // The child may settle after ESC confirmation but before this call;
+          // preserve the confirmed outcome and expose redirect failure as delivery.
+          try {
+            delivery = await this.sendMessage(task.taskId, normalizedRedirect);
+          } catch (error) {
+            delivery = {
+              requestId: `pi-sigma-interrupt-redirect-error-${randomUUID()}`,
+              queued: false,
+              error: error instanceof Error ? error.message : String(error),
+              followUpId: `pi-sigma-follow-up-undelivered-${randomUUID()}`,
+              deliveredToAttempt: attempt.attemptId,
+            };
+          }
+          if (delivery.ackedAt) {
+            this.redirectedInterruptCredits.set(task.taskId, (this.redirectedInterruptCredits.get(task.taskId) ?? 0) + 1);
+          }
+        }
+      } finally {
+        this.interruptRedirectPending.delete(task.taskId);
+        this.maybeReportInterrupted(task);
+      }
+
+      // Never let a late interrupt completion overwrite a terminal verdict (or
+      // a newer attempt's phase). The delivery still returns the confirmed fact.
+      const attemptStillActive = isChildActive(task.status)
+        && task.attempts.at(-1)?.attemptId === attempt.attemptId;
+      if (attemptStillActive) {
+        if (outcome.took) {
+          task.currentPhase = delivery
+            ? `interrupted by parent; redirect ${delivery.ackedAt ? "delivered and acknowledged" : delivery.queued ? "sent but unacknowledged" : "not delivered"}`
+            : "interrupted by parent; awaiting direction (stopped at prompt; stalled reminder and wall clock remain fallbacks)";
+        } else {
+          task.currentPhase = `parent interrupt did not take (${outcome.before} -> ${outcome.after}); inspect the child tab before retrying`;
+        }
+        task.updatedAt = new Date().toISOString();
+        this.persist(task);
+      }
+      return {
+        ...outcome,
+        taskId: task.taskId,
+        deliveredToAttempt: attempt.attemptId,
+        ...(delivery ? { redirect: delivery } : {}),
+        guidance: outcome.took
+          ? !attemptStillActive
+            ? "interrupt was confirmed; the task settled before any redirect could be delivered"
+            : delivery
+              ? `task remains running; the redirect used the existing follow-up channel${delivery.ackedAt ? " and was acknowledged" : " but was not acknowledged"}`
+              : "task remains running but is stopped at its prompt with no new direction; stalled reporting and the wall clock are fallbacks"
+          : "interrupt was not confirmed; do not retry blindly—inspect the child tab first",
+      };
+    } finally {
+      // Includes sender throws, redirect/persistence failures, and normal return.
+      this.interruptInFlight.delete(task.taskId);
+    }
   }
 
   /** The native session directory used by child sessions. */
@@ -1389,6 +1551,12 @@ export class TaskManager {
           task.updatedAt = new Date().toISOString();
           this.persist(task);
         },
+        onInterruptReady: (interrupt) => {
+          const latestAttempt = task.attempts.at(-1);
+          if (latestAttempt?.attemptId !== attempt.attemptId || task.status !== "running") return;
+          this.interruptChannels.set(task.taskId, { attemptId: attempt.attemptId, interrupt });
+        },
+        onInterrupted: (observation) => this.observeInterrupted(task, attempt.attemptId, observation),
         onFollowUpAcknowledged: (requestId, ackedAt) => {
           const followUp = task.followUps?.find((record) => record.requestId === requestId);
           if (!followUp) return;
@@ -1406,6 +1574,11 @@ export class TaskManager {
 
       const activeChannel = this.followUpChannels.get(task.taskId);
       if (activeChannel?.attemptId === attempt.attemptId) this.followUpChannels.delete(task.taskId);
+      const activeInterrupt = this.interruptChannels.get(task.taskId);
+      if (activeInterrupt?.attemptId === attempt.attemptId) this.interruptChannels.delete(task.taskId);
+      this.interruptEpisodes.delete(task.taskId);
+      this.interruptRedirectPending.delete(task.taskId);
+      this.redirectedInterruptCredits.delete(task.taskId);
       attempt.sessionPath = result.sessionPath ?? attempt.sessionPath;
       task.childSessionPath = result.sessionPath ?? task.childSessionPath;
       task.pid = undefined;

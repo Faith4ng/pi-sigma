@@ -41,6 +41,8 @@ import {
   ROLE_TOOLS,
   type ChildFollowUpResult,
   type ChildFollowUpSender,
+  type ChildInterruptOutcome,
+  type ChildInterruptSender,
   type ChildRunOptions,
   type ChildRunResult,
   type ProgressUpdate,
@@ -70,6 +72,10 @@ function waitFor(predicate: () => boolean, timeoutMs: number, intervalMs = 1_000
 }
 const POLL_MS = 1_500;
 const INTERRUPT_SETTLE_MS = 15_000;
+/** Maximum wait for one parent-requested ESC to produce observable evidence. */
+export const INTERRUPT_CONFIRM_MS = 10_000;
+/** A blocked pane is a human-owned permission dialog, never a parent approval surface. */
+export const BLOCKED_INTERRUPT_REASON = "this is a dialog for a human to answer; the parent may cancel it but cannot approve it";
 export const DEFAULT_PANE_LIVENESS_AFTER_MS = 45_000;
 
 /**
@@ -297,7 +303,27 @@ export function subagentDispatchBlocker(): string | undefined {
 
 interface TranscriptEntry {
   type?: string;
+  timestamp?: string;
   message?: any;
+}
+
+/**
+ * Count pi's structured interruption records. Generation ESC and tool ESC have
+ * different transcript shapes: the former aborts the assistant message, while
+ * the latter aborts the in-flight tool and pi then closes the assistant turn as
+ * an ordinary error. Free text and that trailing assistant error are not proof.
+ *
+ * `fixer-exec.ts` always emits both fields together for an aborted run result,
+ * so require the stable pair rather than accepting an arbitrary truthy detail.
+ */
+function interruptEvidenceRecordCount(entries: TranscriptEntry[]): number {
+  return entries.filter((entry) => {
+    if (entry.type !== "message") return false;
+    if (entry.message?.role === "assistant") return entry.message.stopReason === "aborted";
+    return entry.message?.role === "toolResult"
+      && entry.message?.details?.aborted === true
+      && entry.message?.details?.status === "aborted";
+  }).length;
 }
 
 /** The most recently modified transcript carrying this session id. */
@@ -1188,7 +1214,9 @@ export function releaseTranscriptOwner(
 export const __testOnly: {
   herdrFactory: (() => Herdr) | null;
   socketFactory: ((socketPath: string) => HerdrSocket) | null;
-} = { herdrFactory: null, socketFactory: null };
+  /** Monotonic clock for bounded interrupt attribution; production keeps null. */
+  nowMs: (() => number) | null;
+} = { herdrFactory: null, socketFactory: null, nowMs: null };
 
 export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunResult> {
   // The pane backend never idle-kills its child — a silent stretch is reported
@@ -1636,6 +1664,161 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   };
   options.onFollowUpReady?.(sendFollowUp);
 
+  // ── turn interruption evidence + parent injection channel ────────────────
+  // All state is per-run memory. The authority is a newly appended structured
+  // interruption record (assistant-aborted or toolResult-aborted), regardless
+  // of whether it came from this closure's ESC or a human pressing ESC.
+  let interruptScanEntryCount = readEntries(currentTranscript()).length;
+  let interruptedAt: number | null = null;
+  let interruptedEntryCount = 0;
+  let interruptHoldNoted = false;
+  // A status edge can confirm ESC before pi flushes its aborted assistant
+  // record. Keep attribution alive for that bounded lag, but never let a
+  // status-only call claim an unrelated human ESC forever.
+  let interruptCallEvidenceDeadlineMs: number | null = null;
+  const interruptNowMs = __testOnly.nowMs ?? monotonicMs;
+  let unclaimedTranscriptInterrupt = false;
+
+  const detectInterruptEvidence = (): "this-call" | "transcript-evidence" | null => {
+    const evidenceNowMs = interruptNowMs();
+    if (interruptCallEvidenceDeadlineMs !== null && evidenceNowMs > interruptCallEvidenceDeadlineMs) {
+      interruptCallEvidenceDeadlineMs = null;
+    }
+    const entries = readEntries(currentTranscript());
+    const additions = entries.slice(interruptScanEntryCount);
+    interruptScanEntryCount = entries.length;
+    const count = interruptEvidenceRecordCount(additions);
+    if (count === 0) {
+      // Once a newer user turn exists, an old manual ESC is no longer an
+      // "already interrupted" answer to a future explicit interrupt call.
+      if (unclaimedTranscriptInterrupt && userMessages(entries.slice(interruptedEntryCount)).length > 0) {
+        unclaimedTranscriptInterrupt = false;
+      }
+      return null;
+    }
+
+    let latest: "this-call" | "transcript-evidence" = "transcript-evidence";
+    for (let index = 0; index < count; index += 1) {
+      // Only the first structured interruption record observed before the
+      // deadline belongs to this call. Consuming it clears the claim
+      // immediately; any additional records in the same scan are independent
+      // transcript evidence.
+      const attributedTo = interruptCallEvidenceDeadlineMs !== null ? "this-call" : "transcript-evidence";
+      interruptCallEvidenceDeadlineMs = null;
+      latest = attributedTo;
+      interruptedAt = Date.now();
+      // The observed timestamp is useful for progress. This physical JSONL
+      // boundary is stronger for correctness: malformed/missing entry timestamps
+      // cannot let pre-interrupt assistant text become the final report.
+      interruptedEntryCount = entries.length;
+      interruptHoldNoted = false;
+      unclaimedTranscriptInterrupt = attributedTo === "transcript-evidence";
+      options.onInterrupted?.({ at: new Date(interruptedAt).toISOString(), attributedTo });
+    }
+    wake();
+    return latest;
+  };
+
+  const interrupt: ChildInterruptSender = async (): Promise<ChildInterruptOutcome> => {
+    const evidenceAtCall = detectInterruptEvidence();
+    let before = "unreadable";
+    try {
+      before = herdr.get(agentTarget)?.agent_status ?? "unknown";
+    } catch (error: any) {
+      return {
+        took: false,
+        via: "unknown",
+        before,
+        after: "unreadable",
+        abortedRecord: false,
+        attributedTo: "this-call",
+        reason: `could not read child state: ${error?.message ?? error}`,
+      };
+    }
+    if (evidenceAtCall === "transcript-evidence" || unclaimedTranscriptInterrupt) {
+      return {
+        took: true,
+        via: "aborted-record",
+        before,
+        after: before,
+        abortedRecord: true,
+        attributedTo: "already-interrupted",
+        reason: "a newer structured transcript record already proves that this turn was interrupted; no ESC was sent",
+      };
+    }
+    if (before === "blocked") {
+      return { took: false, via: "unknown", before, after: before, abortedRecord: false, attributedTo: "this-call", reason: BLOCKED_INTERRUPT_REASON };
+    }
+    if (before !== "working") {
+      return {
+        took: false,
+        via: "unknown",
+        before,
+        after: before,
+        abortedRecord: false,
+        attributedTo: "this-call",
+        reason: `refusing ESC while child is ${before}`,
+      };
+    }
+
+    interruptCallEvidenceDeadlineMs = interruptNowMs() + INTERRUPT_CONFIRM_MS;
+    try {
+      // Exactly one send. Confirmation timeout never retries ESC: a second idle
+      // ESC inside pi's 500ms window can open /tree.
+      herdr.interrupt(agentTarget);
+    } catch (error: any) {
+      interruptCallEvidenceDeadlineMs = null;
+      return {
+        took: false,
+        via: "unknown",
+        before,
+        after: before,
+        abortedRecord: false,
+        attributedTo: "this-call",
+        reason: `ESC injection failed: ${error?.message ?? error}`,
+      };
+    }
+
+    const deadline = Date.now() + INTERRUPT_CONFIRM_MS;
+    let after = before;
+    let sawAborted = false;
+    let via: ChildInterruptOutcome["via"] = "unknown";
+    while (Date.now() < deadline) {
+      try {
+        after = herdr.get(agentTarget)?.agent_status ?? "unknown";
+      } catch {
+        after = "unreadable";
+      }
+      if (detectInterruptEvidence() !== null) {
+        sawAborted = true;
+        via = "aborted-record";
+        break;
+      }
+      if (after === "idle" || after === "done") {
+        via = "status";
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+    }
+
+    const took = via !== "unknown";
+    // A status-confirmed call deliberately keeps its attribution deadline: the
+    // aborted record can be flushed later. An unconfirmed call has exhausted
+    // the same budget and owns no future evidence.
+    if (!took) interruptCallEvidenceDeadlineMs = null;
+    wake();
+    return {
+      took,
+      via,
+      before,
+      after,
+      abortedRecord: sawAborted,
+      attributedTo: "this-call",
+      ...(took ? {} : { reason: `ESC was sent once but no idle/done state or structured interrupt transcript record appeared within ${INTERRUPT_CONFIRM_MS}ms` }),
+    };
+  };
+  options.onInterruptReady?.(interrupt);
+
   // ── level-triggered supervision loop ─────────────────────────────────────
   const wallDeadline = Date.now() + options.timeoutSeconds * 1000;
   let aborted = false;
@@ -1655,7 +1838,8 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   let errorText: string | undefined;
   let timedOut = false;
   // V13: the mid-run-`done` grace window, one per run. Display-only metadata: it
-  // never adds a status or a failure kind, and `idle` keeps its old meaning.
+  // never adds a status or a failure kind. Transcript interruption evidence
+  // adds a second run-only terminal hold below; neither marker changes TaskRecord.
   const doneWindow = createDoneWindow(doneGraceMs());
   let lastPaneLivenessSignature: string | undefined;
   let paneLivenessReadFailureNoted = false;
@@ -1665,7 +1849,11 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
     sessionPath = sessionPath && existsSync(sessionPath) ? sessionPath : findSessionFile(options.sessionDir, options.sessionId) ?? sessionPath;
     const entries = readEntries(sessionPath);
     if (userMessages(entries).length <= userCountBeforeDelivery) return null;
-    return lastSettledReport(entries);
+    // Either structured interruption record starts a new report epoch no matter
+    // who sent ESC. Only physically later entries may settle it;
+    // `lastSettledReport` independently rejects pi's empty aborted body, tool
+    // calls, trailing tool results/errors, and unanswered follow-ups.
+    return lastSettledReport(interruptedAt === null ? entries : entries.slice(interruptedEntryCount));
   };
 
   while (report === null && !cancelled) {
@@ -1677,6 +1865,9 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
       timedOut = true;
       break;
     }
+    // Level-triggered just like status: this catches both the registered parent
+    // tool and a human pressing ESC directly in the child's tab.
+    detectInterruptEvidence();
     if (!herdr.isPaneLive(paneId!)) {
       note("pane disappeared while the child was running");
       report = settledTranscript();
@@ -1687,6 +1878,7 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
     const current = await herdr.getAsync(agentTarget);
     const statusName = current?.agent_status ?? "unknown";
     sessionPath = current?.agent_session?.value ?? currentTranscript();
+    detectInterruptEvidence();
     // H5: the event stream is an accelerator, never the sole source of truth —
     // so the label is re-read from the authoritative record on every poll too.
     // A missed `pane.report_metadata` (or a child killed mid-dialog, whose label
@@ -1735,10 +1927,11 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
     }
 
     if (statusName === "idle" || statusName === "done") {
-      // ⚠ UNCHANGED ON PURPOSE (H5). This is the only terminal judgement in the
-      // supervisor and it deliberately knows nothing about waiting: a label on
-      // the pane must never make a child settle, and it must never stop one
-      // from settling. The reason is measured, not theoretical — driving
+      // H5 remains unchanged: this terminal judgement deliberately knows
+      // nothing about waiting labels. Transcript-backed interruption evidence
+      // below is separate from H5 and is the sole run-level exception.
+      // A waiting label must never make a child settle, and it must never stop
+      // one from settling. The reason is measured, not theoretical — driving
       // herdr's own `blocked` state produced `done` on 3 of 4 release edges
       // (`scripts/spike-blocked*.ts`; `done` is a herdr-derived state, not
       // something pi's reporter sends), which would have read as
@@ -1746,17 +1939,26 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
       // waiting state is therefore metadata all the way, and a human stays the
       // only way out of it (`/live` -> x cancels; nothing approves).
       //
-      // V13 footnote (the only thing that DID change here): a `done` that arrives
-      // with no final report is no longer terminal on the spot — see the bounded
-      // grace below. What stays unchanged is that this whole block still knows
-      // nothing about the waiting state, and `idle` still means what it always
-      // meant.
+      // V13 gives an ordinary `done` without a report a bounded grace. A
+      // newly observed structured interruption record now additionally holds
+      // both `idle` and `done` while the pane is live, whoever pressed ESC. The
+      // waiting state remains metadata only.
       report = settledTranscript();
       if (report !== null) {
         exitCode = 0;
         break;
       }
-      if (statusName === "done") {
+      if (interruptedAt !== null && herdr.isPaneLive(paneId!)) {
+        // ESC commonly leaves herdr at idle or inserts done. Once this run owns
+        // that edge, neither state is a terminal verdict without a newer report.
+        // Keep the original wall deadline and pane-death checks above as the
+        // bounded backstops. One note is enough; repeating it every poll would
+        // turn a deliberate prompt pause into stderr noise.
+        if (!interruptHoldNoted) {
+          note(`interrupt evidence observed at ${new Date(interruptedAt).toISOString()}; ${statusName} without a newer final report remains live`);
+          interruptHoldNoted = true;
+        }
+      } else if (statusName === "done") {
         // V13: this is a *mid-run* `done` — herdr settled a pane whose child is
         // still producing (measured on a real dialog release: `25s:done` with
         // model text still landing at 131.9s). `done` is derived, the transcript
