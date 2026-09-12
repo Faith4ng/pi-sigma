@@ -77,6 +77,41 @@ test("pane footer liveness keeps only token counters", () => {
   assert.notEqual(paneLivenessSignature(first), paneLivenessSignature(movedCounters), "counter motion is activity");
 });
 
+test("pane footer liveness survives every footer shape pi can render", () => {
+  // footer.js pushes each counter separately and drops zero-valued ones, so no
+  // adjacency may be assumed. Measured 2026-09-13: an `↑…↓` pair-only regex saw
+  // zero signatures on a real child and the rescue died silently.
+  const cases: Array<[string, string | undefined, string]> = [
+    // built-in stats line, input first
+    ["↑153k ↓43k R4.5M CH99.6% 12.5%/1.0M (auto)", "↑153k↓43k", "built-in pair"],
+    // zero input tokens: pi omits `↑` entirely
+    ["↓43k R4.5M CH99.6% (auto)", "↓43k", "output only"],
+    // an extended status line with the cache block between the arrows
+    ["↑ 4.8M (U 642k + R 4.1M) | ↓ 57k | c 97.4% | $ $0.000", "↑4.8M↓57k", "text between arrows"],
+    // a narrow pane wraps the footer across lines
+    ["⠸ 92s ↑153k\n↓47k R5.2M", "↑153k↓47k", "wrapped footer"],
+    // megabyte/whole-number units
+    ["↑2 ↓1", "↑2↓1", "bare integers"],
+  ];
+  for (const [screen, expected, label] of cases) {
+    assert.equal(paneLivenessSignature(screen), expected, label);
+  }
+
+  // The footer is the bottom-most line, so the last match of each arrow wins:
+  // a child quoting an arrow pair in its own transcript text must not win.
+  assert.equal(
+    paneLivenessSignature("report says ↑9k ↓9k\n⠹ 30s ↑153k ↓43k R4.5M (auto)"),
+    "↑153k↓43k",
+    "transcript text above the footer cannot masquerade as the footer",
+  );
+
+  // Motion in either counter alone is activity; neither is required to move.
+  const before = paneLivenessSignature("↑153k ↓43k");
+  assert.equal(paneLivenessEvidence(before, paneLivenessSignature("↑153k ↓47k")).evidence, true, "output moved");
+  assert.equal(paneLivenessEvidence(before, paneLivenessSignature("↑161k ↓43k")).evidence, true, "input moved (tool result landed)");
+  assert.equal(paneLivenessEvidence(before, paneLivenessSignature("↑153k ↓43k R9M")).evidence, false, "a new R fragment is not activity");
+});
+
 test("pane footer liveness needs motion between two samples, not just a footer", () => {
   const first = paneLivenessSignature("⠋ 45s  ↑153k ↓43k (auto)");
   const moved = paneLivenessSignature("⠋ 47s  ↑153k ↓47k (auto)");

@@ -92,16 +92,35 @@ export function paneLivenessAfterMs(env: NodeJS.ProcessEnv = process.env): numbe
 }
 
 /**
- * Extract only pi's input/output token counters from the pane footer. Elapsed
- * time and spinner glyphs are deliberately excluded: animation is not proof
- * that a provider request is making progress. The last match wins because the
- * footer is below any transcript text that happens to quote a counter pair.
+ * Pull pi's session counters out of a pane footer sample.
+ *
+ * pi builds the stats line by pushing **each counter as its own fragment**
+ * (`dist/modes/interactive/components/footer.js`: `↑<in>`, then `↓<out>`, then
+ * `R`/`W`/`CH`/cost/(auto)) and skips any fragment whose total is zero, so the
+ * two arrows are *not* guaranteed to be adjacent - a footer can legitimately
+ * read `↓43k R4.5M CH99.6%` with no `↑` at all, and a narrow pane or an extended
+ * status line can put other text between them (`↑ 4.8M (U 642k + R 4.1M) |
+ * ↓ 57k | c 97.4%`). Requiring an `↑…↓…` pair was measured to kill the probe
+ * silently: a real sigma child produced zero signatures across a 30s streaming
+ * turn. Each arrow is therefore extracted independently and either one carries
+ * the signal - `↓` moves while the model generates (thinking included), `↑`
+ * moves when new context arrives.
+ *
+ * The last match of each wins: the footer sits below the transcript, and a
+ * child's own text may quote an arrow.
+ *
+ * `undefined` = no evidence at all (the caller keeps the old anchor).
  */
 export function paneLivenessSignature(screen: string): string | undefined {
-  const counter = /↑\s*([0-9]+(?:\.[0-9]+)?(?:[kKmMgGtT])?)\s+↓\s*([0-9]+(?:\.[0-9]+)?(?:[kKmMgGtT])?)/gu;
-  let signature: string | undefined;
-  for (const match of screen.matchAll(counter)) signature = `↑${match[1]}↓${match[2]}`;
-  return signature;
+  const counter = /[↑↓]\s*([0-9]+(?:\.[0-9]+)?[kKmMgGtT]?)/gu;
+  let input: string | undefined;
+  let output: string | undefined;
+  for (const match of screen.matchAll(counter)) {
+    if (match[0][0] === "↑") input = match[1];
+    else output = match[1];
+  }
+  if (input === undefined && output === undefined) return undefined;
+  return `${input === undefined ? "" : `↑${input}`}${output === undefined ? "" : `↓${output}`}`;
 }
 
 /**
@@ -1614,6 +1633,7 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   const doneWindow = createDoneWindow(doneGraceMs());
   let lastPaneLivenessSignature: string | undefined;
   let paneLivenessReadFailureNoted = false;
+  let paneLivenessAbsentNoted = false;
 
   const settledTranscript = (): string | null => {
     sessionPath = sessionPath && existsSync(sessionPath) ? sessionPath : findSessionFile(options.sessionDir, options.sessionId) ?? sessionPath;
@@ -1654,8 +1674,19 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
     const livenessAfterMs = paneLivenessAfterMs();
     if (livenessAfterMs > 0 && Date.now() - lastProgressAt >= livenessAfterMs) {
       try {
-        const sample = paneLivenessEvidence(lastPaneLivenessSignature, paneLivenessSignature(herdr.readPane(paneId!, 8, "recent-unwrapped")));
+        const screen = herdr.readPane(paneId!, 8, "recent-unwrapped");
         paneLivenessReadFailureNoted = false;
+        const sample = paneLivenessEvidence(lastPaneLivenessSignature, paneLivenessSignature(screen));
+        if (sample.signature === undefined && !paneLivenessAbsentNoted) {
+          // The rescue is dead on this pane (unrecognised footer). Say so once:
+          // silence here is what made the 2026-09-12 acceptance fail with no
+          // clue, because `note()` output only reaches the caller at settle.
+          // The raw sample is deliberately not quoted - it is the child's text.
+          note("pane liveness: no pi token counters in the footer sample (rescue unavailable, falling back to level + transcript signals)");
+          paneLivenessAbsentNoted = true;
+        } else if (sample.signature !== undefined) {
+          paneLivenessAbsentNoted = false;
+        }
         lastPaneLivenessSignature = sample.signature;
         // Only counter *motion* is positive evidence (see paneLivenessEvidence);
         // its transient update refreshes lastActivityAt without replacing the

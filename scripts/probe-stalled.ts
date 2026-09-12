@@ -49,7 +49,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { closeTabViaCli, detectContext, Herdr } from "../runtime/herdr.ts";
 import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
-import { paneBackendAvailable, paneChildTabExists, PANE_LIVENESS_PHASE, runPaneChild } from "../runtime/pane-runner.ts";
+import { paneBackendAvailable, paneChildTabExists, PANE_LIVENESS_PHASE, paneLivenessSignature, runPaneChild } from "../runtime/pane-runner.ts";
 import { StateStore } from "../runtime/storage.ts";
 import { releaseTabClaim } from "../runtime/tab-claims.ts";
 import { DEFAULT_STALLED_THRESHOLD_MS, TaskManager } from "../runtime/task-manager.ts";
@@ -75,6 +75,28 @@ export function stalledBudgetMs(env: NodeJS.ProcessEnv = process.env): number {
  * the same injection seam the unit test uses (`stalledTickMs`).
  */
 export const TICK_MS = 500;
+
+/**
+ * Explain a missing footer signal from the probe's side. The runner's `note()`
+ * only reaches the caller when the run settles, so mid-run "the footer cannot
+ * be parsed" and "the child died" look identical. This reads the same window the
+ * runner reads and reports only what the extractor made of it - sizes and the
+ * signature, never the child's text.
+ */
+export function footerDiagnostic(paneId: string | undefined): string {
+  if (!paneId) return "footer=<no pane id yet>";
+  try {
+    const screen = execFileSync(
+      "herdr",
+      ["pane", "read", paneId, "--source", "recent-unwrapped", "--lines", "8"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const lines = screen.split("\n").length;
+    return `probe-side footer: ${screen.length}B/${lines} lines, signature=${JSON.stringify(paneLivenessSignature(screen) ?? "none")}`;
+  } catch (error: any) {
+    return `probe-side footer: unreadable (${String(error?.message ?? error).slice(0, 120)})`;
+  }
+}
 
 /**
  * What the child is asked to do: one long, quiet, perfectly normal turn. No
@@ -372,12 +394,26 @@ async function main(): Promise<void> {
   // Establish a moving footer before freezing. This proves the fixture reached
   // the streaming turn and gives the runtime a baseline signature to compare
   // after SIGCONT; it also puts the activity anchor immediately before SIGSTOP.
-  const footerMoving = await waitFor(
-    () => progressEvents.filter((event) => event.phase.startsWith(PANE_LIVENESS_PHASE)).length >= 2,
-    30_000,
-    "moving pane footer observed",
+  const livenessEvents = () => progressEvents.filter((event) => event.phase.startsWith(PANE_LIVENESS_PHASE)).length;
+  const footerMoving = await waitFor(() => livenessEvents() >= 2, 30_000, "moving pane footer observed");
+  // When the runtime saw no footer motion, say *why* it could not: an
+  // unrecognised footer and a dead child look identical from the outside, and
+  // the runner's own note only reaches the caller at settle.
+  check(
+    "0c child reached a streaming turn with moving footer counters",
+    footerMoving.ok,
+    `${footerMoving.detail} (liveness events=${livenessEvents()}) ${footerDiagnostic(paneId)}`,
   );
-  check("0c child reached a streaming turn with moving footer counters", footerMoving.ok, footerMoving.detail);
+  // Anti-false-green: if the footer signal never worked, the marker is already
+  // up *before* the freeze, and check 1 would "pass" on a 0ms SIGSTOP-to-raise.
+  const stalledBeforeFreeze = task.stalled === true;
+  check(
+    "0d the healthy streaming child was not marked stalled before the freeze",
+    !stalledBeforeFreeze,
+    stalledBeforeFreeze
+      ? `stalled was already true at SIGSTOP time (anchor ${task.lastActivityAt ?? "never"}) — this is the original false positive, the footer rescue did not cure it`
+      : "marker still clear at freeze time",
+  );
 
   // ── 1. 标起来：freeze every measured signal together ───────────────────────
   const stoppedPid = task.pid;
@@ -415,6 +451,7 @@ async function main(): Promise<void> {
     check(
       "1 a real SIGSTOP-frozen child is marked stalled within the injected budget",
       Boolean(raised.ok
+        && !stalledBeforeFreeze
         && raiseElapsedMs <= budgetMs + 2 * TICK_MS + 1_000
         && boardEntry
         && boardEntry.stalled === true
