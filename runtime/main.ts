@@ -1,6 +1,6 @@
 import { Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Box, Text } from "@earendil-works/pi-tui";
+import { Box, MouseRegion, Text } from "@earendil-works/pi-tui";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { installAutoName } from "./auto-name.ts";
@@ -13,10 +13,16 @@ import { registerRoleSettingsCommand } from "./role-settings.ts";
 import {
   RESULT_CUSTOM_TYPE,
   STALLED_CUSTOM_TYPE,
+  INTERRUPTED_CUSTOM_TYPE,
+  buildReportEnvelope,
+  CardExpansionState,
+  cardExpansionKey,
   cardLines,
   contentText,
   formatElapsedSeconds,
+  formatReportEnvelope,
   renderCard,
+  summarizeLine,
 } from "./report-card.ts";
 import { reportSuppressed } from "./timer-guard.ts";
 import {
@@ -47,20 +53,19 @@ import { StateStore } from "./storage.ts";
 import { TaskManager, attemptDurationSeconds, isStalled, looksLikeProviderQuotaError, stalledForSeconds, stalledPhase } from "./task-manager.ts";
 import { ROLES, type ModelPlan, type ModelTierSource, type SigmaRole, type TaskRecord } from "./types.ts";
 
-const INTERRUPTED_CUSTOM_TYPE = "sigma_interrupted";
-
 /**
- * H2: the terminal (`sigma_result`) and stalled (`sigma_stalled`) pushes render
- * as a structured result card instead of a wall of prose.
+ * H2: terminal, stalled and interrupted pushes render as a structured result
+ * card instead of a wall of prose.
  *
  * This is a display-layer hook only. pi keeps the custom message in the LLM
  * context exactly as pushed — `content` and `details` are untouched here (see
  * `runtime/report-card.ts` for why the derivation itself lives in a pure
  * module) — and `registerMessageRenderer` only decides how the human sees it.
  *
- * Folding follows pi's own `expanded` state (ctrl+o): collapsed shows the
- * one-line header plus a summary line, expanded adds the meta rows, the full
- * report body and the transcript path.
+ * Folding follows pi's global `expanded` state (ctrl+o), with fullscreen mouse
+ * toggles able to override one card: collapsed shows the one-line header plus a
+ * summary line, expanded adds the meta rows, the full report body and the
+ * transcript path.
  *
  * Degradation is total: `renderCard` never throws, and component construction
  * is guarded here as well, because an exception escaping into pi's event
@@ -79,29 +84,81 @@ const INTERRUPTED_CUSTOM_TYPE = "sigma_interrupted";
  */
 type PiMessageRenderer = Parameters<ExtensionAPI["registerMessageRenderer"]>[1];
 
+// This is module-scoped rather than renderer-scoped: Pi reconstructs renderers
+// while scrolling and resizing, but a fullscreen click belongs to its message.
+const cardExpansionState = new CardExpansionState();
+
+/** Rebuilds its child for every render so a click never leaves an old Box onscreen. */
+class DynamicSigmaCard {
+  private readonly build: () => Box | Text;
+
+  constructor(build: () => Box | Text) {
+    this.build = build;
+  }
+
+  render(width: number): string[] {
+    return this.build().render(width);
+  }
+
+  invalidate(): void {
+    // MouseRegion requests the repaint after handling a click; this component
+    // has no cached child to invalidate because `render` always rebuilds it.
+  }
+}
+
 const renderSigmaCardMessage: PiMessageRenderer = (message, options, theme) => {
   try {
-    const render = renderCard({
-      customType: message.customType,
-      content: message.content,
-      details: message.details,
-      expanded: options.expanded === true,
-    });
-    const lines = render.mode === "card" ? cardLines(render.card, render.expanded) : [{ tone: "plain" as const, text: render.text }];
+    const globalExpanded = options.expanded === true;
+    cardExpansionState.syncGlobal(globalExpanded);
+    const key = cardExpansionKey(message.customType, (message as { timestamp?: unknown }).timestamp);
     const configured = options.outputPad;
     const pad = typeof configured === "number" && Number.isFinite(configured) ? Math.max(0, Math.floor(configured)) : 0;
-    const box = new Box(pad, 0, (text: string) => theme.bg("customMessageBg", text));
-    for (const line of lines) {
-      box.addChild(new Text(line.tone === "plain" ? line.text : theme.fg(line.tone, line.text)));
+    const build = (): Box | Text => {
+      try {
+        const render = renderCard({
+          customType: message.customType,
+          content: message.content,
+          details: message.details,
+          expanded: cardExpansionState.effective(key),
+        });
+        if (render.mode !== "card") return new Text(render.text, 0, 0);
+        const box = new Box(pad, 1, (text: string) => theme.bg("customMessageBg", text));
+        for (const line of cardLines(render.card, render.expanded)) {
+          box.addChild(new Text(line.tone === "plain" ? line.text : theme.fg(line.tone, line.text), 0, 0));
+        }
+        return box;
+      } catch (error) {
+        // Dynamic render is another exception boundary: a hostile message or
+        // theme must degrade rather than escape Pi's later paint pass.
+        reportSuppressed("result card dynamic renderer", error);
+        try {
+          return new Text(contentText(message.content), 0, 0);
+        } catch {
+          return new Text("", 0, 0);
+        }
+      }
+    };
+    // Only cards get an interactive wrapper; unknown custom messages retain
+    // Pi's plain-text fallback and regular mode intentionally has no mouse UI.
+    if (renderCard({ customType: message.customType, content: message.content, details: message.details, expanded: globalExpanded }).mode !== "card") {
+      return build();
     }
-    return box;
+    // Pi dispatches pointer events only in fullscreen mode. A regular TTY may
+    // still carry MouseRegion safely—it receives no mouse events and ctrl+o
+    // remains the fallback—while non-TTY output needs no interactive wrapper.
+    if (process.stdout.isTTY !== true) return build();
+    return new MouseRegion(new DynamicSigmaCard(build), (event) => {
+      if (event.type !== "click" || event.button !== "left") return undefined;
+      cardExpansionState.toggle(key);
+      return { handled: true };
+    });
   } catch (error) {
     reportSuppressed("result card renderer", error);
     try {
       // Degradation: the message's own text, unadorned — what pi showed before
       // the card existed. `renderCard` is total, so reaching pi with an
       // exception is not an option this guard covers alone.
-      return new Text(contentText(message.content));
+      return new Text(contentText(message.content), 0, 0);
     } catch {
       // Nothing usable: `undefined` lets pi fall back to its default rendering.
       return undefined;
@@ -274,6 +331,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
   // inside `renderCard`, so an unknown type still degrades to plain text.
   pi.registerMessageRenderer(RESULT_CUSTOM_TYPE, renderSigmaCardMessage);
   pi.registerMessageRenderer(STALLED_CUSTOM_TYPE, renderSigmaCardMessage);
+  pi.registerMessageRenderer(INTERRUPTED_CUSTOM_TYPE, renderSigmaCardMessage);
 
   const runtimes = new Map<string, RuntimeEntry>();
   /**
@@ -396,6 +454,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
             details: {
               taskId: task.taskId,
               role: task.role,
+              title: task.taskTitle,
               status: task.status,
               stalled: true,
               idleSeconds: info.idleSeconds,
@@ -425,7 +484,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
               + `You must send the next real work step or request a truthful progress report with subagent_message ${task.taskId.slice(0, 8)}. `
               + `Do not send a mere OK/acknowledgement: it can be mistaken for the final report. Without direction, the child will remain silent until the 180s stalled reminder and ultimately its wall timeout.`,
             display: true,
-            details: { taskId: task.taskId, role: task.role, status: task.status, interruptedAt: info.at, attributedTo: info.attributedTo },
+            details: { taskId: task.taskId, role: task.role, title: task.taskTitle, status: task.status, interruptedAt: info.at, attributedTo: info.attributedTo },
           },
           { triggerTurn: true, deliverAs: "steer" },
         );
@@ -521,26 +580,43 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         // time between its two rounds as if it had been working (measured: a
         // ~30s continuation pushed as `completed (51m01s)`).
         const seconds = attemptDurationSeconds(task);
-        const outcome = task.status === "completed" ? "completed" : task.status;
-        const head = `Pi Sigma ${task.role} ${task.taskId} ${outcome}${seconds !== undefined ? ` (${formatElapsedSeconds(seconds)})` : ""}.`;
-        const followUp = task.childSessionPath
-          ? `\n\nTranscript: ${task.childSessionPath}`
-          : "";
+        const report = result.report || task.error || "(no report)";
+        const envelope = buildReportEnvelope({
+          kind: "result",
+          taskId: task.taskId,
+          role: task.role,
+          title: task.taskTitle,
+          status: task.status,
+          summary: summarizeLine(report.split(/\r?\n/).find((line) => line.trim())),
+          rawReport: report,
+          elapsedSeconds: seconds,
+          model: task.model,
+          attemptNumber: task.attemptNumber,
+          reviveCount: task.reviveCount,
+          fallbackLines,
+          error: task.error,
+          transcriptPath: task.childSessionPath,
+          reportPath: task.reportPath,
+          actions: task.status === "completed" ? [] : ["inspect with subagent_status", "inspect child with /live"],
+        });
         deliverPiMessage(
           {
             customType: RESULT_CUSTOM_TYPE,
-            content: `${head}\n\n${fallbackLines.length > 0 ? `${fallbackLines.join("\n")}\n\n` : ""}${result.report || task.error || "(no report)"}${followUp}`,
+            content: formatReportEnvelope(envelope),
             display: true,
             details: {
               taskId: task.taskId,
               role: task.role,
+              title: task.taskTitle,
               status: task.status,
               sessionPath: task.childSessionPath,
-              // D21: the parent link lives here (sigma state), not inside pi's
-              // session header — writing it there required newSession(), which
-              // silenced the child's herdr state reporter.
+              reportPath: task.reportPath,
               parentSessionPath: task.parentSessionPath,
               elapsedSeconds: seconds,
+              model: task.model,
+              attemptNumber: task.attemptNumber,
+              reviveCount: task.reviveCount,
+              fallbackLines,
               error: task.error,
             },
           },
@@ -769,23 +845,30 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
           const completed = await runtime.manager.awaitTerminal(taskId, waitSignal);
           if (completed) {
             runtime.manager.reconcile(completed.task.taskId);
-            // H3b known gap: the blocking branch never said which model the
-            // child ran on. Same sentence family as the dispatch text, and the
-            // same chain line — gated exactly like the dispatch text on
-            // `tiers.length > 1`. The notice keeps its position after the
-            // report body.
-            const modelLine = `Pi Sigma ${completed.task.role} task ${completed.task.taskId} ran on model ${completed.task.model ?? "<pi default>"}.`;
+            const report = completed.report || completed.task.error || "(no report)";
             const chainLine = spawnContext.modelPlan.tiers.length > 1
-              ? `Model chain: tier 1/${spawnContext.modelPlan.tiers.length}; fallbacks: ${spawnContext.modelPlan.tiers.slice(1).map((tier) => tier.declared).join(" -> ")}.`
+              ? `tier 1/${spawnContext.modelPlan.tiers.length}; fallbacks: ${spawnContext.modelPlan.tiers.slice(1).map((tier) => tier.declared).join(" -> ")}`
               : "";
-            const preface = [modelLine, chainLine].filter((line) => line).join("\n\n");
+            const envelope = buildReportEnvelope({
+              kind: "result",
+              taskId: completed.task.taskId,
+              role: completed.task.role,
+              title: completed.task.taskTitle,
+              status: completed.task.status,
+              summary: summarizeLine(report.split(/\r?\n/).find((line) => line.trim())),
+              rawReport: report,
+              elapsedSeconds: attemptDurationSeconds(completed.task),
+              model: completed.task.model,
+              attemptNumber: completed.task.attemptNumber,
+              reviveCount: completed.task.reviveCount,
+              fallbackLines: [chainLine, spawnContext.modelNotice].filter((line): line is string => Boolean(line)),
+              error: completed.task.error,
+              transcriptPath: completed.task.childSessionPath,
+              reportPath: completed.task.reportPath,
+              actions: completed.task.status === "completed" ? [] : ["inspect with /live", "use subagent with resume when appropriate"],
+            });
             return {
-              content: [
-                {
-                  type: "text",
-                  text: [preface, completed.report, spawnContext.modelNotice].filter((line) => line).join("\n\n"),
-                },
-              ],
+              content: [{ type: "text", text: formatReportEnvelope(envelope) }],
               details: taskDetails(completed.task),
             };
           }
@@ -897,7 +980,18 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
           if (result.items.length === 0) parts.push("No terminal tasks were collected.", "");
           for (const item of result.items) {
             parts.push(`## ${item.taskId} · ${item.status} · ${item.role} · ${item.title}`, "");
-            parts.push(item.report ?? "(no report artifact)", "");
+            parts.push(formatReportEnvelope(buildReportEnvelope({
+              kind: "result",
+              taskId: item.taskId,
+              role: item.role,
+              title: item.title,
+              status: item.status,
+              summary: summarizeLine(item.report?.split(/\r?\n/).find((line) => line.trim())),
+              rawReport: item.report ?? "(no report artifact)",
+              fallbackLines: [],
+              error: item.error,
+              actions: item.status === "completed" ? [] : ["inspect with subagent_status", "inspect with /live"],
+            })), "");
           }
           if (result.unfinished.length > 0) {
             parts.push("## Still running", "");
@@ -934,7 +1028,10 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         };
       }
       try {
-        if (params.includeReport) suppressPush([params.taskId]);
+        if (params.includeReport) {
+          const resolved = runtime.manager.resolveTask(params.taskId);
+          if (resolved) suppressPush([resolved.taskId]);
+        }
         const status = runtime.manager.status(params.taskId, params.includeReport === true);
         return {
           content: [{ type: "text", text: formatStatus(status) }],
@@ -1233,13 +1330,40 @@ function formatBoard(board: ReturnType<TaskManager["board"]>): string {
 
 function formatStatus(status: ReturnType<TaskManager["status"]>): string {
   const { report, ...metadata } = status;
+  if (report !== undefined) {
+    return [
+      "# Pi Sigma task status",
+      "",
+      formatReportEnvelope(buildReportEnvelope({
+        kind: status.stalled ? "stalled" : "result",
+        taskId: status.taskId,
+        role: status.role,
+        title: status.title,
+        status: status.status,
+        summary: summarizeLine(report.split(/\r?\n/).find((line) => line.trim())),
+        rawReport: report,
+        model: status.model,
+        attemptNumber: status.attemptNumber,
+        reviveCount: status.reviveCount,
+        transcriptPath: status.childSessionPath,
+        reportPath: status.reportPath,
+        fallbackLines: [],
+        actions: status.status === "completed" ? [] : ["inspect with /live", "use subagent with resume when appropriate"],
+      })),
+      "",
+      "## Metadata",
+      "",
+      "```json",
+      JSON.stringify(metadata, null, 2),
+      "```",
+    ].join("\n");
+  }
   return [
     "# Pi Sigma task status",
     "",
     "```json",
     JSON.stringify(metadata, null, 2),
     "```",
-    ...(report !== undefined ? ["", "## Report", "", report] : []),
   ].join("\n");
 }
 

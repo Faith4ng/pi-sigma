@@ -1,11 +1,12 @@
 /**
- * H2: the data half of the terminal/stalled *result card*.
+ * H2: the data half of the terminal/stalled/interrupted *result card*.
  *
- * `runtime/main.ts` pushes two custom messages back into the parent session —
- * `sigma_result` (a child settled) and `sigma_stalled` (a live child went
- * quiet). Until now both rendered as their raw `content` text, i.e. a wall of
- * prose whose most important facts (who, which task, what outcome, how long)
- * were buried in the first line.
+ * `runtime/main.ts` pushes custom messages back into the parent session —
+ * `sigma_result` (a child settled), `sigma_stalled` (a live child went quiet),
+ * and `sigma_interrupted` (a child needs a next instruction). These messages
+ * originally rendered as raw `content` text, i.e. a wall of prose whose most
+ * important facts (who, which task, what outcome, how long) were buried in the
+ * first line.
  *
  * pi's `registerMessageRenderer` is a *display-layer* hook: the custom message
  * still enters the LLM context through `content`, and `details` is handed over
@@ -26,21 +27,46 @@
  * that turns the lines produced here into TUI components.
  *
  * How much a *folded* card reveals is a budget, not a constant: header plus
- * `PI_SIGMA_CARD_LINES` report lines (default 5, clamped 1-20). Expanding always
+ * `PI_SIGMA_CARD_LINES` report lines (default 1, clamped 1-20). Expanding always
  * shows the whole report, so the knob only tunes how much work ctrl+o saves.
  */
 
 /** The two custom types pushed by `runtime/main.ts`. */
 export const RESULT_CUSTOM_TYPE = "sigma_result";
 export const STALLED_CUSTOM_TYPE = "sigma_stalled";
+export const INTERRUPTED_CUSTOM_TYPE = "sigma_interrupted";
+
+export const REPORT_ENVELOPE_START = "[Pi Sigma report envelope]";
+export const REPORT_ENVELOPE_END = "[/Pi Sigma report envelope]";
+
+/** A stable, agent-facing summary of one child result. Raw report remains intact. */
+export interface ReportEnvelope {
+  version: 1;
+  kind: CardKind;
+  taskId?: string;
+  role?: string;
+  title?: string;
+  status?: string;
+  summary: string;
+  rawReport: string;
+  elapsedSeconds?: number;
+  model?: string;
+  attemptNumber?: number;
+  reviveCount?: number;
+  fallbackLines: string[];
+  error?: string;
+  transcriptPath?: string;
+  reportPath?: string;
+  actions: string[];
+}
 
 /** Keys accepted by `theme.fg(...)`; `"plain"` means "no colour at all". */
 export type CardTone = "accent" | "warning" | "success" | "muted" | "dim" | "plain";
 
 /** Which family this card belongs to. */
-export type CardKind = "result" | "stalled";
+export type CardKind = "result" | "stalled" | "interrupted";
 
-/** The fields `main.ts` puts in `details` for the two pushes. All optional: an
+/** The fields `main.ts` puts in `details` for pushed messages. All optional: an
  * older record or a hand-made message must still render. */
 export interface ReportCardDetails {
   taskId?: string;
@@ -50,8 +76,17 @@ export interface ReportCardDetails {
   idleSeconds?: number;
   thresholdSeconds?: number;
   sessionPath?: string;
+  transcriptPath?: string;
   parentSessionPath?: string;
   elapsedSeconds?: number;
+  title?: string;
+  model?: string;
+  attemptNumber?: number;
+  reviveCount?: number;
+  fallbackLines?: string[];
+  reportPath?: string;
+  interruptedAt?: string;
+  attributedTo?: string;
   error?: string;
   [key: string]: unknown;
 }
@@ -107,14 +142,59 @@ const TASK_ID_DISPLAY_LENGTH = 8;
  */
 export const MAX_BODY_LINES = 400;
 /**
- * How many report lines a *folded* card shows. One line was too little to act
- * on — the header plus a single digest line forced ctrl+o for every report —
- * while an unbounded fold would put us back at the text wall the card exists to
- * avoid. Overridable per session with `PI_SIGMA_CARD_LINES`.
+ * How many report lines a *folded* card shows. The header plus one digest is
+ * compact by default; an unbounded fold would put us back at the text wall the
+ * card exists to avoid. Overridable per session with `PI_SIGMA_CARD_LINES`.
  */
-export const CARD_LINES_DEFAULT = 5;
+export const CARD_LINES_DEFAULT = 1;
 export const CARD_LINES_MAX = 20;
-const EXPAND_HINT = "ctrl+o: expand / collapse";
+const EXPAND_HINT = "click (fullscreen): this card · ctrl+o: all cards";
+
+/** A stable per-message key: types sharing a timestamp must remain independent. */
+export function cardExpansionKey(customType: unknown, timestamp: unknown): string {
+  return `${typeof customType === "string" ? customType : String(customType)}\u0000${String(timestamp)}`;
+}
+
+/**
+ * The renderer's expansion state. `expanded` is Pi's global ctrl+o state;
+ * mouse toggles are short-lived per-card overrides. A subsequent global change
+ * deliberately clears the overrides so ctrl+o is once again authoritative.
+ */
+export class CardExpansionState {
+  private globalExpanded = false;
+  private readonly overrides = new Map<string, boolean>();
+  private readonly maxOverrides: number;
+
+  constructor(maxOverrides = 1_000) {
+    this.maxOverrides = Number.isFinite(maxOverrides) ? Math.max(1, Math.floor(maxOverrides)) : 1_000;
+  }
+
+  syncGlobal(expanded: boolean): void {
+    if (this.globalExpanded === expanded) return;
+    this.globalExpanded = expanded;
+    this.overrides.clear();
+  }
+
+  effective(key: string): boolean {
+    return this.overrides.get(key) ?? this.globalExpanded;
+  }
+
+  toggle(key: string): boolean {
+    const next = !this.effective(key);
+    if (next === this.globalExpanded) {
+      this.overrides.delete(key);
+    } else {
+      this.overrides.delete(key);
+      while (this.overrides.size >= this.maxOverrides) {
+        const oldest = this.overrides.keys().next().value;
+        if (oldest === undefined) break;
+        this.overrides.delete(oldest);
+      }
+      this.overrides.set(key, next);
+    }
+    return next;
+  }
+}
 
 /**
  * The folded line budget, resolved from the environment on every call: cheap,
@@ -153,6 +233,72 @@ export function formatElapsedSeconds(value: number | undefined): string {
       : `${Math.floor(value / 60)}m${String(value % 60).padStart(2, "0")}s`;
 }
 
+export function stripReportEnvelope(text: string): { envelope?: Partial<ReportEnvelope>; report: string } {
+  const start = text.indexOf(REPORT_ENVELOPE_START);
+  const end = text.indexOf(REPORT_ENVELOPE_END);
+  if (start < 0 || end < start) return { report: text };
+  const header = text.slice(start + REPORT_ENVELOPE_START.length, end);
+  const values: Record<string, string> = {};
+  for (const line of header.split(/\r?\n/)) {
+    const separator = line.indexOf(":");
+    if (separator < 0) continue;
+    values[line.slice(0, separator).trim()] = line.slice(separator + 1).trim();
+  }
+  const report = text.slice(end + REPORT_ENVELOPE_END.length).replace(/^\s*\n?/, "");
+  const numeric = (key: string): number | undefined => {
+    const value = Number(values[key]);
+    return Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined;
+  };
+  return {
+    envelope: {
+      version: 1,
+      kind: values.kind as CardKind | undefined,
+      taskId: values.task_id,
+      role: values.role,
+      title: values.title,
+      status: values.status,
+      summary: values.summary ?? "",
+      rawReport: report,
+      elapsedSeconds: numeric("elapsed_seconds"),
+      model: values.model,
+      attemptNumber: numeric("attempt"),
+      reviveCount: numeric("revives"),
+      fallbackLines: values.fallbacks ? values.fallbacks.split("\\n").filter(Boolean) : [],
+      error: values.error,
+      transcriptPath: values.transcript,
+      reportPath: values.report_path,
+      actions: values.actions ? values.actions.split("\\n").filter(Boolean) : [],
+    },
+    report,
+  };
+}
+
+export function buildReportEnvelope(input: Omit<ReportEnvelope, "version">): ReportEnvelope {
+  return { version: 1, ...input };
+}
+
+/** Stable, compact text form shared by push, wait and status delivery. */
+export function formatReportEnvelope(envelope: ReportEnvelope): string {
+  const fields = [
+    `version: ${envelope.version}`,
+    `kind: ${envelope.kind}`,
+    `task_id: ${envelope.taskId ?? "unknown"}`,
+    `role: ${envelope.role ?? "child"}`,
+    `title: ${envelope.title ?? "untitled"}`,
+    `status: ${envelope.status ?? "unknown"}`,
+    `summary: ${envelope.summary || "(no report)"}`,
+    `elapsed_seconds: ${envelope.elapsedSeconds ?? ""}`,
+    `model: ${envelope.model ?? "<pi default>"}`,
+    `attempt: ${envelope.attemptNumber ?? ""}`,
+    `revives: ${envelope.reviveCount ?? 0}`,
+    `fallbacks: ${envelope.fallbackLines.join("\\n")}`,
+    `error: ${envelope.error ?? ""}`,
+    `transcript: ${envelope.transcriptPath ?? ""}`,
+    `report_path: ${envelope.reportPath ?? ""}`,
+    `actions: ${envelope.actions.join("\\n")}`,
+  ];
+  return `${REPORT_ENVELOPE_START}\n${fields.join("\n")}\n${REPORT_ENVELOPE_END}\n\n${envelope.rawReport}`;
+}
 function asRecord(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
@@ -200,8 +346,23 @@ export function cardDetails(details: unknown): ReportCardDetails {
     sessionPath: asText(raw.sessionPath),
     parentSessionPath: asText(raw.parentSessionPath),
     elapsedSeconds: asCount(raw.elapsedSeconds),
+    title: asText(raw.title),
+    model: asText(raw.model),
+    attemptNumber: asCount(raw.attemptNumber),
+    reviveCount: asCount(raw.reviveCount),
+    fallbackLines: Array.isArray(raw.fallbackLines)
+      ? raw.fallbackLines.filter((line): line is string => typeof line === "string")
+      : undefined,
+    reportPath: asText(raw.reportPath),
+    interruptedAt: asText(raw.interruptedAt),
+    attributedTo: asText(raw.attributedTo),
     error: asText(raw.error),
   };
+}
+
+function overlayDetails(base: Partial<ReportCardDetails>, details: ReportCardDetails): ReportCardDetails {
+  const explicit = Object.fromEntries(Object.entries(details).filter(([, value]) => value !== undefined));
+  return { ...base, ...explicit } as ReportCardDetails;
 }
 
 /**
@@ -338,27 +499,35 @@ function elapsedPart(seconds: number | undefined): string {
  * instead of being duplicated); `details` supplies the structured facts.
  */
 export function buildResultCard(details: ReportCardDetails, text: string): ReportCard {
-  const all = splitLines(text);
+  const parsed = stripReportEnvelope(text);
+  const effective = overlayDetails(parsed.envelope ?? {}, details);
+  const bodyText = parsed.envelope ? parsed.report : text;
+  const all = splitLines(bodyText);
   const { path: transcriptFromContent, rest } = extractTranscript(all.filter((line) => !isPushHead(line)));
-  const status = details.status ?? "settled";
+  const status = effective.status ?? "settled";
   const header = [
-    `${statusIcon(status)} ${details.role ?? "child"}`,
-    details.taskId ? details.taskId.slice(0, TASK_ID_DISPLAY_LENGTH) : "unknown",
-    `${status}${elapsedPart(details.elapsedSeconds)}`,
-  ].join(" · ");
+    `${statusIcon(status)} ${effective.role ?? "child"}`,
+    effective.taskId ? effective.taskId.slice(0, TASK_ID_DISPLAY_LENGTH) : "unknown",
+    `${status}${elapsedPart(effective.elapsedSeconds)}`,
+    effective.title ? summarizeLine(effective.title, 48) : "",
+  ].filter(Boolean).join(" · ");
 
   const metaLines: string[] = [];
-  if (details.elapsedSeconds !== undefined) metaLines.push(`wall time: ${formatElapsedSeconds(details.elapsedSeconds)}`);
-  if (details.error) metaLines.push(`error: ${summarizeLine(details.error, 160)}`);
+  if (effective.title) metaLines.push(`task: ${summarizeLine(effective.title, 160)}`);
+  if (effective.elapsedSeconds !== undefined) metaLines.push(`wall time: ${formatElapsedSeconds(effective.elapsedSeconds)}`);
+  if (effective.model) metaLines.push(`model: ${effective.model}`);
+  if (effective.attemptNumber !== undefined) metaLines.push(`attempt: ${effective.attemptNumber} · revives: ${effective.reviveCount ?? 0}`);
+  for (const fallback of effective.fallbackLines ?? []) metaLines.push(`fallback: ${fallback}`);
+  if (effective.error) metaLines.push(`error: ${summarizeLine(effective.error, 160)}`);
 
   return {
     kind: "result",
-    tone: cardTone("result", details.status),
+    tone: cardTone("result", effective.status),
     header,
-    summary: summarizeLine(summarySource(rest)) || "(no report)",
+    summary: summarizeLine(summarySource(rest)) || parsed.envelope?.summary || "(no report)",
     metaLines,
     bodyLines: boundBody(rest),
-    transcriptPath: details.sessionPath ?? transcriptFromContent,
+    transcriptPath: effective.sessionPath ?? effective.transcriptPath ?? transcriptFromContent,
     hint: EXPAND_HINT,
   };
 }
@@ -378,9 +547,11 @@ export function buildStalledCard(details: ReportCardDetails, text: string): Repo
     details.idleSeconds !== undefined
       ? `stalled ${formatElapsedSeconds(details.idleSeconds)}${details.thresholdSeconds !== undefined ? ` > ${formatElapsedSeconds(details.thresholdSeconds)} idle` : ""}`
       : "stalled",
-  ].join(" · ");
+    details.title ? summarizeLine(details.title, 48) : "",
+  ].filter(Boolean).join(" · ");
 
   const metaLines: string[] = [];
+  if (details.title) metaLines.push(`task: ${summarizeLine(details.title, 160)}`);
   if (phase) metaLines.push(`last phase: ${summarizeLine(phase, 160)}`);
   if (details.status) metaLines.push(`task status: ${details.status} (running, not cancelled)`);
   if (details.idleSeconds !== undefined && details.thresholdSeconds !== undefined) {
@@ -409,10 +580,39 @@ export function buildStalledCard(details: ReportCardDetails, text: string): Repo
   };
 }
 
-/** `undefined` when the custom type is not a Pi Sigma push. */
+/** Build the card selected by a Pi Sigma custom message type. */
+export function buildInterruptedCard(details: ReportCardDetails, text: string): ReportCard {
+  const parsed = stripReportEnvelope(text);
+  const effective = overlayDetails(parsed.envelope ?? {}, details);
+  const bodyText = parsed.envelope ? parsed.report : text;
+  const all = splitLines(bodyText).filter((line) => line.trim());
+  const header = [
+    "⏸",
+    effective.role ?? "child",
+    effective.taskId ? effective.taskId.slice(0, TASK_ID_DISPLAY_LENGTH) : "unknown",
+    "interrupted",
+    effective.title ? summarizeLine(effective.title, 48) : "",
+  ].filter(Boolean).join(" · ");
+  const metaLines = [
+    effective.title ? `task: ${summarizeLine(effective.title, 160)}` : "",
+    effective.attributedTo ? `source: ${effective.attributedTo}` : "",
+    "task remains running; send a real follow-up or inspect /live",
+  ].filter(Boolean);
+  return {
+    kind: "interrupted",
+    tone: "warning",
+    header,
+    summary: summarizeLine(all[0]) || "Child stopped at its prompt and needs a next instruction.",
+    metaLines,
+    bodyLines: boundBody(all),
+    transcriptPath: effective.sessionPath,
+    hint: EXPAND_HINT,
+  };
+}
 export function buildCard(customType: unknown, details: ReportCardDetails, text: string): ReportCard | undefined {
   if (customType === RESULT_CUSTOM_TYPE) return buildResultCard(details, text);
   if (customType === STALLED_CUSTOM_TYPE) return buildStalledCard(details, text);
+  if (customType === INTERRUPTED_CUSTOM_TYPE) return buildInterruptedCard(details, text);
   return undefined;
 }
 
@@ -468,7 +668,6 @@ export function expandedLines(card: ReportCard): CardLine[] {
   const tone = metaTone(card.kind);
   for (const meta of card.metaLines) lines.push({ text: meta, tone });
   if (card.bodyLines.length > 0) {
-    if (card.metaLines.length > 0) lines.push({ text: "", tone: "plain" });
     for (const body of card.bodyLines) lines.push({ text: body, tone: "plain" });
   } else if (card.summary) {
     lines.push({ text: card.summary, tone: "plain" });

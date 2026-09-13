@@ -10,11 +10,15 @@ import { test } from "node:test";
 import {
   RESULT_CUSTOM_TYPE,
   STALLED_CUSTOM_TYPE,
+  INTERRUPTED_CUSTOM_TYPE,
   buildCard,
+  buildReportEnvelope,
   cardDetails,
   cardTone,
   CARD_LINES_DEFAULT,
   CARD_LINES_MAX,
+  CardExpansionState,
+  cardExpansionKey,
   MAX_BODY_LINES,
   cardPreviewLineCount,
   collapsedLines,
@@ -22,9 +26,11 @@ import {
   contentText,
   expandedLines,
   formatElapsedSeconds,
+  formatReportEnvelope,
   metaTone,
   renderCard,
   renderCardLines,
+  stripReportEnvelope,
   statusIcon,
   isSectionLabel,
   summarizeLine,
@@ -186,7 +192,7 @@ test("the fold budget reveals more lines; expanded adds meta, body, transcript, 
   assert.ok(expanded.some((line) => line.text.includes("wall time: 4m03s")));
   assert.ok(expanded.some((line) => line.text.includes("All green.")));
   assert.ok(expanded.some((line) => line.text === "transcript: /tmp/pi-sigma/session.jsonl"));
-  assert.equal(expanded.at(-1)!.text, "ctrl+o: expand / collapse");
+  assert.equal(expanded.at(-1)!.text, "click (fullscreen): this card · ctrl+o: all cards");
 
   // The fold must be a prefix of what expanding reveals, never a different story.
   for (const line of wider.slice(1)) {
@@ -287,7 +293,10 @@ test("malformed details shapes are read as missing fields, not as a crash", () =
   assert.deepEqual(details, {
     taskId: undefined, role: undefined, status: undefined, stalled: undefined,
     idleSeconds: undefined, thresholdSeconds: undefined, sessionPath: undefined,
-    parentSessionPath: undefined, elapsedSeconds: undefined, error: undefined,
+    parentSessionPath: undefined, elapsedSeconds: undefined,
+    title: undefined, model: undefined, attemptNumber: undefined, reviveCount: undefined,
+    fallbackLines: undefined, reportPath: undefined, interruptedAt: undefined, attributedTo: undefined,
+    error: undefined,
   });
   assert.equal(buildCard(RESULT_CUSTOM_TYPE, details, "just a report")!.header, "◆ child · unknown · settled");
 });
@@ -347,9 +356,9 @@ test("isSectionLabel: labels yes, sentences and prose no", () => {
 });
 
 // ── the configurable fold budget ────────────────────────────────────────────
-test("cardPreviewLineCount: default 5, honoured, clamped, never zero", () => {
+test("cardPreviewLineCount: default 1, honoured, clamped, never zero", () => {
   assert.equal(cardPreviewLineCount({}), CARD_LINES_DEFAULT);
-  assert.equal(CARD_LINES_DEFAULT, 5, "the agreed default");
+  assert.equal(CARD_LINES_DEFAULT, 1, "the agreed default");
   assert.equal(cardPreviewLineCount({ PI_SIGMA_CARD_LINES: "1" }), 1);
   assert.equal(cardPreviewLineCount({ PI_SIGMA_CARD_LINES: " 8 " }), 8);
   assert.equal(cardPreviewLineCount({ PI_SIGMA_CARD_LINES: String(CARD_LINES_MAX) }), CARD_LINES_MAX);
@@ -359,6 +368,27 @@ test("cardPreviewLineCount: default 5, honoured, clamped, never zero", () => {
   for (const junk of ["", "   ", "many", "NaN", "Infinity", "3.5.1"]) {
     assert.equal(cardPreviewLineCount({ PI_SIGMA_CARD_LINES: junk }), CARD_LINES_DEFAULT, junk);
   }
+});
+
+test("CardExpansionState follows global state and isolates per-card clicks", () => {
+  const state = new CardExpansionState();
+  const result = cardExpansionKey(RESULT_CUSTOM_TYPE, "same-time");
+  const stalled = cardExpansionKey(STALLED_CUSTOM_TYPE, "same-time");
+  assert.notEqual(result, stalled, "type is part of the key");
+  assert.equal(state.effective(result), false, "default follows the global collapsed state");
+  assert.equal(state.effective(stalled), false);
+
+  assert.equal(state.toggle(result), true);
+  assert.equal(state.effective(result), true);
+  assert.equal(state.effective(stalled), false, "one card never changes another");
+  assert.equal(state.toggle(result), false, "second toggle returns to the global value");
+
+  state.toggle(result);
+  state.syncGlobal(true);
+  assert.equal(state.effective(result), true, "a global change clears the card override");
+  assert.equal(state.effective(stalled), true, "all cards follow the new global state");
+  state.syncGlobal(false);
+  assert.equal(state.effective(result), false);
 });
 
 test("previewLines skips leading section labels, honours the budget, truncates per line", () => {
@@ -374,4 +404,45 @@ test("previewLines skips leading section labels, honours the budget, truncates p
 test("an empty report still folds to the placeholder, whatever the budget", () => {
   const card = buildCard(RESULT_CUSTOM_TYPE, cardDetails({ taskId: TASK_ID, role: "fixer", status: "completed" }), resultContent({}, ""))!;
   assert.deepEqual(previewLines(card, 5).map((line) => line.text), ["(no report)"]);
+});
+
+test("report envelope round-trips structured facts while preserving raw report", () => {
+  const envelope = buildReportEnvelope({
+    kind: "result",
+    taskId: TASK_ID,
+    role: "fixer",
+    title: "update auth middleware",
+    status: "completed",
+    summary: "All checks passed",
+    rawReport: "## Conclusion\nAll checks passed.",
+    elapsedSeconds: 12,
+    model: "provider/model",
+    attemptNumber: 2,
+    reviveCount: 1,
+    fallbackLines: ["quota — tier 1 → tier 2"],
+    transcriptPath: "/tmp/child.jsonl",
+    reportPath: "/tmp/report.md",
+    actions: [],
+  });
+  const text = formatReportEnvelope(envelope);
+  const parsed = stripReportEnvelope(text);
+  assert.equal(parsed.report, envelope.rawReport);
+  assert.equal(parsed.envelope?.title, envelope.title);
+  assert.equal(parsed.envelope?.model, envelope.model);
+  assert.deepEqual(parsed.envelope?.fallbackLines, envelope.fallbackLines);
+  const card = buildCard(RESULT_CUSTOM_TYPE, cardDetails({}), text)!;
+  assert.match(card.header, /update auth middleware/);
+  assert.ok(card.metaLines.some((line) => line === "model: provider/model"));
+});
+
+test("interrupted messages use the same collapsible card surface", () => {
+  const card = buildCard(
+    INTERRUPTED_CUSTOM_TYPE,
+    cardDetails({ taskId: TASK_ID, role: "explorer", title: "inspect runtime", attributedTo: "parent" }),
+    "The child is stopped at its prompt and needs a real next instruction.",
+  )!;
+  assert.equal(card.kind, "interrupted");
+  assert.match(card.header, /interrupted/);
+  assert.match(card.header, /inspect runtime/);
+  assert.ok(expandedLines(card).some((line) => line.text.includes("real follow-up")));
 });

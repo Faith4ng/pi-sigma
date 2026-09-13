@@ -29,6 +29,8 @@ npm test                    # 456 项单测 + typecheck，不调模型
 | `subagent_message` | 给还在跑的孩子补一句指令或更正 | 孩子会把这条 follow-up 记进 lineage，并在 transcript 里可见 ack |
 | `subagent_interrupt` | 向 `working` 孩子当前回合只注入一次 ESC，可选立即 `redirect` | 打断工具/生成但任务仍是 `running`；`took:false` 先看 tab，不得盲重试 |
 
+默认后台 push、`wait: true` 和取报告类 `subagent_status` 现在共享稳定的 report envelope：结构化摘要、任务标题、状态、模型/attempt 信息、raw report、transcript/report 路径和下一步动作彼此分开；TUI 中的结果、stalled、interrupted 消息则使用同一份数据渲染为可折叠卡片。
+
 `subagent_message` 的消息和 `subagent_interrupt.redirect` 必须让孩子继续做**真实工作**，或要求它给出**真实进度报告**；
 不要发“回答 OK / 收到请回复”之类寒暄。任意一句非空、且不以 toolCall 结尾的 assistant 短回复都会被
 `lastSettledReport` 当作定稿，任务可能就以一句空话 exit 0。
@@ -237,7 +239,7 @@ assistant `stopReason:"aborted"`；tool 写 `toolResult.details.status:"aborted"
 
 | 环境变量 | 默认 | 作用 |
 |---|---|---|
-| `PI_SIGMA_CARD_LINES` | `5`（限 1-20） | 折叠结果卡显示几行报告；展开态（ctrl+o）始终给完整报告 |
+| `PI_SIGMA_CARD_LINES` | `1`（限 1-20） | 折叠结果卡默认仅显示 header + 1 条报告摘要；fullscreen 中可点击单卡展开/收起，`ctrl+o` 统一展开/收起全部卡，展开态始终给完整报告 |
 | `PI_SIGMA_DONE_GRACE_MS` | `30000` | 一般 `done` 无报告的宽限期；`0` 仅让一般 `done` 退回当场 `missing_report`，不关闭结构化中断证据触发的挂起 |
 | `PI_SIGMA_STALLED_MS` | `180000` | 非 fixer 角色多久无活动算 stalled（**只报不杀**；`subagent_interrupt` 是人/父显式发起的另一件事，stalled 路径自身绝不打断） |
 | `PI_SIGMA_STALLED_MS_FIXER` | `300000` | fixer 单独的无活动阈值：它的合法静默含长 `run` 与多文件编辑空档，默认 5 分钟（实测 09e92d3a 静默 3m03s 仍健康完成） |

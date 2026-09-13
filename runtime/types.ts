@@ -406,6 +406,7 @@ export interface TaskStatusView {
   /** Seconds the current wait has been up; present only while `blocked`. */
   blockedForSeconds?: number;
   attemptNumber: number;
+  model?: string;
   lastFailureKind?: ChildFailureKind;
   securityWarnings: string[];
   childSessionPath?: string;

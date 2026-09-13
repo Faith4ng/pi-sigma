@@ -292,6 +292,7 @@ export class TaskManager {
       stalledForSeconds: stalledForSeconds(task),
       stalledAfterSeconds: task.stalledThresholdSeconds,
       attemptNumber: task.attemptNumber,
+      model: task.model,
       lastFailureKind: task.attempts.at(-1)?.failureKind,
       securityWarnings: [...(task.securityWarnings ?? [])],
       childSessionPath: task.childSessionPath,
