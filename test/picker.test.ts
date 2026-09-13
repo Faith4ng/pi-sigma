@@ -31,7 +31,12 @@ function forestOf(rows: SessionRow[]): SessionForest {
   return { roots: rows.filter((row) => !row.parentPath), rows };
 }
 
-function pickerFor(forest: SessionForest, cwd = "/projects/current", currentSessionPath?: string): SigmaSessionPicker {
+function pickerFor(
+  forest: SessionForest,
+  cwd = "/projects/current",
+  currentSessionPath?: string,
+  pins?: { ids: ReadonlySet<string>; toggle: (row: SessionRow, next: boolean) => Promise<void> },
+): SigmaSessionPicker {
   return new SigmaSessionPicker({
     cwd,
     currentSessionPath,
@@ -39,10 +44,11 @@ function pickerFor(forest: SessionForest, cwd = "/projects/current", currentSess
     rename: async () => {},
     deleteGroup: async () => [],
     done: () => {},
+    pins,
   }, {
     fg: (_color: string, text: string) => text,
   }, {
-    matches: () => false,
+    matches: (data: string, action: string) => data === "\x1b[B" && action === "tui.select.down",
   } as never, {
     requestRender: () => {},
   });
@@ -282,6 +288,108 @@ test("current scope keeps an out-of-scope ancestor of a matching child visible",
     const expanded = picker.render(160).join("\n");
     assert.match(expanded, /Home root/);
     assert.match(expanded, /Project child/);
+  } finally {
+    picker.dispose();
+  }
+});
+
+test("session picker hoists pinned rows in threaded and recent modes", async () => {
+  const first = row("/sessions/first.jsonl", "/projects/current", "First session");
+  const pinned = row("/sessions/pinned.jsonl", "/projects/current", "Pinned session");
+  const picker = pickerFor(forestOf([first, pinned]), "/projects/current", undefined, {
+    ids: new Set([pinned.id]),
+    toggle: async () => {},
+  });
+
+  try {
+    const threaded = await loadedRender(picker);
+    assert.ok(threaded.indexOf("Pinned session") < threaded.indexOf("First session"));
+
+    picker.handleInput("\x13");
+    const recent = picker.render(160).join("\n");
+    assert.ok(recent.indexOf("Pinned session") < recent.indexOf("First session"));
+  } finally {
+    picker.dispose();
+  }
+});
+
+test("session picker renders pin marks only when pins are enabled", async () => {
+  const pinned = row("/sessions/pinned.jsonl", "/projects/current", "Pinned session");
+  const enabled = pickerFor(forestOf([pinned]), "/projects/current", undefined, {
+    ids: new Set([pinned.id]),
+    toggle: async () => {},
+  });
+  const disabled = pickerFor(forestOf([pinned]));
+
+  try {
+    assert.match(await loadedRender(enabled), /★ .*Pinned session/);
+    assert.doesNotMatch(await loadedRender(disabled), /★/);
+  } finally {
+    enabled.dispose();
+    disabled.dispose();
+  }
+});
+
+test("Ctrl+T toggles the selected session pin and restores order when unpinned", async () => {
+  const first = row("/sessions/first.jsonl", "/projects/current", "First session");
+  const second = row("/sessions/second.jsonl", "/projects/current", "Second session");
+  const calls: Array<[SessionRow, boolean]> = [];
+  const picker = pickerFor(forestOf([first, second]), "/projects/current", undefined, {
+    ids: new Set(),
+    toggle: async (selected, next) => { calls.push([selected, next]); },
+  });
+
+  try {
+    await loadedRender(picker);
+    picker.handleInput("\x1b[B");
+    picker.handleInput("\x14");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const pinned = picker.render(160).join("\n");
+    assert.ok(pinned.indexOf("Second session") < pinned.indexOf("First session"));
+    assert.deepEqual(calls[0], [second, true]);
+
+    picker.handleInput("\x14");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const unpinned = picker.render(160).join("\n");
+    assert.ok(unpinned.indexOf("First session") < unpinned.indexOf("Second session"));
+    assert.deepEqual(calls[1], [second, false]);
+  } finally {
+    picker.dispose();
+  }
+});
+
+test("session picker rolls back an optimistic pin when persistence fails", async () => {
+  const first = row("/sessions/first.jsonl", "/projects/current", "First session");
+  const second = row("/sessions/second.jsonl", "/projects/current", "Second session");
+  const picker = pickerFor(forestOf([first, second]), "/projects/current", undefined, {
+    ids: new Set(),
+    toggle: async () => { throw new Error("save failed"); },
+  });
+
+  try {
+    await loadedRender(picker);
+    picker.handleInput("\x1b[B");
+    picker.handleInput("\x14");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const rendered = picker.render(160).join("\n");
+    assert.ok(rendered.indexOf("First session") < rendered.indexOf("Second session"));
+    assert.doesNotMatch(rendered, /★/);
+  } finally {
+    picker.dispose();
+  }
+});
+
+test("session picker ignores pin ids absent from the forest", async () => {
+  const first = row("/sessions/first.jsonl", "/projects/current", "First session");
+  const second = row("/sessions/second.jsonl", "/projects/current", "Second session");
+  const picker = pickerFor(forestOf([first, second]), "/projects/current", undefined, {
+    ids: new Set(["missing-id"]),
+    toggle: async () => {},
+  });
+
+  try {
+    const rendered = await loadedRender(picker);
+    assert.ok(rendered.indexOf("First session") < rendered.indexOf("Second session"));
   } finally {
     picker.dispose();
   }

@@ -36,7 +36,7 @@ npm test                    # 456 项单测 + typecheck，不调模型
 `lastSettledReport` 当作定稿，任务可能就以一句空话 exit 0。
 | `/tasks` | Job Board：活跃/排队/未对账、follow-up、revive 次数、可续跑标记 | |
 | `/live` | 把 herdr 焦点切到孩子的真实 tab；tab 已回收则按 session 重开只读 `↺` tab；都不适用才回落只读 overlay | 多个孩子在跑时进 chooser：`↑/↓` 选、Enter/1-9 跳 tab、`t` 看 transcript、`r` 刷新、Esc 关（提示串在 `runtime/live-viewer.ts:344`） |
-| `/board` | 会话 board（本扩展的 session picker）：父子森林 + 搜索 + 折叠 + 改名 + 删组；`/resume` 也走它 | 键位见下表 |
+| `/board` | 会话 board（本扩展的 session picker）：父子森林 + 搜索 + 折叠 + 改名 + 删组；`/resume` 也走它，但 pin 是 `/board` 专有 | 键位见下表 |
 | `/pi-sigma` | 按角色交互设置孩子的模型与 thinking effort | 写入 `~/.pi/agent/pi-sigma.json`；绝不改 `runtime/agents/*.md` |
 
 原生 `/session`（pi builtin，打印 tokens / 费用统计）**不再被接管**：pi 先分发 builtin 命令、再看扩展命令，
@@ -59,11 +59,16 @@ npm test                    # 456 项单测 + typecheck，不调模型
 | `Ctrl+N` | 只看已命名的（被本扩展管的孩子会话也算） | |
 | `Ctrl+P` | 显示完整 session 路径 ↔ 显示 `cwd · 日期 · 消息数` | 与 pi 全局的模型循环切换无关，面板内专用 |
 | `Ctrl+R` | 改名（弹输入框，写进该 session 的 JSONL） | |
+| `Ctrl+T` | 固定 / 取消固定当前 session 到列表顶端 | 仅 `/board` 生效，`/resume` 不受影响；pin 列表存于 `~/.pi/agent/pi-sigma-pins.json`（全局一份，上限 200 条，只改顺序不改可见性） |
 | `Ctrl+D` | 删除整组（连子会话一起）；随后 `Enter` 确认 / `Esc` 取消 | **含当前会话的组拒删** |
 | `*` 前缀 | 标记“这一行就是当前会话” | 只读标记，不是按键 |
+| `★` 前缀 | 标记“这一行已被 pin” | 只读标记；只有 `/board` 会显示（`/resume` 完全不知道 pin） |
 
 - **能改的键只有四个**：`↑/↓/Enter/Esc` 通过 `tui.select.*` 走 `~/.pi/agent/keybindings.json`；其余全部硬编码在
   `runtime/picker.ts` 的 `handleInput()` 里，改配置文件无效。
+- **pin 只改顺序，不改可见性**：树形态下被搬走的是 pinned 行**连同它当前展开的子树**，pinned 之间保持 `modified`
+  降序（不按 pin 时间排）。scope 过滤、折叠、`Ctrl+N`、搜索命中的规则一律不变，所以被过滤掉或被折叠隐藏的 pinned 行
+  不会凭空出现；pin 过的 session 文件被删掉时该条记录只是匹配不上，不报错也不自行清理。
 - **Ctrl+I 就是 Tab**：传统终端把 Ctrl+I 报成 0x09，pi 直接解析成 `tab`（`pi-tui/dist/keys.js`），两者本来就是同一个键。
   `handleInput()` 额外显式匹配了 `ctrl+i`，这样协商了 Kitty 键盘协议 / modifyOtherKeys 的终端（那里 Ctrl+I 是独立键）
   也能用；否则它会掉进 fallback，被当成正往搜索框里敲一串转义序列。

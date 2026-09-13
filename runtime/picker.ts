@@ -15,6 +15,7 @@ import { basename, resolve } from "node:path";
 import { descendantsOf, invalidateSessionIndex, loadSessionForest, searchForest, flattenForest, type SessionForest, type SessionRow } from "./session-index.ts";
 import { isRowVisibleInCurrentScope } from "./live-policy.ts";
 import { openLiveViewer } from "./live-viewer.ts";
+import { hoistPinnedRows, loadSessionPins, saveSessionPins, withPin, withoutPin } from "./session-pins.ts";
 import type { TaskManager } from "./task-manager.ts";
 
 const execFileAsync = promisify(execFile);
@@ -33,6 +34,10 @@ interface SessionPickerOptions {
   renameInput?: (row: SessionRow) => Promise<string | undefined>;
   deleteGroup: (rows: SessionRow[]) => Promise<string[]>;
   done: (result: SessionPickerResult) => void;
+  pins?: {
+    ids: ReadonlySet<string>;
+    toggle: (row: SessionRow, next: boolean) => Promise<void>;
+  };
 }
 
 interface VisibleRow {
@@ -51,6 +56,7 @@ export class SigmaSessionPicker implements Component, Focusable {
   private forest: SessionForest = { roots: [], rows: [] };
   private visible: VisibleRow[] = [];
   private selectedIndex = 0;
+  private pinned = new Set<string>();
   private collapsed = new Set<string>();
   private collapseDefaultsInitialized = false;
   private searchCollapsed = new Set<string>();
@@ -72,11 +78,16 @@ export class SigmaSessionPicker implements Component, Focusable {
     this.theme = theme;
     this.keybindings = keybindings;
     this.requestRender = tui.requestRender;
+    this.pinned = new Set(options.pins?.ids);
     this.input.onSubmit = () => this.selectCurrent();
     this.input.onEscape = () => options.done({ kind: "cancel" });
     this.refreshTimer = setInterval(() => void this.refresh(tui.requestRender), 5_000);
     this.refreshTimer.unref();
     void this.refresh(tui.requestRender);
+  }
+
+  private get pinEnabled(): boolean {
+    return Boolean(this.options.pins);
   }
 
   get focused(): boolean {
@@ -141,6 +152,8 @@ export class SigmaSessionPicker implements Component, Focusable {
       this.rebuild();
     } else if (matchesKey(data, "ctrl+r")) {
       void this.renameCurrent();
+    } else if (this.pinEnabled && matchesKey(data, "ctrl+t")) {
+      void this.togglePin();
     } else if (matchesKey(data, "ctrl+d")) {
       void this.deleteCurrentGroup();
     } else {
@@ -179,7 +192,7 @@ export class SigmaSessionPicker implements Component, Focusable {
     lines.push("", muted("↑/↓ move · ←/→ fold · Space toggle · Enter resume/live · Tab/Ctrl+I scope · type to search"));
     lines.push(this.pendingDeleteGroup
       ? this.theme.fg("warning", `Delete ${this.pendingDeleteGroup.length} session${this.pendingDeleteGroup.length === 1 ? "" : "s"} group? Enter confirm · Esc cancel`)
-      : muted("Ctrl+S sort · Ctrl+N named · Ctrl+P path · Ctrl+R rename · Ctrl+D delete group · Esc cancel"));
+      : muted(`Ctrl+S sort · Ctrl+N named · Ctrl+P path · Ctrl+R rename · ${this.pinEnabled ? "Ctrl+T pin · " : ""}Ctrl+D delete group · Esc cancel`));
     lines.push(border("─".repeat(Math.max(1, width))));
     return lines.map((line) => truncateToWidth(line, width));
   }
@@ -249,7 +262,8 @@ export class SigmaSessionPicker implements Component, Focusable {
     }
     rows = this.namedOnly ? rows.filter((row) => Boolean(row.name || row.managedTask)) : rows;
     const depths = tree ? depthByPath(this.forest) : undefined;
-    this.visible = rows.map((row) => ({ row, depth: depths?.get(row.resolvedPath) ?? 0, tree }));
+    const hoisted = this.pinned.size > 0 ? hoistPinnedRows(rows, depths, this.pinned) : rows;
+    this.visible = hoisted.map((row) => ({ row, depth: depths?.get(row.resolvedPath) ?? 0, tree }));
     this.selectedIndex = Math.max(0, Math.min(this.selectedIndex, this.visible.length - 1));
   }
 
@@ -261,7 +275,8 @@ export class SigmaSessionPicker implements Component, Focusable {
       : "  ";
     const icon = statusIcon(row.managedTask?.status);
     const current = this.options.currentSessionPath && resolve(this.options.currentSessionPath) === resolve(row.path) ? "* " : "  ";
-    const primary = `${current}${prefix}${icon} ${collapseWhitespace(row.title)}`;
+    const pinMark = this.pinEnabled ? (this.pinned.has(row.id) ? "★ " : "  ") : "";
+    const primary = `${current}${pinMark}${prefix}${icon} ${collapseWhitespace(row.title)}`;
     const secondary = this.showPath ? row.path : `${row.cwd || basename(row.path)} · ${formatDate(row.modified)} · ${row.messageCount} msg`;
     const line = selected ? this.theme.fg("accent", `› ${primary}`) : `  ${primary}`;
     return `${line} ${this.theme.fg("muted", secondary)}`;
@@ -313,6 +328,29 @@ export class SigmaSessionPicker implements Component, Focusable {
 
   private activeCollapseSet(): Set<string> {
     return this.activeSearchQuery ? this.searchCollapsed : this.collapsed;
+  }
+
+  private async togglePin(): Promise<void> {
+    const row = this.current();
+    if (!row || !this.options.pins) return;
+    const previous = new Set(this.pinned);
+    const next = !this.pinned.has(row.id);
+    this.busy = true;
+    try {
+      if (next) this.pinned.add(row.id);
+      else this.pinned.delete(row.id);
+      this.rebuild();
+      const nextIndex = this.visible.findIndex((item) => item.row.resolvedPath === row.resolvedPath);
+      if (nextIndex >= 0) this.selectedIndex = nextIndex;
+      this.requestRender();
+      await this.options.pins.toggle(row, next);
+    } catch {
+      this.pinned = previous;
+      this.rebuild();
+      this.requestRender();
+    } finally {
+      this.busy = false;
+    }
   }
 
   private async renameCurrent(): Promise<void> {
@@ -387,7 +425,11 @@ export class SigmaSessionPicker implements Component, Focusable {
   }
 }
 
-export async function openSessionPicker(ctx: ExtensionCommandContext, taskManager: TaskManager): Promise<void> {
+export async function openSessionPicker(
+  ctx: ExtensionCommandContext,
+  taskManager: TaskManager,
+  options: { enablePins?: boolean } = {},
+): Promise<void> {
   // ReadonlySessionManager intentionally omits this convenience method from
   // its public type, although the concrete SessionManager exposes it.
   const sessionManager = ctx.sessionManager as typeof ctx.sessionManager & {
@@ -396,10 +438,35 @@ export async function openSessionPicker(ctx: ExtensionCommandContext, taskManage
   const sessionDir = sessionManager.usesDefaultSessionDir?.() === false
     ? sessionManager.getSessionDir()
     : undefined;
+  let pins: SessionPickerOptions["pins"];
+  if (options.enablePins) {
+    const loaded = loadSessionPins();
+    for (const warning of loaded.warnings) ctx.ui.notify(warning, "warning");
+    const ids = new Set(loaded.pins.map((pin) => pin.id));
+    pins = {
+      ids,
+      toggle: async (row: SessionRow, next: boolean) => {
+        const current = loadSessionPins();
+        const updated = next
+          ? withPin(current.pins, { id: row.id, path: row.path, title: row.title, pinnedAt: new Date().toISOString() })
+          : withoutPin(current.pins, row.id);
+        try {
+          saveSessionPins(updated);
+        } catch (error) {
+          ctx.ui.notify(`Pi Sigma session pin could not be saved (${error instanceof Error ? error.message : String(error)}); keeping the previous pin list.`, "error");
+          throw error;
+        }
+        ids.clear();
+        for (const pin of updated) ids.add(pin.id);
+      },
+    };
+  }
   if (!ctx.hasUI || ctx.mode !== "tui") {
     const forest = await loadSessionForest(taskManager.list(), sessionDir);
-    const choice = await ctx.ui.select("Pi Sigma Sessions", forest.rows.map((row) => row.title));
-    const row = forest.rows.find((candidate) => candidate.title === choice);
+    const rows = pins ? hoistPinnedRows(forest.rows, undefined, pins.ids) : forest.rows;
+    const label = (row: SessionRow): string => pins?.ids.has(row.id) ? `★ ${row.title}` : row.title;
+    const choice = await ctx.ui.select("Pi Sigma Sessions", rows.map(label));
+    const row = rows.find((candidate) => label(candidate) === choice);
     if (!row) return;
     if (row.managedTask && isLiveTask(row.managedTask.status)) {
       await openLiveViewer(ctx, taskManager, row.managedTask.taskId);
@@ -422,6 +489,7 @@ export async function openSessionPicker(ctx: ExtensionCommandContext, taskManage
       renameInput: (row) => ctx.ui.input("Rename session", row.name ?? row.title),
       deleteGroup: async (rows) => deleteSessionGroup(ctx, taskManager, rows),
       done,
+      pins,
     }, theme, keybindings, tui);
     return picker;
   });

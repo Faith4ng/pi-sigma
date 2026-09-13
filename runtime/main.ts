@@ -629,13 +629,16 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       });
   };
 
-  const openPicker = async (ctx: ExtensionCommandContext): Promise<void> => {
+  const openPicker = async (
+    ctx: ExtensionCommandContext,
+    options: { enablePins?: boolean } = {},
+  ): Promise<void> => {
     const runtime = getRuntime(ctx);
     if (!runtime) {
       ctx.ui.notify("Pi Sigma sessions require a persisted parent session", "warning");
       return;
     }
-    await openSessionPicker(ctx, runtime.manager);
+    await openSessionPicker(ctx, runtime.manager, options);
   };
 
   const compatibilityInstalled = installSessionCompatibility(openPicker);
@@ -1148,7 +1151,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
 
   pi.registerCommand("board", {
     description: "Open the Pi Sigma session board (keys shown in the panel footer)",
-    handler: async (_args, ctx) => openPicker(ctx),
+    handler: async (_args, ctx) => openPicker(ctx, { enablePins: true }),
   });
 
   pi.registerCommand("live", {
