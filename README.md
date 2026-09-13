@@ -12,7 +12,7 @@
 ```bash
 npm run install             # = pi install . 把本仓库登记进 settings.json 的 packages
 npm run verify:install      # 校验登记生效且无旧部署残留
-npm test                    # 456 项单测 + typecheck，不调模型
+npm test                    # typecheck + 全部单测，不调模型
 ```
 
 然后在当前 pi 会话里执行 `/reload`（改 `runtime/` 任何文件都只需 `/reload`，入口也在其中）。
