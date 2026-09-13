@@ -157,7 +157,7 @@
    `~/Tools/scripts/idle-run <idle> <max> -- cmd`，**两个参数都要显式传**（脚本里 `MAX` 省略即 0 = 无墙钟上限），命令必须自带进度输出。
 2. **超过 5 分钟的构建/编译交给用户**（输出确切命令 + 验收标准）；秒级到几分钟的验收自己跑。
 3. 命令被 timeout 杀掉后，**不许**用 `setsid`/`nohup`/`&` 甩到后台再轮询。
-4. 派子代理必须显式给 `workspaceRoot`（`resume` 同样要传）+ `timeoutSeconds`。
+4. 派子代理必须显式给 `workspaceRoot`（`resume` 同样要传）；`timeoutSeconds` **不用传**，`clampTimeout` 缺省 1800s 就是护栏（见 §3.4①）。
 5. 本地 `rm` 禁止（只输出命令）；`/home/oyxl/miniconda3` 只读；网页正文用 `websearch`/`agent-browser`，不用 curl。
 6. 上面这些只约束"模型手里的工具"——fixer 的 `run` 内脚本拿的是本用户全部权限（见 §2.4）。
 
