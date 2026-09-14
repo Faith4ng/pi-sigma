@@ -128,6 +128,14 @@
 - **等待态绝不能终局化一个活孩子**：一般 `done` 有宽限（`PI_SIGMA_DONE_GRACE_MS`，默认 30s），`idle` 无宽限；
   但 transcript 一旦出现结构化中断证据（assistant `stopReason:"aborted"`，或 tool 的 `toolResult.details.status:"aborted"`
   + `aborted:true`），run 级中断证据会同时挂起 live pane 的 `idle|done`，直到打断之后出现真报告；pane 死亡与墙钟仍兜底。
+- **模型侧不存在任何阻塞路径**：`subagent` 没有 `wait`，`subagent_status` 的收割叫 `collect`（旧名 `waitFor` 作惰性别名）且**纯读不 await**；
+  全仓库只有 `pushTerminalResult` 会 await 孩子终局，而它是脱离工具返回路径的 `void …then()`。
+  理由不是体验而是安全：父轮是对人唯一的通道，工具在飞时一个字也发不出来，而过去解冻的唯一手段 ESC 会直接 `cancel` 孩子、丢掉它已做完的活。
+  `TaskManager.collect()`（会等）因此降为**内部原语、无模型可达调用方**；不变式由 `test/no-blocking-dispatch.test.ts` 守调用点清单
+  （`awaitTerminal` 恰好 1 处且在 push 里、`.collect(` 0 处、`params.wait*` 只允许出现在探测器的 JSDoc 里、`harvest` 源码里无 `await`）。
+  为何不能只删 schema：**pi 不校验工具入参**（`dist/core/tools/tool-definition-wrapper.js` 把 `params` 直通 `execute`，无 `Value.Check`/ajv），
+  删 schema 只是不再广告；硬约束来自"没有代码读它" + 类型里没它（`execute` 的 `params: Static<TParams>`，读了就编译失败）。
+  旧名走 `removedFlag()`/`legacyWaitFor()` 惰性接受并在结果里说明，**不要 return failed**（拒绝烧一轮还诱发重试）。
 - **stalled 只报不杀**：抬标 + steer 父会话，绝不 abort、不改 status、不删 follow-up（人/父发起的 `subagent_interrupt` 是另一件事）。
 - **工具在飞算活动，但有上界**：孩子侧把 `tool_execution_start/end` 计入同一个 `tokens.sigma_gen`（三段式 `epoch:count:tK`，只有 `tK` 动时归 tool 相），
   父侧 `TOOL_PHASE` 只当活动、不覆盖持久 phase；另一条腿是父侧转录兜底（末条 assistant 以未配对 `toolCall` 结尾，与 `lastSettledReport` 共用同一纯函数），
@@ -146,18 +154,21 @@
   目录 `grep` 必须给 narrowing `glob`（防 `rg --hidden` 遍历敏感文件，代价是 unglobbed 递归 grep 不再可用）；
   symlink 出根不放宽（canonical 判定），但拒绝报文会给 realpath 并提示用 `authorizedPaths` 授权。细则见 README §文件边界。
 
-### 4.3 四条已付费的教训
+### 4.3 五条已付费的教训
 1. herdr 的线上事实见 §4.1——尤其"`message` 不在线上"与"`blocked` 释放沿会产生 `done`"。
 2. "渲染出来的卡片文本"和"模型正文里引用卡片文本"不是一回事，grep 的首个命中不是证据。
 3. 协议字段是否存在要看实测，**不能因为 runtime 读了它就假定有生产者**。
 4. 肉验不能全代理给 grep：静态读过字段也可能被文档错述带偏（tab 标签"前 4 位 vs 前 8 位"就是这么错的）。
+5. **一个参数该不该存在，看谁能按它、账单寄给谁**：`wait` 只有模型能按，冻结的代价却全落在人身上，而模型有系统性偏向
+   （实测 26 次派发里 12 次选 wait，且专挑没传 `timeoutSeconds` 的开放式任务）。这类旋钮不能靠文案劝，只能删；
+   删完还要查**同一堵墙上的第二扇门**（当时是 `waitFor`，而它还在 promptGuidelines 里被主动推荐），否则只是把门搬到隔壁。
 
 ## 5. 环境硬约束（违反 = 浪费下一位的时间）
 1. bash 工具 120s **无输出**即杀（`bash-timeout-guard` 扩展）。跑测试/探针用
    `~/Tools/scripts/idle-run <idle> <max> -- cmd`，**两个参数都要显式传**（脚本里 `MAX` 省略即 0 = 无墙钟上限），命令必须自带进度输出。
 2. **超过 5 分钟的构建/编译交给用户**（输出确切命令 + 验收标准）；秒级到几分钟的验收自己跑。
 3. 命令被 timeout 杀掉后，**不许**用 `setsid`/`nohup`/`&` 甩到后台再轮询。
-4. 派子代理必须显式给 `workspaceRoot`（`resume` 同样要传）；`timeoutSeconds` **不用传**，`clampTimeout` 缺省 1800s 就是护栏（见 §3.4①）。
+4. 派子代理必须显式给 `workspaceRoot`（`resume` 同样要传）；`timeoutSeconds` **不用传**，`clampTimeout` 缺省 1800s 就是护栏（见 §3.4①）。派发只有 push 一种交付，`wait` 已不存在（§4.2）；要一次拿多份报告用 `subagent_status` 的 `collect`——纯读、不等，还在跑的只会列出来。
 5. 本地 `rm` 禁止（只输出命令）；`/home/oyxl/miniconda3` 只读；网页正文用 `websearch`/`agent-browser`，不用 curl。
 6. 上面这些只约束"模型手里的工具"——fixer 的 `run` 内脚本拿的是本用户全部权限（见 §2.4）。
 

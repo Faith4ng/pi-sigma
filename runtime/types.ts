@@ -374,6 +374,19 @@ export interface CollectResult {
   aborted: boolean;
 }
 
+/**
+ * The non-blocking shape of the same read (`TaskManager.harvest`). Deliberately
+ * has no `timedOut` / `aborted`: nothing is waited for, so neither flag has a
+ * truthful value, and rendering one would tell the model a story about a wait
+ * that never happened.
+ */
+export interface HarvestResult {
+  items: CollectItem[];
+  /** Still-active task ids. Harvest never waits for them and never cancels them. */
+  unfinished: string[];
+  board: TaskBoard;
+}
+
 export interface ReuseConfig {
   maxSessionsPerRole: number;
   windowMinutes: number;

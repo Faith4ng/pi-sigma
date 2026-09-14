@@ -24,12 +24,17 @@ npm test                    # typecheck + 全部单测，不调模型
 
 | 名称 | 干什么 | 一句话用法 |
 |---|---|---|
-| `subagent` | 派发孩子。默认**发射后不管**，它settled 时报告自动以 steer 唤醒父回合 | `wait: true` 同步等；`resume: <taskId>` 续跑同一个会话 |
-| `subagent_status` | 看 Job Board、看单任务、`includeReport` 取报告、`waitFor` 等多个孩子 | 经此读走的报告**不再重复推送**（不灌两遍上下文）；等待超时不杀任务 |
+| `subagent` | 派发孩子。**只有发射后不管一种模式**：立即返回，孩子 settled 时报告自动以 steer 唤醒父回合 | 没有阻塞模式（`wait` 已删除，硬塞也会被忽略并回一句说明）；`resume: <taskId>` 续跑同一个会话 |
+| `subagent_status` | 看 Job Board、看单任务、`includeReport` 取报告、`collect` 一次收割所有已到手的报告 | 经此读走的报告**不再重复推送**（不灌两遍上下文）；`collect` **绝不等待**，还在跑的任务只列出、不阻塞、不取消 |
 | `subagent_message` | 给还在跑的孩子补一句指令或更正 | 孩子会把这条 follow-up 记进 lineage，并在 transcript 里可见 ack |
 | `subagent_interrupt` | 向 `working` 孩子当前回合只注入一次 ESC，可选立即 `redirect` | 打断工具/生成但任务仍是 `running`；`took:false` 先看 tab，不得盲重试 |
 
-默认后台 push、`wait: true` 和取报告类 `subagent_status` 现在共享稳定的 report envelope：结构化摘要、任务标题、状态、模型/attempt 信息、raw report、transcript/report 路径和下一步动作彼此分开；TUI 中的结果、stalled、interrupted 消息则使用同一份数据渲染为可折叠卡片。
+**为什么没有“同步等孩子”这个选项**：父回合是你唯一的对话通道，工具在飞时它一个字也发不出来；
+而过去解冻的唯一手段（ESC）会直接 `cancel` 孩子、丢掉它已经做完的活。所以“等”这个动作从模型手里收走了：
+需要报告就结束本轮，推送会唤醒你；想盯着看用 `/live`；想一次拿多份用 `subagent_status` 的 `collect`（它只读不等）。
+不变式由 `test/no-blocking-dispatch.test.ts` 守着。
+
+后台 push 与取报告类 `subagent_status` 共享稳定的 report envelope：结构化摘要、任务标题、状态、模型/attempt 信息、raw report、transcript/report 路径和下一步动作彼此分开；TUI 中的结果、stalled、interrupted 消息则使用同一份数据渲染为可折叠卡片。
 
 `subagent_message` 的消息和 `subagent_interrupt.redirect` 必须让孩子继续做**真实工作**，或要求它给出**真实进度报告**；
 不要发“回答 OK / 收到请回复”之类寒暄。任意一句非空、且不以 toolCall 结尾的 assistant 短回复都会被

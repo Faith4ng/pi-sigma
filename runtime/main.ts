@@ -51,7 +51,7 @@ import { BlockedWaitNotifier, SuppressedPushNotifier } from "./push-notify.ts";
 import { Herdr, detectContext } from "./herdr.ts";
 import { StateStore } from "./storage.ts";
 import { TaskManager, attemptDurationSeconds, isStalled, looksLikeProviderQuotaError, stalledForSeconds, stalledPhase } from "./task-manager.ts";
-import { ROLES, type ModelPlan, type ModelTierSource, type SigmaRole, type TaskRecord } from "./types.ts";
+import { ROLES, type HarvestResult, type ModelPlan, type ModelTierSource, type SigmaRole, type TaskRecord } from "./types.ts";
 
 /**
  * H2: terminal, stalled and interrupted pushes render as a structured result
@@ -647,7 +647,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
     name: "subagent",
     label: "Pi Sigma Subagent",
     description:
-      "Delegate one task to a Pi Sigma child. Fire-and-forget by default: the call returns immediately and the child's complete report is delivered back to you automatically as a steer message when it settles. Set wait: true only when this turn must block on the report.",
+      "Delegate one task to a Pi Sigma child. The call always returns immediately — there is no blocking mode: the child's complete report is delivered back to you automatically as a steer message when it settles. Wanting the report in order to answer the user is not a reason to hold this turn; end the turn and the push wakes you.",
     promptSnippet: "Delegate a complete research or implementation task to a bounded Pi Sigma child",
     promptGuidelines: [
       "Choose the role explicitly: explorer for read-only local inspection, librarian for web research, fixer for authorized file changes.",
@@ -656,12 +656,12 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       "For fixer, pass an explicit workspaceRoot. A workspace that resolves to the home directory is rejected.",
       "Fixer children have a restricted `run` tool (npm test, repo probe/verify scripts, read-only git, herdr reads) — ask for raw command output in the brief, and treat any claim without pasted output as unverified.",
       "Child local reads are restricted to workspace and /tmp; additional paths require visible authorization.",
-      "After a fire-and-forget spawn, either end your turn or work on other independent tasks. The harness wakes you with the report: never write sleep/tail/polling loops, and never call subagent_status just to check progress.",
+      "A spawn never blocks, so it is always followed by either your own next independent step or the end of your turn. The harness wakes you with the report: never write sleep/tail/polling loops, and never call subagent_status just to check progress.",
       "Never invent, assume, or restate a child result before it has been delivered to you.",
       "Inside herdr, each child runs as a real pi session in its own tab; the user can watch or steer it there, and /live jumps to it.",
       "Never reissue an unchanged task to the same role after a rejection; change its scope, evidence, role, or permissions.",
       "An identical unreconciled terminal task is suppressed by default; set allowDuplicate only for an intentional clean rerun after an external failure is fixed.",
-      "Use subagent_status to inspect the Job Board, to read one terminal report, or to wait for several children at once (waitFor).",
+      "Use subagent_status to inspect the Job Board, to read one terminal report, or to harvest every report that is already due (collect). It never waits for anything.",
       "Use subagent_message for corrections to an active child instead of cancelling and redispatching it.",
       "Use subagent with resume only for a failed, cancelled, orphaned, or completed task whose preserved child session should continue; the same role must be passed.",
       "A resumed task keeps the model it was created with; when the failure was a provider or quota rejection, pass `model` together with resume to move the preserved session onto a working model.",
@@ -677,10 +677,11 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       workspaceRoot: Type.Optional(Type.String({ description: "Child local-read workspace; required for fixer and otherwise defaults to the parent cwd" })),
       authorizedPaths: Type.Optional(Type.Array(Type.String(), { description: "Additional local read roots, or fixer write roots, requiring visible authorization" })),
       allowDuplicate: Type.Optional(Type.Boolean({ description: "Explicitly bypass duplicate suppression for an intentional clean rerun" })),
-      wait: Type.Optional(Type.Boolean({ description: "Block this turn until the child settles and return its report inline. Default false: the report is delivered automatically." })),
       resume: Type.Optional(Type.String({ minLength: 1, description: "Task id or unambiguous prefix of a settled task to continue in its preserved child session (E6). `task` then becomes the new requirement for that child." })),
     }),
-    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+    // `signal` still matters (it aborts a resume attempt); `onUpdate` does not:
+    // dispatch returns immediately, so there is no progress to stream.
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const runtime = getRuntime(ctx);
       if (!runtime) {
         return {
@@ -760,18 +761,6 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
             },
           },
         );
-        if (params.wait) {
-          try {
-            const done = await continuing;
-            runtime.manager.reconcile(done.task.taskId);
-            return {
-              content: [{ type: "text", text: done.report }],
-              details: taskDetails(done.task, { resumed: true }),
-            };
-          } finally {
-            ctx.ui.setStatus("pi-sigma", undefined);
-          }
-        }
         pushTerminalResult(runtime, target.taskId);
         void continuing.catch((error: unknown) => {
           const message = error instanceof Error ? error.message : String(error);
@@ -788,7 +777,8 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
                 `Resuming ${target.role} task ${target.taskId} in its preserved session`
                 + `${target.childSessionPath ? ` (${target.childSessionPath})` : ""}. `
                 + `${resumeModel && resumeModel !== target.model ? `Its model override is applied: ${target.model ?? "<session default>"} -> ${resumeModel}. ` : ""}`
-                + `Its report will be delivered when it settles; do not poll for it.`,
+                + `Its report will be delivered when it settles; do not poll for it.`
+                + (removedFlag(params, "wait") ? `\n\n${REMOVED_WAIT_NOTICE}` : ""),
             },
           ],
           details: {
@@ -815,79 +805,8 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         allowedWriteRoots: spawnContext.authorizedWriteRoots,
       };
 
-      // Blocking mode: keep the historical semantics (report inline, abort
-      // cancels the child) for callers that genuinely need the answer in-turn.
-      if (params.wait) {
-        const waiting = runtime.manager.spawn(request, {
-          ...permissionOptions,
-          onUpdate: (task, update) => {
-            const activity = task.lastActivityAt
-              ? ` · active ${formatRelativeSeconds(task.lastActivityAt)}`
-              : "";
-            ctx.ui.setStatus("pi-sigma", `${task.status} · ${task.role} · ${update.phase}${activity} · /live`);
-            onUpdate?.({
-              content: [{ type: "text", text: `Pi Sigma ${task.role} ${task.status}: ${update.phase}` }],
-              details: taskDetails(task),
-            });
-          },
-        });
-        if (waiting.duplicateSuppressed) {
-          return {
-            content: [{ type: "text", text: waiting.task.finalReport ?? "" }],
-            details: taskDetails(waiting.task, { duplicateSuppressed: true }),
-          };
-        }
-        const taskId = waiting.task.taskId;
-        const abortHandler = () => {
-          void runtime.manager.cancel(taskId, "cancelled by parent tool");
-        };
-        const waitSignal = signal ?? new AbortController().signal;
-        if (waitSignal.aborted) abortHandler();
-        else waitSignal.addEventListener("abort", abortHandler, { once: true });
-        try {
-          const completed = await runtime.manager.awaitTerminal(taskId, waitSignal);
-          if (completed) {
-            runtime.manager.reconcile(completed.task.taskId);
-            const report = completed.report || completed.task.error || "(no report)";
-            const chainLine = spawnContext.modelPlan.tiers.length > 1
-              ? `tier 1/${spawnContext.modelPlan.tiers.length}; fallbacks: ${spawnContext.modelPlan.tiers.slice(1).map((tier) => tier.declared).join(" -> ")}`
-              : "";
-            const envelope = buildReportEnvelope({
-              kind: "result",
-              taskId: completed.task.taskId,
-              role: completed.task.role,
-              title: completed.task.taskTitle,
-              status: completed.task.status,
-              summary: summarizeLine(report.split(/\r?\n/).find((line) => line.trim())),
-              rawReport: report,
-              elapsedSeconds: attemptDurationSeconds(completed.task),
-              model: completed.task.model,
-              attemptNumber: completed.task.attemptNumber,
-              reviveCount: completed.task.reviveCount,
-              fallbackLines: [chainLine, spawnContext.modelNotice].filter((line): line is string => Boolean(line)),
-              error: completed.task.error,
-              transcriptPath: completed.task.childSessionPath,
-              reportPath: completed.task.reportPath,
-              actions: completed.task.status === "completed" ? [] : ["inspect with /live", "use subagent with resume when appropriate"],
-            });
-            return {
-              content: [{ type: "text", text: formatReportEnvelope(envelope) }],
-              details: taskDetails(completed.task),
-            };
-          }
-          // Still running (abort raced): fall back to push delivery.
-          pushTerminalResult(runtime, taskId);
-          return {
-            content: [{ type: "text", text: `Task ${taskId} is still running; its report will be delivered when it settles.` }],
-            details: { ...taskDetails(runtime.manager.get(taskId) ?? waiting.task), delivery: "push" },
-          };
-        } finally {
-          waitSignal.removeEventListener("abort", abortHandler);
-          ctx.ui.setStatus("pi-sigma", undefined);
-        }
-      }
-
-      // Default: fire-and-forget with automatic push delivery.
+      // The only dispatch path: fire-and-forget with automatic push delivery.
+      // There is deliberately no blocking mode — see TODO §4.2.
       const spawned = runtime.manager.spawn(request, permissionOptions);
       if (spawned.duplicateSuppressed) {
         return {
@@ -909,6 +828,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
               `Spawned ${params.role} child ${spawned.task.taskId} on model ${spawned.task.model ?? "<pi default>"}. `
               + `It runs in the background and its complete report will be delivered to you automatically `
               + `when it settles. Do not poll for it; either end your turn or do other independent work.`
+              + (removedFlag(params, "wait") ? `\n\n${REMOVED_WAIT_NOTICE}` : "")
               + (spawnContext.modelPlan.tiers.length > 1
                 ? ` Model chain: tier 1/${spawnContext.modelPlan.tiers.length}; fallbacks: ${spawnContext.modelPlan.tiers.slice(1).map((tier) => tier.declared).join(" -> ")}.`
                 : "")
@@ -924,22 +844,23 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
     name: "subagent_status",
     label: "Pi Sigma Status",
     description:
-      "Inspect Pi Sigma state without creating a child: the Job Board (no arguments), one task (taskId), a terminal report (includeReport), or a blocking wait for several children (waitFor). Waiting never cancels anything.",
-    promptSnippet: "Inspect the Job Board, read one report, or wait for several Pi Sigma children",
+      "Inspect Pi Sigma state without creating a child: the Job Board (no arguments), one task (taskId), a terminal report (includeReport), or a non-blocking harvest of every report that is already due (collect). Nothing in this tool ever waits for a child.",
+    promptSnippet: "Inspect the Job Board, read one report, or harvest the reports that are already due",
     promptGuidelines: [
       "Use subagent_status without taskId for the active, queued, and unreconciled Job Board.",
       "Use subagent_status with taskId for metadata only; add includeReport: true only when you intend to consume and reconcile that terminal report.",
-      "Use waitFor to block on several children at once: an id list, or an empty list to wait for every active task. A wait timeout returns an intermediate snapshot and leaves the children running.",
+      "Use collect to harvest every report that is already due in one call: an id list, or omit it for all of them. It returns immediately and never waits; tasks still running are listed rather than blocked on, and their reports are pushed to you when they settle.",
       "Reading a report through this tool consumes it, so the automatic push will not repeat it back to you.",
     ],
     executionMode: "parallel",
     parameters: Type.Object({
       taskId: Type.Optional(Type.String({ description: "Exact task id or an unambiguous id prefix; omit for the Job Board" })),
       includeReport: Type.Optional(Type.Boolean({ description: "Return the task report and mark a terminal task reconciled; requires taskId" })),
-      waitFor: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Block until these tasks settle; an empty array waits for every active task" })),
-      timeoutSeconds: Type.Optional(Type.Number({ minimum: 1, maximum: 86_400, description: "Wait limit for waitFor, default 1800 seconds" })),
+      collect: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Non-blocking harvest: return the reports of these tasks that are already terminal and list the ones still running. Omit or pass an empty array for every task whose report is due" })),
     }),
-    async execute(_toolCallId, params, signal, onUpdate, ctx) {
+    // No `signal` and no `onUpdate`: this tool cannot block, so there is
+    // nothing to cancel and nothing to stream progress for.
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       // Job Board reads are a frequent, natural cleanup opportunity. This only
       // queues work when the process-wide throttle has elapsed.
       requestDeadChildTabSweep();
@@ -950,72 +871,76 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
           details: { status: "failed", reason: "parent session is not persisted" },
         };
       }
-      // Blocking multi-task wait: the pull-side half of delivery, kept here so
-      // the tool surface stays at three entry points.
-      if (params.waitFor) {
+      // Non-blocking harvest: the pull-side half of delivery. It reads whatever
+      // is terminal *now* and names what is still running. There is no `await`
+      // here on purpose — a model-facing wait freezes the parent's turn, which
+      // is the one thing this surface must never do (TODO §4.2: the parent's
+      // turn is the only channel to the human, and ESC — the human's only
+      // remedy for a frozen turn — used to cancel the child outright).
+      const requestedIds = params.collect ?? legacyWaitFor(params);
+      if (requestedIds) {
         if (params.taskId) {
           return {
-            content: [{ type: "text", text: "Pi Sigma status request rejected: waitFor cannot be combined with taskId." }],
-            details: { status: "failed", reason: "waitFor and taskId are exclusive" },
+            content: [{ type: "text", text: "Pi Sigma status request rejected: collect cannot be combined with taskId." }],
+            details: { status: "failed", reason: "collect and taskId are exclusive" },
           };
         }
-        const targetIds = params.waitFor.length > 0
-          ? params.waitFor
-            .map((id) => runtime.manager.resolveTask(id)?.taskId)
-            .filter((id): id is string => Boolean(id))
-          : runtime.manager.board().active.map((task) => task.taskId);
-        suppressPush(targetIds);
-        // ⚠ This used to be `signal ?? new AbortController()` followed by
-        // `controller.signal`: when a caller passed a real AbortSignal the
-        // union had no `.signal`, so `collect()` received `undefined` and the
-        // wait could not be cancelled at all. tsc found it; the union is gone.
-        const controller = signal ?? new AbortController().signal;
+        const resolvedIds = requestedIds
+          .map((id) => runtime.manager.resolveTask(id)?.taskId)
+          .filter((id): id is string => Boolean(id));
+        if (requestedIds.length > 0 && resolvedIds.length === 0) {
+          return {
+            content: [{ type: "text", text: `Pi Sigma harvest matched no task for: ${requestedIds.join(", ")}. Call subagent_status without arguments for the Job Board.` }],
+            details: { status: "failed", reason: "no task matched" },
+          };
+        }
+        let result: HarvestResult;
         try {
-          ctx.ui.setStatus("pi-sigma", `waiting for ${targetIds.length || "all active"} Pi Sigma task(s) · /live`);
-          onUpdate?.({
-            content: [{ type: "text", text: `Pi Sigma: waiting for ${targetIds.length || "all active"} task(s) to settle` }],
-            details: { taskIds: targetIds },
-          });
-          const result = await runtime.manager.collect(targetIds, controller, {
-            timeoutSeconds: params.timeoutSeconds ?? 1800,
-          });
-          const parts = ["# Pi Sigma reports", ""];
-          if (result.items.length === 0) parts.push("No terminal tasks were collected.", "");
-          for (const item of result.items) {
-            parts.push(`## ${item.taskId} · ${item.status} · ${item.role} · ${item.title}`, "");
-            parts.push(formatReportEnvelope(buildReportEnvelope({
-              kind: "result",
-              taskId: item.taskId,
-              role: item.role,
-              title: item.title,
-              status: item.status,
-              summary: summarizeLine(item.report?.split(/\r?\n/).find((line) => line.trim())),
-              rawReport: item.report ?? "(no report artifact)",
-              fallbackLines: [],
-              error: item.error,
-              actions: item.status === "completed" ? [] : ["inspect with subagent_status", "inspect with /live"],
-            })), "");
-          }
-          if (result.unfinished.length > 0) {
-            parts.push("## Still running", "");
-            const reason = result.timedOut
-              ? `the wait timed out after ${params.timeoutSeconds ?? 1800}s`
-              : "the wait was interrupted";
-            parts.push(
-              `${reason}; task(s) ${result.unfinished.join(", ")} are still active and were NOT cancelled.`,
-              "",
-            );
-          }
-          return { content: [{ type: "text", text: parts.join("\n") }], details: result };
+          // `undefined` = every task still running, plus every terminal report
+          // the parent has not consumed yet. An empty array means the same.
+          result = runtime.manager.harvest(resolvedIds.length > 0 ? resolvedIds : undefined);
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           return {
-            content: [{ type: "text", text: `Pi Sigma wait failed: ${message}` }],
+            content: [{ type: "text", text: `Pi Sigma harvest failed: ${message}` }],
             details: { status: "failed", reason: message },
           };
-        } finally {
-          ctx.ui.setStatus("pi-sigma", undefined);
         }
+        // Suppress exactly what this call handed over. Suppressing the
+        // still-running ids as well — which the old blocking path did up front —
+        // made `pushTerminalResult` read their later report as already consumed
+        // and drop it in silence, so a timed-out wait lost that report for good.
+        // A child settling between the harvest and this line can now be
+        // delivered twice; duplication is cheap, loss is not.
+        suppressPush(result.items.map((item) => item.taskId));
+        const parts = ["# Pi Sigma reports", ""];
+        if (params.collect === undefined) {
+          parts.push("`waitFor` was renamed to `collect` and no longer blocks; this is an immediate snapshot.", "");
+        }
+        if (result.items.length === 0) parts.push("No terminal tasks were collected.", "");
+        for (const item of result.items) {
+          parts.push(`## ${item.taskId} · ${item.status} · ${item.role} · ${item.title}`, "");
+          parts.push(formatReportEnvelope(buildReportEnvelope({
+            kind: "result",
+            taskId: item.taskId,
+            role: item.role,
+            title: item.title,
+            status: item.status,
+            summary: summarizeLine(item.report?.split(/\r?\n/).find((line) => line.trim())),
+            rawReport: item.report ?? "(no report artifact)",
+            fallbackLines: [],
+            error: item.error,
+            actions: item.status === "completed" ? [] : ["inspect with subagent_status", "inspect with /live"],
+          })), "");
+        }
+        if (result.unfinished.length > 0) {
+          parts.push("## Still running", "");
+          parts.push(
+            `collect never waits, so task(s) ${result.unfinished.join(", ")} were not collected. They are still active and were NOT cancelled; each report is pushed to you automatically when it settles.`,
+            "",
+          );
+        }
+        return { content: [{ type: "text", text: parts.join("\n") }], details: result };
       }
       if (!params.taskId) {
         if (params.includeReport) {
@@ -1287,14 +1212,6 @@ async function showTasks(ctx: ExtensionCommandContext, manager: TaskManager | un
   if (task) ctx.ui.notify(formatTask(task, manager.reusable(task.taskId)), "info");
 }
 
-function formatRelativeSeconds(iso: string): string {
-  const at = Date.parse(iso);
-  if (!Number.isFinite(at)) return "?s ago";
-  const seconds = Math.max(0, Math.floor((Date.now() - at) / 1000));
-  if (seconds < 60) return `${seconds}s ago`;
-  return `${Math.floor(seconds / 60)}m ${seconds % 60}s ago`;
-}
-
 function formatTask(task: TaskRecord, reusable = false): string {
   return [
     `${task.status}: ${task.role} · ${task.taskTitle}${reusable ? " · REUSABLE" : ""}`,
@@ -1369,6 +1286,32 @@ function formatStatus(status: ReturnType<TaskManager["status"]>): string {
     "```",
   ].join("\n");
 }
+
+/**
+ * Removed-parameter detectors. pi does **not** validate tool arguments —
+ * `dist/core/tools/tool-definition-wrapper.js` hands `params` straight through
+ * to `execute` — so deleting a field from the schema only stops *advertising*
+ * it. A model with the old tool card in context, an older session, or stale
+ * docs can still send it. These two helpers are the only place allowed to look
+ * at a removed field, and they only report: nothing here may branch into a
+ * wait. Reading `params.wait` / `params.waitFor` directly is a typecheck error,
+ * and that is the real enforcement; `test/no-blocking-dispatch.test.ts` keeps
+ * this inventory honest.
+ */
+function removedFlag(params: object, name: string): boolean {
+  return (params as Record<string, unknown>)[name] !== undefined;
+}
+
+/** `waitFor` was renamed to `collect` and stopped blocking; the old spelling still means the same non-blocking read. */
+function legacyWaitFor(params: object): string[] | undefined {
+  const value = (params as Record<string, unknown>).waitFor;
+  if (!Array.isArray(value)) return undefined;
+  return value.filter((id): id is string => typeof id === "string" && id.length > 0);
+}
+
+/** One sentence, reused by both dispatch legs, so a stale `wait` is answered instead of silently ignored. */
+const REMOVED_WAIT_NOTICE =
+  "`wait` no longer exists: dispatch never blocks this turn. The report is pushed to you automatically when the child settles, so end your turn or do other independent work.";
 
 function taskDetails(task: TaskRecord, extra: Record<string, unknown> = {}): Record<string, unknown> {
   return {

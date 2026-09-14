@@ -277,7 +277,7 @@ export function buildReportEnvelope(input: Omit<ReportEnvelope, "version">): Rep
   return { version: 1, ...input };
 }
 
-/** Stable, compact text form shared by push, wait and status delivery. */
+/** Stable, compact text form shared by push, harvest and status delivery. */
 export function formatReportEnvelope(envelope: ReportEnvelope): string {
   const fields = [
     `version: ${envelope.version}`,

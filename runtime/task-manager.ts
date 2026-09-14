@@ -31,6 +31,7 @@ import type {
   CollectResult,
   FollowUpDelivery,
   FollowUpRecord,
+  HarvestResult,
   InterruptDelivery,
   ModelPlan,
   PendingRevive,
@@ -497,8 +498,9 @@ export class TaskManager {
     task.currentPhase = stalledPhaseText(idleSeconds, thresholdSeconds);
     task.updatedAt = new Date(now).toISOString();
     this.persist(task);
-    // The runner's own channel, so the widget status line and any `wait: true`
-    // caller see the stall without asking for it.
+    // The runner's own channel, so the widget status line and the Job Board see
+    // the stall without asking for it. (There is no `wait: true` caller any more:
+    // dispatch never blocks — TODO §4.2.)
     this.emitProgress(task, { phase: task.currentPhase }, this.taskOptions.get(task.taskId) ?? {});
     this.options.onActivityStalled?.(task, { idleSeconds, thresholdSeconds });
     return true;
@@ -930,6 +932,13 @@ export class TaskManager {
    * E4: wait for the given tasks (or all currently active tasks when
    * `taskIds` is omitted) to reach terminal states. Timeout or abort returns
    * an intermediate snapshot; tasks are never cancelled by collection.
+   *
+   * ⚠ Internal primitive with **no model-facing caller**: waiting here holds
+   * the parent's turn open, and a frozen parent turn is the one thing the
+   * dispatch surface must never do (TODO §4.2 — the parent's turn is the only
+   * channel to the human, and the human's only remedy, ESC, used to cancel the
+   * child and throw its work away). Tools call `harvest()` instead.
+   * `test/no-blocking-dispatch.test.ts` fails if a tool wires this back up.
    */
   async collect(taskIds: readonly string[] | undefined, signal: AbortSignal, options: { timeoutSeconds?: number } = {}): Promise<CollectResult> {
     const targets = taskIds && taskIds.length > 0
@@ -961,6 +970,55 @@ export class TaskManager {
     }
     const timedOut = unfinished.length > 0 && !signal.aborted;
     return { items, unfinished, board: this.board(), timedOut, aborted: signal.aborted };
+  }
+
+  /**
+   * Non-blocking harvest: read whatever is terminal *right now* and name what
+   * is still running. There is no `await` anywhere in this method, so it is
+   * structurally incapable of holding the parent's turn open — which is the
+   * whole point (TODO §4.2). It replaces the model-facing `waitFor` block.
+   *
+   * Two deliberate differences from `collect()`:
+   * 1. **Nothing is waited for**, so `unfinished` means "still running, report
+   *    will be pushed", never "the wait expired".
+   * 2. **Only what is actually returned is reconciled.** The old blocking path
+   *    suppressed the push for every requested id *up front*, so a child that
+   *    was still running when the wait timed out had its report swallowed
+   *    permanently (`pushTerminalResult` treats a suppressed id as already
+   *    consumed and stays silent). Callers must suppress exactly
+   *    `items[].taskId` — never `unfinished`.
+   *
+   * Default scope with no `taskIds`: every task that is still running, plus
+   * every terminal task the parent has not consumed yet (`reconciled !== true`),
+   * so a bare harvest is "hand me everything that is due".
+   */
+  harvest(taskIds?: readonly string[]): HarvestResult {
+    const targets = taskIds && taskIds.length > 0
+      ? taskIds.map((id) => this.resolveTask(id)).filter((task): task is TaskRecord => Boolean(task))
+      : this.list().filter((task) => !isTaskTerminal(task.status) || task.reconciled !== true);
+
+    const items: CollectItem[] = [];
+    const unfinished: string[] = [];
+    const seen = new Set<string>();
+    for (const task of targets) {
+      if (seen.has(task.taskId)) continue;
+      seen.add(task.taskId);
+      if (!isTaskTerminal(task.status)) {
+        unfinished.push(task.taskId);
+        continue;
+      }
+      const outcome = this.resultFor(task);
+      this.reconcile(task.taskId);
+      items.push({
+        taskId: outcome.task.taskId,
+        status: outcome.task.status,
+        role: outcome.task.role,
+        title: outcome.task.taskTitle,
+        report: outcome.report || undefined,
+        error: outcome.task.error,
+      });
+    }
+    return { items, unfinished, board: this.board() };
   }
 
   async revive(
