@@ -21,6 +21,7 @@ import { toolInFlightEnabled, toolInFlightMaxMs } from "./child/generation-bridg
 import { reportSuppressed, runGuarded } from "./timer-guard.ts";
 import type {
   AttemptRecord,
+  BlockedEpisodeRef,
   ChildFollowUpResult,
   ChildFollowUpSender,
   ChildInterruptSender,
@@ -163,6 +164,15 @@ interface TaskManagerOptions {
    */
   stalledTickMs?: number;
   /**
+   * H5: fired synchronously every time the task list changes, carrying the
+   * **authoritative** set of currently-active waiting episodes
+   * (`{taskId, blockedSince}`) — the identities a notifier may keep a budget
+   * or frozen rhythm for. Report-only: the manager does not know or care what
+   * the callback does. Wrapped in `runGuarded`, so a throwing callback can never
+   * escape `emitChange` into the update/persist path that produced the change.
+   */
+  onBlockedEpisodesChanged?: (episodes: readonly BlockedEpisodeRef[]) => void;
+  /**
    * F1: fired once per stall episode, after the marker and phase are persisted.
    * Report-only by contract — this stalled callback itself must not cancel,
    * interrupt or close anything. Parent interruption is a separate explicit action.
@@ -255,6 +265,9 @@ export class TaskManager {
     // record because its pid is alive, so there is no runner here to report
     // through) would otherwise never be watched unless new work were dispatched.
     if ([...this.records.values()].some((task) => isChildActive(task.status))) this.watchActivity();
+    // A reload/restore can begin with a persisted live wait on the record; give
+    // the notifier that authoritative set before its first `notifyWaiting`.
+    this.publishBlockedEpisodes();
     void this.pump();
   }
 
@@ -1169,6 +1182,10 @@ export class TaskManager {
     // Round two must not inherit round one's degradation, its phase, or the
     // idle gap between the two rounds (see `activityAnchorMs`).
     this.clearStalledMarker(task);
+    // A revived round must also not inherit a stale waiting marker: the old
+    // dialog died with the attempt that reported it, and reading it back would
+    // claim the revived child is waiting on a human before it has run at all.
+    this.clearBlockedMarker(task);
     task.phaseBeforeStall = undefined;
     task.error = undefined;
     task.pid = undefined;
@@ -1484,6 +1501,10 @@ export class TaskManager {
       // A new attempt starts a clean stall clock: no leftover marker, and no
       // phase from a previous round for a clear to restore.
       this.clearStalledMarker(task);
+      // Same rule for the waiting marker: the previous attempt's dialog is over
+      // (it died with the attempt, whether the runner saw `blockedCleared` or
+      // not), so the new attempt must not be born reading as blocked.
+      this.clearBlockedMarker(task);
       task.phaseBeforeStall = undefined;
       task.startedAt ??= new Date().toISOString();
       task.currentPhase = isRevive
@@ -1680,6 +1701,13 @@ export class TaskManager {
         attempt.securityWarnings = [...result.securityWarnings];
         task.securityWarnings = uniqueStrings([...(task.securityWarnings ?? []), ...result.securityWarnings]);
       }
+      // The attempt that observed any wait is over the moment its runner returns
+      // (child settled, whatever the verdict). A wait is an observation *by* that
+      // live child, so it dies here — otherwise it would linger through a
+      // retry backoff (`status: "retrying"` is still `isChildActive`) and
+      // re-report the dead dialog on the next supervision tick. Every branch
+      // below persists, so the cleared state is durable.
+      this.clearBlockedMarker(task);
 
       if (result.cancelled || signal.aborted || (task.status as string) === "cancelled") {
         attempt.status = "cancelled";
@@ -1874,12 +1902,38 @@ export class TaskManager {
     // A stall describes a *live* child. It must never outlive the attempt that
     // observed it, so settling a task also settles its marker.
     if (task.stalled && !isChildActive(task.status)) this.clearStalledMarker(task);
+    // Same invariant for the waiting marker, and for the same reason: a wait is
+    // an observation by a live child. Cancelled / completed / failed / orphaned
+    // records keep the residue no longer (the `revive` path would otherwise
+    // revive a task that reads as blocked before it does any work).
+    if (task.blockedSince !== undefined && !isChildActive(task.status)) this.clearBlockedMarker(task);
     this.options.store.upsert(task);
     this.emitChange();
   }
 
   private emitChange(): void {
+    // H5 lifecycle: publish the authoritative active wait set on every change
+    // (persist/terminal/cancel/removal all funnel through here), so the
+    // notifier's per-episode budget and frozen rhythm are released the moment a
+    // wait ends instead of by a FIFO cap. Published *before* `onChange` so a
+    // throwing UI hook can never leave the notifier's set stale.
+    this.publishBlockedEpisodes();
     this.options.onChange?.(this.list());
+  }
+
+  /**
+   * Hand the notifier the authoritative set of live waits. Guarded: a throwing
+   * bystander must never travel back into the path that only meant to record a
+   * change. Called from `emitChange` and once at construction, so a manager
+   * created over persisted records (reload/restore) initializes the notifier's
+   * active set before any notify can be judged against it.
+   */
+  private publishBlockedEpisodes(): void {
+    const active: BlockedEpisodeRef[] = [];
+    for (const task of this.records.values()) {
+      if (isBlocked(task) && task.blockedSince !== undefined) active.push({ taskId: task.taskId, blockedSince: task.blockedSince });
+    }
+    runGuarded("TaskManager blocked episodes sync", () => this.options.onBlockedEpisodesChanged?.(active));
   }
 
   private emitProgress(task: TaskRecord, update: ProgressUpdate, submitOptions: SubmitOptions): void {

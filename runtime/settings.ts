@@ -95,6 +95,25 @@ export interface DisplaySettings {
   cardLines: number;
 }
 
+/**
+ * Automatic handling of the child-path authorization dialog.
+ *
+ * Deliberately its **own** group rather than a corner of `notifications`: the
+ * notification knobs decide whether the parent is *told* about a child, while
+ * these decide whether a dialog that would otherwise wait forever is *answered*
+ * by configuration. Folding an auto-approval into the notification section
+ * would make the panel's "notification" heading read as the place to grant
+ * permissions.
+ */
+export interface AuthorizationSettings {
+  /** Master switch; `false` (shipped default) keeps the dialog purely human. */
+  enabled: boolean;
+  /** No-answer budget in ms, clamped to [1000, 86400000]; 0 is not a disable. */
+  timeoutMs: number;
+  /** What a real timeout does: `deny` (default) or `accept`. */
+  timeoutAction: "accept" | "deny";
+}
+
 export type SettingsLanguage = "zh" | "en";
 
 export interface PiSigmaSettings {
@@ -108,6 +127,7 @@ export interface PiSigmaSettings {
   notifications: NotificationSettings;
   librarian: LibrarianSettings;
   display: DisplaySettings;
+  authorization: AuthorizationSettings;
 }
 
 export const DEFAULT_SETTINGS: PiSigmaSettings = {
@@ -145,6 +165,11 @@ export const DEFAULT_SETTINGS: PiSigmaSettings = {
   },
   display: {
     cardLines: 1,
+  },
+  authorization: {
+    enabled: false,
+    timeoutMs: 30_000,
+    timeoutAction: "deny",
   },
 };
 
@@ -329,6 +354,14 @@ export function clampSettings(
     },
     display: {
       cardLines: numberAt(merged.display.cardLines, 1, 1, 20),
+    },
+    authorization: {
+      enabled: booleanAt(merged.authorization.enabled, false),
+      // 0 and negatives are clamped up to the minimum rather than folded into
+      // "off" — `enabled` is the only off switch, and a timeout must stay a
+      // positive duration so a timed dialog can never be unbounded.
+      timeoutMs: numberAt(merged.authorization.timeoutMs, 30_000, 1_000, 86_400_000),
+      timeoutAction: enumAt(merged.authorization.timeoutAction, ["accept", "deny"] as const, "deny"),
     },
   };
 }

@@ -115,6 +115,31 @@ export function blockedNotifyLimit(): number {
   return currentSettings().notifications.blockedNotifyLimit;
 }
 
+// ------------------------------------------------------------- authorization
+
+/**
+ * The answer policy for the child-path authorization dialog, snapped at the
+ * moment a dialog appears so a mid-dialog edit cannot change the verdict it is
+ * about to produce.
+ */
+export interface AuthorizationPolicy {
+  enabled: boolean;
+  timeoutMs: number;
+  timeoutAction: "accept" | "deny";
+}
+
+/**
+ * Snapshot of the automatic path-authorization policy.
+ *
+ * Returns a fresh object per call (like `reuseConfig`) because the caller
+ * captures it before awaiting a dialog; sharing the cached settings object
+ * would let a save mutate the policy underneath a pending timer.
+ */
+export function authorizationPolicy(): AuthorizationPolicy {
+  const { enabled, timeoutMs, timeoutAction } = currentSettings().authorization;
+  return { enabled, timeoutMs, timeoutAction };
+}
+
 // -------------------------------------------------------------- librarian
 
 export type WebProviderName = "exa" | "tavily" | "duckduckgo";

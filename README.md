@@ -235,6 +235,12 @@ pi 里只有扩展自己的对话框（`ctx.ui.select/confirm/input/editor/custo
    `blocked` 权限框；**批准权仍只在真人**。要放行必须你本人进 tab 操作；程序化 prompt 在这种时刻会被
    herdr 拒（`agent prompt` → `agent_blocked`），只能由真人在 tab 中确认。
 
+通知账本**随等待生命周期回收，不按数量淘汰**：每个 runtime（一个父会话）一个
+`BlockedWaitNotifier`，由该 manager 的权威活跃等待集合 `{taskId, blockedSince}` 同步。只要等待仍在
+（无论多少条，`limit: 0` 的静默等待也一样），它的预算与冻结节奏就保留；一旦结束（标签消失、取消、
+完成、失败、retry、revive）立即释放，账本回到 0，父会话之间互不影响。因此活跃等待永远不会被
+FIFO 挤出而重置预算（那会重复打扰已看过的真人），也不需要为旧容量测试保留降级路径。
+
 为什么不直接用 herdr 的 `blocked` 状态：实测释放它时 4 次有 3 次会插入一个 `done`。ESC 也属于
 `send-keys` 家族。runner 不依赖调用者身份，而是识别 transcript 的两种结构化中断证据：generation 写
 assistant `stopReason:"aborted"`；tool 写 `toolResult.details.status:"aborted"` + `aborted:true`。无论父侧工具
@@ -289,6 +295,11 @@ assistant `stopReason:"aborted"`；tool 写 `toolResult.details.status:"aborted"
   },
   "display": {
     "cardLines": 1               // 报告卡折叠行数，1-20
+  },
+  "authorization": {
+    "enabled": false,            // 路径授权弹窗自动处理；默认关闭，仍只由真人回答
+    "timeoutMs": 30000,          // 弹窗出现后的等待时长，1000-86400000 ms
+    "timeoutAction": "deny"       // 真正的超时动作：deny | accept
   }
 }
 ```
@@ -301,10 +312,43 @@ assistant `stopReason:"aborted"`；tool 写 `toolResult.details.status:"aborted"
 | `maxAttempts` / `defaultTimeoutSeconds` | 每次任务运行开始时快照（保证同任务的持久化文案分母一致） |
 | `reuseSessionsPerRole` / `reuseWindowMinutes` | 每个父会话的 manager 构造时 |
 | `blockedRepeatMs` / `blockedNotifyLimit` | 每段等待首次通知时锚定（中途改不重排已发节拍） |
+| `authorization.*` | 每个路径授权弹窗出现时快照（中途改不影响已弹出的那个弹窗） |
 | 其余 | 每次读取即时生效 |
 
 **写坏的字段不会让扩展崩溃**：加载时逐字段校验，非法值收敛到合法范围或回退默认值。
 文件缺失、JSON 损坏、`version` 不为 1 都会退回全部默认值。
+
+### 路径授权弹窗的自动处理（`authorization`）
+
+主会话在派发孩子时，若 `authorizedPaths` 指向孩子自动根之外的位置，会弹出
+`Authorize Pi Sigma child path?` 让真人放行。`authorization` 组只影响**这一个**弹窗：
+
+- `enabled`（默认 `false`）：关闭时行为与从前逐字相同——只由真人回答，无计时、无自动动作。
+- `timeoutMs`（默认 `30000`，范围 `1000..86400000`）：弹窗出现后等待多久；`0` **不是**关闭开关，
+  非法/过小值会上提到下限，真正的开关是 `enabled`。
+- `timeoutAction`（默认 `deny`）：**真正的超时**才按它决定——`deny` 拒绝、`accept` 放行并在父会话给出
+  可见提示。
+
+结算优先级（弹窗 promise 结算那一刻求值，越靠前越优先）：
+
+1. **取消永远赢**：调用方的 abort signal 已中止 → 拒绝（`aborted`），即使同一刻手动点了 `Yes`，
+   或超时本会 `accept`；被取消的回合绝不会被自动放行。
+2. **手动 `Yes`** → 放行（`manual`）。已结算的真人回答不会被迟到或同刻的超时翻转。
+3. **真超时** → 按 `timeoutAction` 决定（`timeout`）。`accept` 会在父会话给出可见提示。
+4. **手动 `No` / ESC** → 拒绝（`manual`）。
+
+定时器在弹窗结算的瞬间就被清除，所以迟到超时无法翻转已结算的回答；手动 `No` 也不会被
+`accept` 升级为放行。UI 异常（dialog 抛错、`notify` 抛错）一律当作拒绝（`error`），
+绝不会 reject 出 helper，也不会变成接受；无 UI 仍由更早的硬拒绝拦截。
+
+边界不变：`~`、**文件系统根 `/`**、系统 temp 顶层的硬拒绝发生在弹窗**之前**，`.git`、`~/miniconda3` 等永久禁令与
+path-policy 一律保留，`accept` 只作用于弹窗本身，不会放宽角色权限或绕过任何硬拒绝。面板在
+**监管** tab（而非通知 tab）提供这三个字段，避免与“通知”语义混淆。
+
+> 取消来源：调用链显式把子工具 `execute` 收到的运行 signal（pi 的 `agent.signal`，它会传给
+> `execute` 与 `ctx.signal` 同一个对象）穿过 `resolveSpawnContext`/`authorizeChildPaths`，并
+> 以 `ctx.signal` 作 fallback；回合 ESC、会话拆除（`AgentSession.dispose()` → `agent.abort()`）
+> 都会中止它。会话拆除还会由 pi 隐藏同一弹窗（`resetExtensionUI()`），两条路都指向拒绝。
 
 > 迁移提示：早期版本用 `PI_SIGMA_*` 环境变量配置。这些变量现在**被完全忽略**，
 > 请把它们的内容搬进 `pi-sigma.json`（面板里改一遍即可）。

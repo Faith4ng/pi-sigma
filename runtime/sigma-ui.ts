@@ -108,7 +108,7 @@ function ms(min: number, max: number, presets: readonly number[]): ControlSpec {
 }
 
 /**
- * The 27 user-facing settings, grouped as the panel renders them. Order inside
+ * The 30 user-facing settings, grouped as the panel renders them. Order inside
  * a group is the render order.
  */
 export const SIGMA_SETTING_FIELDS: readonly SigmaSettingField[] = [
@@ -237,6 +237,36 @@ export const SIGMA_SETTING_FIELDS: readonly SigmaSettingField[] = [
       en: "How long a child may emit done and still be observed before settling.",
     },
     control: ms(0, 600_000, [0, 15_000, 30_000, 60_000]),
+  },
+  {
+    key: "authorization.enabled",
+    group: "supervision",
+    label: { zh: "路径授权·自动处理", en: "Path authorization · auto-answer" },
+    description: {
+      zh: "开启后，未作答的「Authorize Pi Sigma child path?」弹窗将按下方超时策略自动回答；默认关闭，弹窗仍只由真人回答。仅影响该路径授权弹窗，普通问答与等待通知不变。",
+      en: "When on, an unanswered \u201cAuthorize Pi Sigma child path?\u201d dialog is auto-answered by the timeout policy below. Off by default, so the dialog stays human-only. Affects only that path dialog, never ordinary prompts or waiting notices.",
+    },
+    control: { type: "boolean" },
+  },
+  {
+    key: "authorization.timeoutMs",
+    group: "supervision",
+    label: { zh: "路径授权·超时(ms)", en: "Path authorization · timeout (ms)" },
+    description: {
+      zh: "弹窗出现后等待多久。仅在上方开关开启时生效；1000-86400000 ms，0 不是关闭（关闭靠开关）。",
+      en: "How long to wait once the dialog appears. Only used when the switch above is on; 1000-86400000 ms, 0 is not \u201coff\u201d (the switch is).",
+    },
+    control: ms(1_000, 86_400_000, [10_000, 30_000, 60_000, 300_000]),
+  },
+  {
+    key: "authorization.timeoutAction",
+    group: "supervision",
+    label: { zh: "路径授权·超时动作", en: "Path authorization · timeout action" },
+    description: {
+      zh: "真正超时后的动作：deny 拒绝（默认）/ accept 放行。手动拒绝与外部取消永不自动放行。",
+      en: "What a real timeout does: deny (default) or accept. A manual refusal or external cancel is never turned into an approval.",
+    },
+    control: { type: "enum", options: ["deny", "accept"] },
   },
   {
     key: "panes.finishedPaneTtlMs",

@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { installAutoName } from "./auto-name.ts";
 import { installSessionCompatibility, uninstallSessionCompatibility } from "./compatibility.ts";
-import { interruptPushEnabled, stalledPushEnabled, stalledPushLimit } from "./config.ts";
+import { interruptPushEnabled, stalledPushEnabled, stalledPushLimit, authorizationPolicy } from "./config.ts";
 import { loadSettings } from "./settings.ts";
 import { modelFallbackBudget, resolveModelPlan } from "./model-chain.ts";
 import { vetModelReference } from "./model-default.ts";
@@ -40,6 +40,7 @@ import {
   WorkspacePolicyError,
 } from "./path-policy.ts";
 import { openSessionPicker } from "./picker.ts";
+import { authorizePathDialog, authorizationPromptMessage } from "./path-authorization.ts";
 import { openLiveViewer } from "./live-viewer.ts";
 import {
   closeRetainedChildTabsForSessionShutdown,
@@ -249,13 +250,13 @@ function isChildUsableProvider(ctx: ExtensionContext, provider: string): { ok: b
   }
 }
 
-async function resolveSpawnContext(ctx: ExtensionContext, params: SpawnParams): Promise<SpawnContext> {
+async function resolveSpawnContext(ctx: ExtensionContext, params: SpawnParams, signal?: AbortSignal): Promise<SpawnContext> {
   const workspaceRoot = params.role === "fixer"
     ? resolveWorkspaceRoot(params.workspaceRoot, ctx.cwd)
     : params.workspaceRoot?.trim()
       ? resolveAccessRoot(params.workspaceRoot, ctx.cwd)
       : resolveDefaultAccessRoot(ctx.cwd);
-  const authorizedReadRoots = await authorizeChildPaths(ctx, workspaceRoot, params.authorizedPaths ?? [], params.role === "fixer" ? "read/write" : "read");
+  const authorizedReadRoots = await authorizeChildPaths(ctx, workspaceRoot, params.authorizedPaths ?? [], params.role === "fixer" ? "read/write" : "read", signal);
   const authorizedWriteRoots = params.role === "fixer"
     ? resolveAuthorizedRoots(ctx.cwd, workspaceRoot, params.authorizedPaths ?? [])
     : undefined;
@@ -403,26 +404,34 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
    * H5 (DESIGN-v2 §9): the same bystander shape for the *waiting* channel — one
    * desktop notice per due beat, budgeted per episode (immediate, then every
    * `notifications.blockedRepeatMs`, silent after `notifications.blockedNotifyLimit`).
-   * The rhythm lives in `BlockedWaitNotifier`, so this call site only has to
-   * hand it the fact; `Herdr` stays a per-attempt stateless facade and every
-   * failure is contained inside the notifier, never in the supervision tick.
+   * The rhythm (and its release) lives in `BlockedWaitNotifier`; this file only
+   * owns the herdr transport. Each runtime gets its own notifier inside
+   * `getRuntime`, synced to that manager's authoritative active set — see the
+   * `onBlockedEpisodesChanged` option there. `Herdr` stays a per-attempt
+   * stateless facade and every failure is contained inside the notifier, never
+   * in the supervision tick.
    */
-  const blockedNotifier = new BlockedWaitNotifier((title, body, sound) => {
-    new Herdr(detectContext()).notify(title, body, sound);
-  });
-
   const getRuntime = (ctx: ExtensionContext | ExtensionCommandContext): RuntimeEntry | undefined => {
     const parent = ctx.sessionManager.getSessionFile();
     if (!parent) return undefined;
     const key = resolve(parent);
     const existing = runtimes.get(key);
     if (existing) return existing;
+    // H5: one notifier per runtime (per parent session), so a session's waits
+    // can never borrow another session's budget and finishing one session's wait
+    // releases only its own ledger. Built *before* the manager: the manager's
+    // constructor publishes the authoritative active-episode set through
+    // `onBlockedEpisodesChanged` below, which must find a live notifier.
+    const blockedNotifier = new BlockedWaitNotifier((title, body, sound) => {
+      new Herdr(detectContext()).notify(title, body, sound);
+    });
     const manager = new TaskManager({
       parentSessionPath: key,
       parentCwd: ctx.cwd,
       sessionDir: ctx.sessionManager.getSessionDir(),
       store: new StateStore(ctx.cwd),
       runChild: runPaneChild,
+      onBlockedEpisodesChanged: (episodes) => blockedNotifier.retainEpisodes(episodes),
       // P1 (stalled liveness gate): a stall is a report about a *live* child.
       // A child we can prove is already gone must not raise a ghost marker —
       // the runner's own exit detection / wall-clock path terminalizes it.
@@ -701,7 +710,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
 
       let spawnContext: SpawnContext;
       try {
-        spawnContext = await resolveSpawnContext(ctx, params);
+        spawnContext = await resolveSpawnContext(ctx, params, signal);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         return {
@@ -1150,6 +1159,7 @@ async function authorizeChildPaths(
   workspaceRoot: string,
   requestedPaths: readonly string[],
   accessKind: "read" | "read/write",
+  signal?: AbortSignal,
 ): Promise<string[]> {
   // `/tmp` remains an automatic read root for compatibility, but it is no
   // longer an automatic write root. A fixer's transient files belong in its
@@ -1173,11 +1183,32 @@ async function authorizeChildPaths(
       );
     }
     if (!ctx.hasUI) throw new WorkspacePolicyError(`visible authorization is required for child ${accessKind} path: ${raw}`);
-    const granted = await ctx.ui.confirm(
-      "Authorize Pi Sigma child path?",
-      `The child wants ${accessKind} access to:\n${target}\nThis path is outside its automatic ${accessKind === "read/write" ? "write workspace" : "read workspace and /tmp"} roots.`,
-    );
-    if (!granted) throw new WorkspacePolicyError(`authorization denied for child ${accessKind} path: ${raw}`);
+    // Snapshot the policy at the start of this dialog: a settings save while it
+    // is open must not change the verdict it is about to produce. Manual "No"
+    // and ESC always deny; only a real timeout may apply `timeoutAction`, and
+    // an external abort (turn ESC, teardown) always denies.
+    const policy = authorizationPolicy();
+    const baseMessage = `The child wants ${accessKind} access to:\n${target}\nThis path is outside its automatic ${accessKind === "read/write" ? "write workspace" : "read workspace and /tmp"} roots.`;
+    const decision = await authorizePathDialog({
+      title: "Authorize Pi Sigma child path?",
+      message: authorizationPromptMessage(baseMessage, policy),
+      policy,
+      // The tool's own run signal is the authoritative cancellation source at
+      // this call site (`agent-loop` hands it to `execute`); `ctx.signal` is the
+      // same `agent.signal` and is only a fallback so an explicit `undefined`
+      // never silently drops the cancel protection. Both live in pi's real
+      // `ExtensionContext`/tool `execute` signatures.
+      signal: signal ?? ctx.signal,
+      subject: `${accessKind} ${target}`,
+      notify: (message, level) => ctx.ui.notify(message, level),
+      confirm: (title, message, options) => ctx.ui.confirm(title, message, options),
+    });
+    if (!decision.granted) {
+      const reason = decision.via === "timeout"
+        ? `child ${accessKind} path authorization timed out after ${policy.timeoutMs}ms with timeoutAction=${policy.timeoutAction}: ${raw}`
+        : `authorization denied for child ${accessKind} path: ${raw}`;
+      throw new WorkspacePolicyError(reason);
+    }
   }
   return resolveAuthorizedReadRoots(ctx.cwd, workspaceRoot, requestedPaths);
 }

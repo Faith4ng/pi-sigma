@@ -151,7 +151,7 @@ test("every catalog field declares a distinct key and a known group", (context) 
   useAgentDir(context);
   const keys = SIGMA_SETTING_FIELDS.map((field) => field.key);
   assert.equal(new Set(keys).size, keys.length, "duplicate setting key");
-  assert.equal(SIGMA_SETTING_FIELDS.length, 27);
+  assert.equal(SIGMA_SETTING_FIELDS.length, 30);
   for (const field of SIGMA_SETTING_FIELDS) {
     assert.ok((SIGMA_GROUPS as readonly string[]).includes(field.group), `unknown group ${field.group}`);
     // Every string is bilingual: a missing side would render as `undefined`.
@@ -214,6 +214,44 @@ test("formatFieldValue renders units, toggles, and inherit states", (context) =>
   // The same row follows the panel language.
   assert.equal(formatFieldValue(byKey.get("roles.explorer.model")!, settings, "en"), "(inherit)");
   assert.equal(formatFieldValue(byKey.get("language")!, settings, "en"), "中文");
+});
+
+test("the authorization group lives on the Supervision tab with a safe default", (context) => {
+  useAgentDir(context);
+  const byKey = new Map(SIGMA_SETTING_FIELDS.map((field) => [field.key, field]));
+  for (const key of ["authorization.enabled", "authorization.timeoutMs", "authorization.timeoutAction"]) {
+    const field = byKey.get(key);
+    assert.ok(field, `${key} must be in the settings catalog`);
+    assert.equal(field!.group, "supervision", `${key} belongs on the supervision tab, not notifications`);
+    assert.notEqual(readPath(DEFAULT_SETTINGS, key), undefined, `${key} must have a default`);
+  }
+  // Shipped defaults: off, 30s, deny.
+  assert.deepEqual(DEFAULT_SETTINGS.authorization, { enabled: false, timeoutMs: 30_000, timeoutAction: "deny" });
+  assert.equal(formatFieldValue(byKey.get("authorization.enabled")!, defaultSettings()), "off");
+  assert.equal(formatFieldValue(byKey.get("authorization.timeoutMs")!, defaultSettings()), "30000 ms (30s)");
+  assert.equal(formatFieldValue(byKey.get("authorization.timeoutAction")!, defaultSettings()), "deny");
+});
+
+test("editing the authorization rows through the panel clamps and persists", (context) => {
+  useAgentDir(context);
+  const byKey = new Map(SIGMA_SETTING_FIELDS.map((field) => [field.key, field]));
+  const base = defaultSettings();
+
+  const enabled = applyEditedValue(base, byKey.get("authorization.enabled")!, "true")!;
+  assert.equal(enabled.authorization.enabled, true);
+
+  // A timeout below the floor clamps up to 1000ms; 0 is not a disable.
+  const tooSmall = applyEditedValue(base, byKey.get("authorization.timeoutMs")!, "0")!;
+  assert.equal(tooSmall.authorization.timeoutMs, 1_000);
+  const tooBig = applyEditedValue(base, byKey.get("authorization.timeoutMs")!, "999999999")!;
+  assert.equal(tooBig.authorization.timeoutMs, 86_400_000);
+
+  const accepted = applyEditedValue(base, byKey.get("authorization.timeoutAction")!, "accept")!;
+  assert.equal(accepted.authorization.timeoutAction, "accept");
+
+  const stored = applyEditedValue(base, byKey.get("authorization.timeoutMs")!, "45000")!;
+  assert.equal(saveSettings(stored, settingsPath()), true);
+  assert.deepEqual(loadSettings().settings.authorization, { enabled: false, timeoutMs: 45_000, timeoutAction: "deny" });
 });
 
 test("the panel language defaults to Chinese and is itself a setting", (context) => {

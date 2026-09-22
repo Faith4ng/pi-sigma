@@ -21,6 +21,7 @@ import {
   blockedRepeatMs,
 } from "./blocked-policy.ts";
 import { reportSuppressed } from "./timer-guard.ts";
+import type { BlockedEpisodeRef } from "./types.ts";
 
 /** Suppression branches that strand a report/observation in another session. */
 export type SuppressedPushKind = "terminal" | "stalled" | "interrupt";
@@ -117,8 +118,10 @@ export interface BlockedWaitNotice {
   waitingSeconds?: number;
 }
 
-/** Episode keys tracked before the map is trimmed (insertion order). */
-const MAX_TRACKED_BLOCKED_EPISODES = 256;
+/** The ledger key for one waiting episode: `(taskId, blockedSince)` as a string. */
+function blockedEpisodeKey(taskId: string, blockedSince: number): string {
+  return `${taskId}\u0000${blockedSince}`;
+}
 
 export function blockedWaitTitle(notice: BlockedWaitNotice): string {
   return `⏸ Pi Sigma ${notice.role} ${notice.taskId.slice(0, 8)}: 等待真人回答`;
@@ -154,6 +157,16 @@ export interface BlockedWaitNotifierOptions {
  * notify callback can never turn a wait into a notification storm, and it can
  * never throw back into the supervision tick that only meant to report. Call it
  * as often as you like — `blockedNoticeSchedule` decides.
+ *
+ * **Lifecycle, not capacity.** The ledgers below (`spent`, `episodeRhythm`) are
+ * kept only for the episodes the owning `TaskManager` reports as *currently
+ * active* via `retainEpisodes`. An episode's budget and frozen rhythm are
+ * released the moment the wait ends — a label clear, a cancel, a completed or
+ * failed attempt, a retry, a revive — instead of being evicted by a FIFO cap.
+ * This is what keeps an active wait's budget from being reset (which would
+ * re-notify a human who already saw it) and keeps the zero-budget case from
+ * leaking one silent row per wait forever. There is deliberately **no**
+ * count-based eviction: 256 simultaneous live waits must all be retained.
  */
 export class BlockedWaitNotifier {
   /** episode key → notices already spent on it. */
@@ -167,6 +180,13 @@ export class BlockedWaitNotifier {
    * values captured when this episode opened, not the current ones.
    */
   private readonly episodeRhythm = new Map<string, { repeatMs: number; limit: number }>();
+  /**
+   * The authoritative identity of every wait that is still up, as published by
+   * the owning manager. A `notifyWaiting` for anything outside this set is a
+   * late callback for an episode that has already ended and is dropped (never
+   * notified, never re-tracked).
+   */
+  private activeEpisodes = new Set<string>();
   private readonly now: () => number;
 
   constructor(notify: NotifyFn, options: BlockedWaitNotifierOptions = {}) {
@@ -180,16 +200,66 @@ export class BlockedWaitNotifier {
 
   /** How many notices this exact episode has already spent (test/diagnostic seam). */
   sentCount(taskId: string, blockedSince: number): number {
-    return this.spent.get(`${taskId}\u0000${blockedSince}`) ?? 0;
+    return this.spent.get(blockedEpisodeKey(taskId, blockedSince)) ?? 0;
   }
 
   /**
-   * Fire one notice if and only if the episode's rhythm is due. Returns true
-   * when a notify attempt was made (and therefore accounted for).
+   * How many waiting episodes this notifier is currently remembering — the
+   * larger of the budget ledger and the frozen-rhythm ledger. A row is created
+   * on an episode's first *valid* `notifyWaiting` call (the frozen-rhythm
+   * ledger), so this counts the still-active episodes that have been synced
+   * *and* notified at least once; an active episode that has not yet had its
+   * first notify, and one whose wait has ended and been released by
+   * `retainEpisodes`, are both uncounted. A diagnostic seam rather than a bound
+   * assertion now that count-based eviction is gone (same posture as
+   * `sentCount`).
+   */
+  trackedEpisodeCount(): number {
+    return Math.max(this.spent.size, this.episodeRhythm.size);
+  }
+
+  /**
+   * Reconcile the ledgers with the manager's authoritative active set: keep
+   * `(taskId, blockedSince)` rows for every episode in `active`, drop every row
+   * for an episode that is no longer there. Idempotent, and it deliberately
+   * does **not** pre-create `episodeRhythm` rows: a wait's settings are captured
+   * on its first *valid* notice, not at sync time.
+   *
+   * This is the only place rows are released. Because the manager publishes the
+   * active set through `emitChange` (persist/terminal/cancel/removal) *before*
+   * any notify callback runs, a late notification for an ended episode is
+   * impossible: the episode is removed from `activeEpisodes` first and rejected
+   * below.
+   */
+  retainEpisodes(active: readonly BlockedEpisodeRef[]): void {
+    const next = new Set<string>();
+    for (const episode of active) next.add(blockedEpisodeKey(episode.taskId, episode.blockedSince));
+    this.activeEpisodes = next;
+    for (const key of [...this.spent.keys()]) {
+      if (!next.has(key)) this.spent.delete(key);
+    }
+    for (const key of [...this.episodeRhythm.keys()]) {
+      if (!next.has(key)) this.episodeRhythm.delete(key);
+    }
+  }
+
+  /**
+   * Fire one notice if and only if the episode is still active and its rhythm is
+   * due. Returns true when a notify attempt was made (and therefore accounted
+   * for).
    */
   notifyWaiting(notice: BlockedWaitNotice): boolean {
-    const key = `${notice.taskId}\u0000${notice.blockedSince}`;
-    // Freeze the rhythm on the episode's first beat; reuse it for later beats.
+    const key = blockedEpisodeKey(notice.taskId, notice.blockedSince);
+    // Late callback for a wait that already ended: the authoritative set is the
+    // gate. Drop it *before* freezing a rhythm or spending anything, so an
+    // ended episode can neither be re-notified nor resurrected in the ledgers.
+    if (!this.activeEpisodes.has(key)) return false;
+    // Freeze the rhythm on the episode's first valid notice; reuse it for later
+    // beats. Every active episode — including a zero-budget one — gets its row
+    // here so a settings edit mid-episode can never reshuffle a wait that
+    // already exists (the freeze contract). The row is released by
+    // `retainEpisodes` the moment the wait ends: that is the leak fix, not a
+    // count-based trim.
     let rhythm = this.episodeRhythm.get(key);
     if (!rhythm) {
       rhythm = {
@@ -197,6 +267,13 @@ export class BlockedWaitNotifier {
         limit: this.limit ?? blockedNotifyLimit(),
       };
       this.episodeRhythm.set(key, rhythm);
+    }
+    if (rhythm.limit <= 0) {
+      // "The wait stays on the board and is never reported on the desktop". No
+      // beat is ever sent, so no `spent` row is written; the frozen rhythm row
+      // lives exactly as long as the wait is active and is released by
+      // `retainEpisodes` when it ends.
+      return false;
     }
     const schedule = blockedNoticeSchedule({
       // A caller that passes an explicit `now` wins: it is the same clock the
@@ -211,28 +288,11 @@ export class BlockedWaitNotifier {
     if (!schedule.fire) return false;
     // Accounted for first: even a notify that throws has spent this slot.
     this.spent.set(key, schedule.count + 1);
-    this.trim();
     try {
       this.notify(blockedWaitTitle(notice), blockedWaitBody(notice), "request");
     } catch (error) {
       reportSuppressed(`blocked-wait desktop notice (${notice.taskId.slice(0, 8)})`, error);
     }
     return true;
-  }
-
-  /**
-   * Episodes are keyed by (taskId, blockedSince) and are never revisited once
-   * their budget is spent, so a very long-lived parent could accumulate them.
-   * Map iteration order is insertion order, so dropping from the front removes
-   * the oldest episodes — the ones whose tasks have long since settled.
-   */
-  private trim(): void {
-    while (this.spent.size > MAX_TRACKED_BLOCKED_EPISODES) {
-      const oldest = this.spent.keys().next();
-      if (oldest.done) return;
-      this.spent.delete(oldest.value);
-      // Keep the anchored rhythm bounded alongside the budget bookkeeping.
-      this.episodeRhythm.delete(oldest.value);
-    }
   }
 }

@@ -512,6 +512,18 @@ export interface BlockedSignal {
   since: number;
 }
 
+/**
+ * One live waiting episode, as published by its owning `TaskManager`: the
+ * authoritative identity `(taskId, blockedSince)` of a wait that is still up.
+ * `BlockedWaitNotifier` retains its per-episode ledgers only for these
+ * identities, so a spent budget or a frozen rhythm is released the moment the
+ * wait ends rather than by evicting the oldest rows.
+ */
+export interface BlockedEpisodeRef {
+  taskId: string;
+  blockedSince: number;
+}
+
 export interface ChildRunOptions {
   role: SigmaRole;
   prompt: string;
