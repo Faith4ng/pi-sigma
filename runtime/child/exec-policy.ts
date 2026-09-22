@@ -190,22 +190,34 @@ function checkNpm(args: readonly string[]): ExecDecision {
   if (args.length === 0) return deny("npm needs a subcommand (test|run <script>)", "npm");
   if (hasFlag(args.slice(0, 1))) return deny("npm global flags are not allowed", "npm");
   const [verb, ...rest] = args;
+  // `--ignore-scripts` is injected between `npm` and the subcommand so npm never
+  // runs `pre*`/`post*` lifecycle hooks. npm interprets those hook strings with
+  // a *shell*, so without this a permitted `npm test` was also an arbitrary
+  // shell execution of whatever `pretest` names. Measured on npm 11.8.0:
+  // `npm test` triggers `pretest`, and `npm run verify` triggers `preverify`.
+  // Position verified: `npm --ignore-scripts test -- --grep foo` skips `pretest`
+  // while the `test` body still runs, and `-- <args>` pass-through is unaffected.
+  // RESIDUAL RISK: this only removes the *hook* channel. `node <workspace
+  // script>` (see checkNode) still runs with the full OS-user authority and is
+  // bounded by neither the read nor the write roots; the `run` tool is not a
+  // sandbox (TODO.md §2.3/§3.1).
+  const prefix = ["npm", "--ignore-scripts"];
   if (verb === "test") {
     // `npm test -- <args>` is fine; a bare extra script path is not.
     if (rest.length > 0 && rest[0] !== "--") return deny("npm test accepts only `-- <args>`", "npm");
-    return allow(["npm", "test", ...rest]);
+    return allow([...prefix, "test", ...rest]);
   }
   if (verb === "run") {
     // Any script name declared in package.json is fine: the manifest lives in
     // the workspace a fixer may already edit, so running its scripts adds no
-    // authority (P1 widening; `npm run` does not trigger lifecycle hooks).
+    // authority — once the lifecycle-hook channel is closed above.
     // Still no flags in the script-name position — `npm run --flag` would be
     // ambiguous npm parsing, and a missing name is a shape error, not a run.
     const script = rest[0];
     if (!script) return deny("npm run needs a script name from package.json", "npm");
     if (script.startsWith("-")) return deny(`npm run expects a script name, not "${script}"`, "npm");
     if (rest.length > 1 && rest[1] !== "--") return deny("npm run accepts only `-- <args>`", "npm");
-    return allow(["npm", "run", script, ...rest.slice(1)]);
+    return allow([...prefix, "run", script, ...rest.slice(1)]);
   }
   return deny(`npm subcommand "${verb}" is not allowed (test|run only)`, "npm");
 }

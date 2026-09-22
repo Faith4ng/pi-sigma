@@ -83,7 +83,7 @@ npm test                    # typecheck + 全部单测，不调模型
   而 `Ctrl+D` 后的确认态只认 `Enter` / `Esc`，其他键一律不响应。
 - 面板底栏那两行提示是这套键位的**运行时镜像**（`render()` 里的 muted 行），两边不一致时以实现为准。
 
-`resume` 有上限（3 次），且**沿用原任务的权限根**；`model` 可覆盖，用于"原 provider 挂了/配额耗尽"时换模型继续。
+`resume` 有上限（3 次），且**沿用原任务的权限根**：resume **不需要传 `workspaceRoot`**（传了会被忽略，返回文案会明说），也不弹授权框、不重新解析 workspace——它继续用被保留任务的 workspace 与原权限根。`model` 可覆盖，用于"原 provider 挂了/配额耗尽"时换模型继续。
 
 完成后的 child tab 默认保留 5 分钟（`panes.finishedPaneTtlMs` 设 0 表示报告落地即关）。宿主正常退出并发出
 `session_shutdown(reason: "quit")` 时会立即回收本进程已进入保留期的 tab；异常退出留下的孤儿会在扩展
@@ -123,6 +123,12 @@ home**；那属于单独的 sandbox 设计，而不是 `HOME` 隔离能提供的
 确需额外环境变量的仓库可在 parent 设置 `PI_SIGMA_RUN_ENV_ALLOW='["NAME"]'`。变量必须确实存在，JSON
 必须是 string array；名称命中 `KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|COOKIE|AUTH` 时一律拒绝，不能用此
 入口转交 credentials。
+
+`npm` 的子命令放行时是**强制注入** `--ignore-scripts` 后的 argv（位置在 `npm` 之后、子命令之前）：npm 会用
+shell 解释 package.json 里的 `pre*`/`post*` 生命周期钩子，所以裸 `npm test` / `npm run <script>` 实际是一次
+任意 shell 执行（npm 11.8.0 实测：`npm test` 触发 `pretest`，`npm run verify` 触发 `preverify`）。注入后
+钩子被跳过而脚本主体照常运行，`-- <args>` 透传不受影响。**残余风险**：`node <workspace 内脚本>` 仍以完整
+OS 用户权限运行，不受 read/write roots 约束（见 TODO §2.3/§3.1）。
 
 `run` 会把 `HERDR_SOCKET_PATH` 转发给它自己启动的 `herdr` 命令（**只给 herdr**，`npm`/`node` 拿不到）：herdr 客户端按这个变量找
 socket，而沙箱 HOME 会让它去 `<scratch>/run-home/.config/herdr/herdr.sock` 找，于是所有 herdr 读数都报

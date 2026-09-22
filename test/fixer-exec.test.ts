@@ -89,9 +89,9 @@ const deny = (command: string[]): string => {
 };
 
 test("verification verbs the fixer actually needs are allowed", () => {
-  assert.deepEqual([...allow("npm", "test")], ["npm", "test"]);
-  assert.deepEqual([...allow("npm", "run", "probe:pane")], ["npm", "run", "probe:pane"]);
-  assert.deepEqual([...allow("npm", "test", "--", "--grep", "pane")], ["npm", "test", "--", "--grep", "pane"]);
+  assert.deepEqual([...allow("npm", "test")], ["npm", "--ignore-scripts", "test"]);
+  assert.deepEqual([...allow("npm", "run", "probe:pane")], ["npm", "--ignore-scripts", "run", "probe:pane"]);
+  assert.deepEqual([...allow("npm", "test", "--", "--grep", "pane")], ["npm", "--ignore-scripts", "test", "--", "--grep", "pane"]);
   assert.deepEqual([...allow("node", "scripts/verify-pane-manager.ts")], ["node", "scripts/verify-pane-manager.ts"]);
   assert.deepEqual([...allow("git", "status", "--short")], ["git", "status", "--short"]);
   assert.deepEqual([...allow("git", "diff", "--stat")], ["git", "diff", "--stat"]);
@@ -102,7 +102,10 @@ test("verification verbs the fixer actually needs are allowed", () => {
   // bypass the parent closed by routing its own calls through `closeTabViaCli()`).
   assert.match(deny(["herdr", "tab", "close", "wA:t9"]), /herdr tab "close" is not allowed/);
   // P1 widening (2026-09): workspace-defined scripts and pure-read queries.
-  assert.deepEqual([...allow("npm", "run", "build")], ["npm", "run", "build"]);
+  // Every npm allow now carries `--ignore-scripts` between `npm` and the
+  // subcommand (2026-09 lifecycle-hook tightening): npm runs `pre*`/`post*`
+  // hooks through a shell, so the raw form was arbitrary shell execution.
+  assert.deepEqual([...allow("npm", "run", "build")], ["npm", "--ignore-scripts", "run", "build"]);
   assert.deepEqual([...allow("node", "src/gen.ts")], ["node", "src/gen.ts"]);
   assert.deepEqual([...allow("git", "diff", "--check")], ["git", "diff", "--check"]);
   assert.deepEqual([...allow("git", "diff", "--cached", "--stat")], ["git", "diff", "--cached", "--stat"]);

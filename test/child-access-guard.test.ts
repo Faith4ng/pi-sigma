@@ -8,14 +8,22 @@
  * sub-agents — had no regression cover at all.
  */
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { tempDir, test } from "./temp-dir.ts";
 import {
   assertPathAllowed,
+  assertWriteAllowed,
+  automaticAgentReadRoots,
+  automaticReadRoots,
+  automaticWriteRoots,
   canonicalExistingAncestor,
+  isWithin,
+  resolveAccessRoot,
+  resolveAuthorizedReadRoots,
   resolveAuthorizedRoots,
+  resolveDefaultAccessRoot,
   resolveWorkspaceRoot,
   safeTempRoot,
   WRITE_DENY_ROOTS,
@@ -566,6 +574,102 @@ test("malformed PI_SIGMA_WRITE_DENY_ROOTS throws WorkspacePolicyError", () => {
   } finally {
     if (previous === undefined) delete process.env.PI_SIGMA_WRITE_DENY_ROOTS;
     else process.env.PI_SIGMA_WRITE_DENY_ROOTS = previous;
+    cleanup(f);
+  }
+});
+
+// ────────────────────────────── filesystem-root rejection & auto read roots ──
+
+/** Every rejection must name the offending path and the `filesystem root` phrase. */
+const isFilesystemRootReject = (pathFragment: string) => (error: Error): boolean =>
+  error.name === "WorkspacePolicyError"
+  && /filesystem root/.test(error.message)
+  && error.message.includes(pathFragment);
+
+test("the filesystem root is refused as a workspace / access / default root", () => {
+  // `/` exists and is a directory, and is never `$HOME`, so it used to reach the
+  // dispatcher as `workspaceRoot="/"`. All three entry points must refuse it.
+  assert.throws(() => resolveWorkspaceRoot("/", "/"), isFilesystemRootReject("/"));
+  assert.throws(() => resolveAccessRoot("/", process.cwd()), isFilesystemRootReject("/"));
+  assert.throws(() => resolveDefaultAccessRoot("/"), isFilesystemRootReject("/"));
+});
+
+test("an explicitly authorized filesystem root is refused for read and write", () => {
+  const f = createFixture();
+  try {
+    assert.throws(() => resolveAuthorizedRoots(f.workspace, f.workspace, ["/"]), isFilesystemRootReject("/"));
+    assert.throws(() => resolveAuthorizedReadRoots(f.workspace, f.workspace, ["/"]), isFilesystemRootReject("/"));
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("an env-delivered filesystem root in PI_SIGMA_ALLOWED_READ_ROOTS is refused", () => {
+  // `readRootsFromEnv` runs at guard registration; a `/` root there would open
+  // the whole tree to a child even though the tool allowlist passed.
+  const saved = { ...process.env };
+  try {
+    process.env.PI_SIGMA_ALLOWED_READ_ROOTS = JSON.stringify(["/"]);
+    delete process.env.PI_SIGMA_ALLOWED_WRITE_ROOTS;
+    delete process.env.PI_SIGMA_BLOCKED_READ_ROOTS;
+    delete process.env.PI_SIGMA_SCRATCH_ROOT;
+    assert.throws(
+      () => registerAccessGuard({ on: () => {} } as never),
+      isFilesystemRootReject("/"),
+    );
+  } finally {
+    for (const key of Object.keys(process.env)) {
+      if (!(key in saved)) delete process.env[key];
+    }
+    Object.assign(process.env, saved);
+  }
+});
+
+test("automaticReadRoots includes the existing agent read roots and never $HOME itself", () => {
+  const f = createFixture();
+  try {
+    const roots = automaticReadRoots(f.workspace);
+    assert.ok(roots.includes(f.workspace), "the workspace itself stays an automatic read root");
+    assert.ok(roots.includes(safeTempRoot()), "the temp root stays an automatic read root");
+
+    const agentRoots = automaticAgentReadRoots();
+    for (const root of agentRoots) {
+      assert.ok(roots.includes(root), `automaticReadRoots must contain the agent read root ${root}`);
+      assert.ok(existsSync(root), `${root} was returned as an automatic agent read root but does not exist`);
+    }
+    // The bare home directory must never become an automatic read root.
+    assert.equal(roots.includes(canonicalExistingAncestor(homedir())), false);
+    // Exactly workspace + temp + existing agent roots; no stray widening.
+    assert.deepEqual(roots, [f.workspace, safeTempRoot(), ...agentRoots]);
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("the agent auto-read roots are never auto-write roots, and writes there stay blocked", () => {
+  const f = createFixture();
+  try {
+    const agentRoots = automaticAgentReadRoots();
+    const writeRoots = automaticWriteRoots(f.workspace);
+    for (const root of agentRoots) {
+      assert.equal(writeRoots.includes(root), false, `${root} must not be an automatic write root`);
+      assert.equal(writeRoots.some((candidate) => isWithin(candidate, root)), false, `${root} must not sit under an automatic write root`);
+    }
+
+    // With at least one agent root present, the write side really denies it.
+    const existing = agentRoots.find((root) => existsSync(root));
+    if (existing) {
+      const target = statSync(existing).isDirectory() ? join(existing, "nested", "note.txt") : existing;
+      assert.throws(
+        () => assertWriteAllowed(target, writeRoots),
+        (error: Error) => error.name === "WorkspacePolicyError" && /write blocked outside authorized roots/.test(error.message),
+      );
+    } else {
+      // Vacuous only on a machine with no agent config at all; the loop above
+      // still pins that nothing was silently promoted to a write root.
+      assert.deepEqual(agentRoots, []);
+    }
+  } finally {
     cleanup(f);
   }
 });

@@ -1,7 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { closeSync, lstatSync, openSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { ROLE_TOOLS } from "../types.ts";
 import { assertPathAllowed, canonicalExistingAncestor, isWithin, safeTempRoot, WorkspacePolicyError } from "../path-policy.ts";
 
@@ -447,6 +447,11 @@ function readRootsFromEnv(name: string): string[] {
       throw new WorkspacePolicyError(`${name} contains an unresolvable path: ${item} (${error instanceof Error ? error.message : String(error)})`);
     }
     if (root === home) throw new WorkspacePolicyError(`${name} cannot grant access to the home directory`);
+    // Same filesystem-root guard as path-policy: `/` exists and is a directory,
+    // so without this an env-delivered root would silently open the whole tree.
+    if (parse(root).root === root) {
+      throw new WorkspacePolicyError(`${name} cannot grant access to the filesystem root: ${item}`);
+    }
     if (!roots.includes(root)) roots.push(root);
   }
   return roots;

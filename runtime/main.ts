@@ -660,7 +660,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       "Choose the role explicitly: explorer for read-only local inspection, librarian for web research, fixer for authorized file changes.",
       "The child returns a complete report. Do not ask for a short summary when delegation is needed.",
       "Pi Sigma permits only one child level and at most three active children; additional tasks wait in a queue.",
-      "For fixer, pass an explicit workspaceRoot. A workspace that resolves to the home directory is rejected.",
+      "For fixer, pass an explicit workspaceRoot. A workspace that resolves to the home directory or the filesystem root is rejected. On resume, do not pass workspaceRoot: the task keeps its original workspace, and any value passed is ignored.",
       "Fixer children have a restricted `run` tool (npm test, repo probe/verify scripts, read-only git, herdr reads) — ask for raw command output in the brief, and treat any claim without pasted output as unverified.",
       "Child local reads are restricted to workspace and /tmp; additional paths require visible authorization.",
       "A spawn never blocks, so it is always followed by either your own next independent step or the end of your turn. The harness wakes you with the report: never write sleep/tail/polling loops, and never call subagent_status just to check progress.",
@@ -681,7 +681,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       title: Type.Optional(Type.String({ description: "Deterministic display title; otherwise derived from task" })),
       timeoutSeconds: Type.Optional(Type.Number({ description: "Child wall-clock timeout, default 1800 seconds — the only timeout backstop" })),
       model: Type.Optional(Type.String({ description: "Optional provider/model[:thinking] or model id override, forwarded verbatim. Applies to a fresh spawn (otherwise the role profile's provider/id[:thinking] pin is used, and the parent session model only when no pin is configured or a pin cannot be honoured) and to resume (defaults to the model the task was created with): on resume it replaces the model pinned on the retained task, so a session killed by a dead provider or exhausted quota can be carried on a working model." })),
-      workspaceRoot: Type.Optional(Type.String({ description: "Child local-read workspace; required for fixer and otherwise defaults to the parent cwd" })),
+      workspaceRoot: Type.Optional(Type.String({ description: "Child read/write root. Fixer must pass this explicitly (a value that resolves to `$HOME` or the filesystem root `/` is rejected). Other roles default to the parent cwd. Not applicable on resume: the preserved task keeps its original workspace, and a value passed with `resume` is ignored (reported in the result)." })),
       authorizedPaths: Type.Optional(Type.Array(Type.String(), { description: "Additional local read roots, or fixer write roots, requiring visible authorization" })),
       allowDuplicate: Type.Optional(Type.Boolean({ description: "Explicitly bypass duplicate suppression for an intentional clean rerun" })),
       resume: Type.Optional(Type.String({ minLength: 1, description: "Task id or unambiguous prefix of a settled task to continue in its preserved child session (E6). `task` then becomes the new requirement for that child." })),
@@ -708,19 +708,15 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         };
       }
 
-      let spawnContext: SpawnContext;
-      try {
-        spawnContext = await resolveSpawnContext(ctx, params, signal);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        return {
-          content: [{ type: "text", text: `Pi Sigma child request rejected: ${message}` }],
-          details: { status: "cancelled", reason: message },
-        };
-      }
-
       // Resume: continue a settled task in its preserved child session. Same
       // push discipline as a fresh spawn, so a resume never holds the turn open.
+      //
+      // Resolved *before* `resolveSpawnContext` on purpose: a resume keeps the
+      // preserved task's original workspace and permission roots, so it must not
+      // demand a workspaceRoot, must not raise the child-path authorization
+      // dialog, and must not run the $HOME/filesystem-root rejection against a
+      // value it never uses. (Before this move `spawnContext` was computed ahead
+      // of this branch and consumed only by the fresh-spawn leg below.)
       if (params.resume) {
         const target = runtime.manager.resolveTask(params.resume);
         if (!target) {
@@ -785,6 +781,9 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
                 + `${target.childSessionPath ? ` (${target.childSessionPath})` : ""}. `
                 + `${resumeModel && resumeModel !== target.model ? `Its model override is applied: ${target.model ?? "<session default>"} -> ${resumeModel}. ` : ""}`
                 + `Its report will be delivered when it settles; do not poll for it.`
+                + (params.workspaceRoot?.trim()
+                  ? `\n\nworkspaceRoot is ignored on resume: task ${target.taskId} keeps its original workspace ${target.workspaceRoot ?? "<unrecorded>"}; dispatch a new task to change it.`
+                  : "")
                 + (removedFlag(params, "wait") ? `\n\n${REMOVED_WAIT_NOTICE}` : ""),
             },
           ],
@@ -793,6 +792,21 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
             delivery: "push",
             resumed: true,
           },
+        };
+      }
+
+      // Fresh-spawn leg only: resolve the workspace, permission roots, and model
+      // plan. `resolveSpawnContext` is deliberately still called here (its exact
+      // call shape is pinned by source-inventory tests); the resume leg above
+      // returned before reaching it.
+      let spawnContext: SpawnContext;
+      try {
+        spawnContext = await resolveSpawnContext(ctx, params, signal);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return {
+          content: [{ type: "text", text: `Pi Sigma child request rejected: ${message}` }],
+          details: { status: "cancelled", reason: message },
         };
       }
 

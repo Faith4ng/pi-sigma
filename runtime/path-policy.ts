@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, mkdirSync, realpathSync as nativeRealpath, rmSync, statSync, type Stats } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 
 export const SIGMA_SCRATCH_TTL_MS = 60 * 60 * 1000;
 export const WRITE_DENY_ROOTS = [canonicalExistingAncestor(join(homedir(), "miniconda3"))] as const;
@@ -87,6 +87,25 @@ export function assertDirectory(pathValue: string, label: string): string {
   return resolved;
 }
 
+/**
+ * Refuse the filesystem root as a child access root.
+ *
+ * `/` passes `assertDirectory` (it exists and is a directory) and is never
+ * equal to `$HOME`, so without this the dispatcher could be handed
+ * `workspaceRoot="/"`. The test is `parse(p).root === p` rather than
+ * `p === "/"` so it also holds for the root of any other drive/volume, not
+ * just the POSIX spelling.
+ *
+ * Pure rejection: no access is granted or widened here.
+ */
+function assertNotFilesystemRoot(resolved: string, requested: string, label: string): void {
+  if (parse(resolved).root === resolved) {
+    throw new WorkspacePolicyError(
+      `${label} resolves to the filesystem root (${resolved}); Pi Sigma refuses to grant child access to the filesystem root: ${requested}`,
+    );
+  }
+}
+
 export function resolveWorkspaceRoot(workspaceRoot: string | undefined, cwd: string): string {
   if (!workspaceRoot?.trim()) {
     throw new WorkspacePolicyError("fixer requires an explicit workspaceRoot; it will not infer $HOME as a workspace");
@@ -98,6 +117,7 @@ export function resolveWorkspaceRoot(workspaceRoot: string | undefined, cwd: str
 /** Resolve an explicitly supplied child access/workspace root. */
 export function resolveAccessRoot(root: string, cwd: string, label = "workspaceRoot"): string {
   const resolved = assertDirectory(isAbsolute(root) ? root : resolve(cwd, root), label);
+  assertNotFilesystemRoot(resolved, root, label);
   const home = canonicalPath(homedir());
   if (resolved === home) {
     throw new WorkspacePolicyError(`${label} resolves to ~; Pi Sigma refuses to grant child access to the home directory`);
@@ -109,6 +129,7 @@ export function resolveAccessRoot(root: string, cwd: string, label = "workspaceR
 /** Use the current project directory as the default child access root. */
 export function resolveDefaultAccessRoot(cwd: string): string {
   const resolved = assertDirectory(cwd, "current working directory");
+  assertNotFilesystemRoot(resolved, cwd, "current working directory");
   const home = canonicalPath(homedir());
   if (resolved === home) {
     throw new WorkspacePolicyError("current working directory resolves to ~; pass an explicit project workspaceRoot");
@@ -116,8 +137,43 @@ export function resolveDefaultAccessRoot(cwd: string): string {
   return resolved;
 }
 
+/**
+ * Pi Sigma's own agent configuration under `$HOME`, opened for *reads* without
+ * a per-dispatch authorization dialog.
+ *
+ * These are the exact paths the parent session already treats as first-class
+ * inputs (`AGENTS.md` guidance, role profiles, skills, prompt templates). A
+ * child reading them is not a widening of what a child may see — it removes a
+ * modal prompt that only ever had one sane answer, on every dispatch.
+ *
+ * Deliberately absent: `sessions`, `auth.json*`, `settings.json`,
+ * `models.json`, `run-history.jsonl`, `usage-cache.json`, `trust.json`,
+ * `.npmrc`, `npm`, and bare `$HOME`. Only entries that actually exist are
+ * returned (a missing optional root is skipped silently, never fatal), so this
+ * is safe on a machine that has none of them and on a fresh install check.
+ */
+export function automaticAgentReadRoots(): string[] {
+  const home = homedir();
+  const roots: string[] = [];
+  const agentsFile = join(home, ".pi", "agent", "AGENTS.md");
+  if (existsSync(agentsFile)) roots.push(agentsFile);
+  for (const directory of [
+    join(home, ".pi", "agent", "skills"),
+    join(home, ".pi", "agent", "agents"),
+    join(home, ".pi", "agent", "prompts"),
+    join(home, ".agents", "skills"),
+  ]) {
+    try {
+      if (existsSync(directory) && statSync(directory).isDirectory()) roots.push(directory);
+    } catch {
+      // An unreadable optional root is skipped exactly like a missing one.
+    }
+  }
+  return roots;
+}
+
 export function automaticReadRoots(workspaceRoot: string): string[] {
-  return [workspaceRoot, safeTempRoot()];
+  return [workspaceRoot, safeTempRoot(), ...automaticAgentReadRoots()];
 }
 
 export function taskScratchRoot(taskId: string): string {
@@ -184,6 +240,9 @@ function resolveAdditionalRoots(
     const canonical = canonicalExistingAncestor(resolved);
     if (canonical === home) {
       throw new WorkspacePolicyError(`${action} directly to ~ is forbidden, even when explicitly authorized: ${raw}`);
+    }
+    if (parse(canonical).root === canonical) {
+      throw new WorkspacePolicyError(`${action} the filesystem root is forbidden, even when explicitly authorized: ${raw}`);
     }
     if (action === "writing" && canonical === safeTempRoot()) {
       throw new WorkspacePolicyError(

@@ -51,9 +51,7 @@
    （`dist/core/extensions/runner.js`）→ 永远只能归 `sigma:prompt`。
 
 ### 2.3 已知边界（不是待修，但也别当成"已加固"）
-1. **fixer 的 `run` = 本用户的全部权限**：`npm run <任意 script>` 本身就是一次 shell（`pretest` 会跑、npm 用 shell 解释脚本串），
-   `node <自造脚本>` 能删写根外的路径。所以 workspace 自带的测试脚本对 `miniconda3` 不是只读、对 `auth.json`/`.ssh` 不是禁读、
-   `rm` 对它不是禁命令。要变成内核级约束只能靠 §3.1。
+1. **fixer 的 `run` = 本用户的全部权限**：`node <自造脚本>` 以完整 OS 用户权限运行，删写根外的路径、读 `auth.json`/`.ssh` 都不受 read/write roots 约束（`npm`/`git`/`herdr` 走 argv 白名单，其中 `npm` 已注入 `--ignore-scripts` 关掉 `pre*`/`post*` 生命周期钩子——hook 串由 shell 解释，这是 2026-09 收紧的一处）。
 2. **`run` 只挡 `~`/HOME 形态的读取**，挡不住绝对路径指向真实 home（`cat /home/oyxl/.pi/agent/auth.json` 仍可读）——同样等 §3.1。
 3. **fixer 不得只吃不可信文本执行任务**：外部 issue/PR/网页正文不能作为任务的唯一输入；要碰就先拆成"先审后改"，或等沙箱。
    理由就是第 1 条：它的执行面等于我的执行面。
@@ -168,7 +166,7 @@
    `~/Tools/scripts/idle-run <idle> <max> -- cmd`，**两个参数都要显式传**（脚本里 `MAX` 省略即 0 = 无墙钟上限），命令必须自带进度输出。
 2. **超过 5 分钟的构建/编译交给用户**（输出确切命令 + 验收标准）；秒级到几分钟的验收自己跑。
 3. 命令被 timeout 杀掉后，**不许**用 `setsid`/`nohup`/`&` 甩到后台再轮询。
-4. 派子代理必须显式给 `workspaceRoot`（`resume` 同样要传）；`timeoutSeconds` **不用传**，`clampTimeout` 缺省 1800s 就是护栏（见 §3.4①）。派发只有 push 一种交付，`wait` 已不存在（§4.2）；要一次拿多份报告用 `subagent_status` 的 `collect`——纯读、不等，还在跑的只会列出来。
+4. 派子代理**新建**任务必须显式给 `workspaceRoot`（`resume` **不需要**传，传了会被忽略并在返回文案里说明，因为 resume 沿用原任务的 workspace 与权限根）；`timeoutSeconds` **不用传**，`clampTimeout` 缺省 1800s 就是护栏（见 §3.4①）。派发只有 push 一种交付，`wait` 已不存在（§4.2）；要一次拿多份报告用 `subagent_status` 的 `collect`——纯读、不等，还在跑的只会列出来。
 5. 本地 `rm` 禁止（只输出命令）；`/home/oyxl/miniconda3` 只读；网页正文用 `websearch`/`agent-browser`，不用 curl。
 6. 上面这些只约束"模型手里的工具"——fixer 的 `run` 内脚本拿的是本用户全部权限（见 §2.4）。
 
