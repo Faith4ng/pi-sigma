@@ -77,7 +77,7 @@ export { looksLikeProviderQuotaError };
  * `npm run probe:pane` (~40-60s of one command). 180s sits above all of them
  * with margin, and far below the 1800s default wall clock (the spawn path has
  * no schema maximum) — which is the failure this marker exists to surface
- * early. Override with `PI_SIGMA_STALLED_MS`.
+ * early. Override with `supervision.stalledMs`.
  *
  * Fixer gets its own longer budget below: a fixer's legitimate quiet period
  * also covers one long `run` verification and multi-file edit silences, and
@@ -90,7 +90,7 @@ export const DEFAULT_STALLED_THRESHOLD_MS = 180_000;
  * F1 role budget for fixer: see the note above the 3m constant. A fixer task
  * must be quiet for 5m before it is reported stalled — still far below the
  * 1800s default wall clock, so the early-warning property survives.
- * Override with `PI_SIGMA_STALLED_MS_FIXER`.
+ * Override with `supervision.stalledMsFixer`.
  */
 export const DEFAULT_FIXER_STALLED_THRESHOLD_MS = 300_000;
 
@@ -108,10 +108,10 @@ export function stalledThresholdMs(env: NodeJS.ProcessEnv = process.env): number
 
 /**
  * The no-activity budget for one role. Fixer defaults to 5m
- * (`PI_SIGMA_STALLED_MS_FIXER`, independent of the global env — a global
+ * (`supervision.stalledMsFixer`, independent of the global env — a global
  * override must not silently shrink a budget tuned for fixer's longer
  * legitimate silences); every other role keeps the global 3m
- * (`PI_SIGMA_STALLED_MS`).
+ * (`supervision.stalledMs`).
  */
 export function stalledThresholdMsFor(role: SigmaRole, env: NodeJS.ProcessEnv = process.env): number {
   return configStalledThresholdMsFor(role);
@@ -1738,7 +1738,7 @@ export class TaskManager {
       //  6. still inside the attempt budget — `runAttempt < maxRunAttempts`;
       //  7. the next tier's model was never tried by this task (defense in
       //     depth: plan construction already dedups, C3);
-      //  8. `PI_SIGMA_MODEL_FALLBACKS` is deliberately NOT re-read here:
+      //  8. `limits.modelFallbacks` is deliberately NOT re-read here:
       //     dispatch already capped `plan.tiers` against the env, so the plan
       //     length is the authoritative depth at runtime;
       //  9. not aborted — `!signal.aborted`.

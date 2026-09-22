@@ -6,9 +6,10 @@ import { resolve } from "node:path";
 import { installAutoName } from "./auto-name.ts";
 import { installSessionCompatibility, uninstallSessionCompatibility } from "./compatibility.ts";
 import { interruptPushEnabled, stalledPushEnabled, stalledPushLimit } from "./config.ts";
+import { loadSettings } from "./settings.ts";
 import { modelFallbackBudget, resolveModelPlan } from "./model-chain.ts";
 import { vetModelReference } from "./model-default.ts";
-import { loadRoleConfig, resolveRolePin } from "./role-config.ts";
+import { resolveRolePin } from "./role-override.ts";
 import { loadRoleProfile, profileFallbackNotice } from "./role-profile.ts";
 import { registerRoleSettingsCommand } from "./role-settings.ts";
 import {
@@ -264,10 +265,12 @@ async function resolveSpawnContext(ctx: ExtensionContext, params: SpawnParams): 
   // The model has to be decided before the task record is built, and neither
   // source is cached, so an edit plus the next spawn is enough to apply it.
   const profile = loadRoleProfile(params.role);
-  const roleConfig = loadRoleConfig();
+  // The role overrides live in the settings document; read it through the same
+  // loader the panel uses, so there is one validator for one file.
+  const roleConfig = loadSettings();
   const rolePin = resolveRolePin({
     profilePin: profile.model,
-    override: roleConfig.config.roles[params.role],
+    override: roleConfig.settings.roles[params.role],
     vet: (ref) => vetModelReference(ref, (provider, modelId) => isModelAvailable(ctx, provider, modelId)),
     parent: parentModel,
   });
@@ -288,7 +291,7 @@ async function resolveSpawnContext(ctx: ExtensionContext, params: SpawnParams): 
   const model = plan.tiers[0]?.model;
   // Every independent degradation is surfaced, in order: applicable config
   // warnings, a dropped override, chain tiers the plan read and then dropped,
-  // a profile file it never saw, and an invalid PI_SIGMA_MODEL_FALLBACKS value.
+  // a profile file it never saw, and a fallback budget the file clamped.
   // The plan only reports tiers it dropped; a profile it never saw looks to it
   // exactly like a role that declares no fallbacks, so it is reported here.
   const notices = [
@@ -399,7 +402,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
   /**
    * H5 (DESIGN-v2 §9): the same bystander shape for the *waiting* channel — one
    * desktop notice per due beat, budgeted per episode (immediate, then every
-   * `PI_SIGMA_BLOCKED_REPEAT_MS`, silent after `PI_SIGMA_BLOCKED_NOTIFY_LIMIT`).
+   * `notifications.blockedRepeatMs`, silent after `notifications.blockedNotifyLimit`).
    * The rhythm lives in `BlockedWaitNotifier`, so this call site only has to
    * hand it the fact; `Herdr` stays a per-attempt stateless facade and every
    * failure is contained inside the notifier, never in the supervision tick.
@@ -532,7 +535,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
    * F1 (DESIGN-v2 §15): how many times one task's silence has already been
    * pushed into the parent session. A stall is a heuristic, so it gets a small
    * budget rather than a repeating turn; the marker itself stays on the record
-   * and the Job Board for the whole episode. `PI_SIGMA_STALLED_PUSH=0` turns the
+   * and the Job Board for the whole episode. `notifications.stalledPush=0` turns the
    * wake-up off entirely and leaves the observation as pure board state.
    */
   const stalledPushes = new Map<string, number>();

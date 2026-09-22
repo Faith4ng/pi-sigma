@@ -9,16 +9,14 @@
  * failing, and an atomic `saveSettings()`.
  *
  * Backward compatibility: the document is a superset of the previous
- * `{ version: 1, roles }` role-config file. `loadRoleConfig()` reads
- * `version` and `roles` only and ignores unknown top-level keys, so an old
- * reader keeps working against the expanded file and no migration step is
- * required — opening `/pi-sigma` and saving simply materializes the new
- * groups next to `roles`.
+ * `{ version: 1, roles }` role-override file. Loaders read `version` and `roles`
+ * and ignore unknown top-level keys, so an old reader keeps working against the
+ * expanded file and no migration step is required — opening `/pi-sigma` and
+ * saving simply materializes the new groups next to `roles`.
  *
- * The numeric defaults here are product defaults and intentionally written as
- * literals with a source pointer each. The runtime constants they mirror are
- * still the live values during the transition; later phases invert that
- * dependency so these become the single source of truth.
+ * The defaults here are the single source of truth: every numeric literal is a
+ * product default, written out with a pointer to the constant it was chosen
+ * from so an intentional divergence stays visible instead of silent.
  */
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -229,6 +227,7 @@ function normalizeRoles(
       const split = typeof model === "string" ? splitThinkingSuffix(model) : undefined;
       if (typeof model !== "string" || !splitModelRef(split?.base) || split?.thinking) {
         warnings.push({
+          role,
           message: `${path} model for role "${role}" must be a suffix-free, fully qualified "provider/model" reference; ignoring that model override.`,
         });
       } else {
@@ -239,6 +238,7 @@ function normalizeRoles(
       const thinking = value.thinking;
       if (typeof thinking !== "string" || !(THINKING_EFFORT_LEVELS as readonly string[]).includes(thinking)) {
         warnings.push({
+          role,
           message: `${path} thinking for role "${role}" must be one of ${THINKING_EFFORT_LEVELS.join(", ")}; ignoring that thinking override.`,
         });
       } else {

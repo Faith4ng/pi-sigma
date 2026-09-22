@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { TestContext } from "node:test";
 import {
   DEFAULT_SETTINGS,
   applyRoleOverride,
   clampSettings,
   defaultSettings,
+  invalidateSettingsCache,
   loadSettings,
   saveSettings,
   settingsPath,
@@ -78,7 +79,7 @@ test("a full document round-trips through save and load", (context) => {
   assert.deepEqual(loaded.warnings, []);
 });
 
-test("the expanded file stays readable by the legacy role-config reader", (context) => {
+test("the expanded file stays readable by a reader that only knows version and roles", (context) => {
   const dir = useAgentDir(context);
   const settings = defaultSettings();
   settings.roles.explorer = { model: "alpha/model-a", thinking: "high" };
@@ -309,3 +310,55 @@ async function openInteractiveWithoutClosing(): Promise<SettingsComponent> {
   assert.ok(component);
   return component;
 }
+
+test("role overrides are validated field by field, with valid siblings surviving", (context) => {
+  useAgentDir(context);
+  const path = settingsPath();
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify({
+    version: 1,
+    roles: {
+      wizard: { model: "a/b" },
+      explorer: { model: "bare-id", thinking: "high" },
+      librarian: { model: "acme/catalogue", thinking: "extreme" },
+    },
+  }), "utf8");
+  invalidateSettingsCache();
+
+  const loaded = loadSettings();
+  // The unknown role and both bad fields are dropped; the legal siblings stay.
+  assert.deepEqual(loaded.settings.roles, {
+    explorer: { thinking: "high" },
+    librarian: { model: "acme/catalogue" },
+  });
+  const messages = loaded.warnings.map((warning) => warning.message).join("\n");
+  assert.match(messages, /unknown role "wizard"/);
+  assert.match(messages, /fully qualified/);
+  assert.match(messages, /off, minimal, low, medium, high, xhigh, max/);
+  assert.equal(loaded.warnings[0]!.role, undefined);
+  assert.equal(loaded.warnings[1]!.role, "explorer");
+  assert.equal(loaded.warnings[2]!.role, "librarian");
+});
+
+test("a non-object roles value warns instead of throwing", (context) => {
+  useAgentDir(context);
+  const path = settingsPath();
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify({ version: 1, roles: [] }), "utf8");
+  invalidateSettingsCache();
+  const loaded = loadSettings();
+  assert.deepEqual(loaded.settings.roles, {}, "array roles degrade to no overrides");
+});
+
+test("saving is an atomic, owner-only write that leaves no temporary behind", (context) => {
+  useAgentDir(context);
+  const path = settingsPath();
+  assert.equal(existsSync(path), false, "loading must not create the file");
+  assert.equal(saveSettings(loadSettings().settings), true);
+  assert.equal(statSync(path).mode & 0o777, 0o600);
+  assert.deepEqual(
+    readdirSync(dirname(path)).filter((name) => name.endsWith(".tmp")),
+    [],
+    "the temporary file must be renamed away, not left visible",
+  );
+});

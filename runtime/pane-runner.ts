@@ -208,7 +208,7 @@ export function paneLivenessEvidence(
 // nothing in the flow needs them that long — the transcript and the report file
 // outlive the tab. Orphans are swept at extension registration and on throttled
 // Job Board reads, while spawn keeps a once-per-parent fallback. Override with
-// PI_SIGMA_TAB_TTL_MS (0 closes finished tabs immediately after the report).
+// panes.finishedPaneTtlMs (0 closes finished tabs immediately after the report).
 /**
  * Finished-tab retention, resolved per call from settings then env then default.
  *
@@ -246,7 +246,7 @@ export function childClaimTtlMs(timeoutSeconds: number, ttlMs: number = finished
 export const DEFAULT_DONE_GRACE_MS = 30_000;
 
 /**
- * Parse `PI_SIGMA_DONE_GRACE_MS`. `0` is a legal value — it restores the old
+ * Parse `supervision.doneGraceMs`. `0` is a legal value — it restores the old
  * behaviour exactly (a `done` without a report is terminal on the spot). Junk,
  * negatives and NaN fall back to the default rather than propagating, so a typo
  * can never produce an infinite or a `NaN` window (same shape as

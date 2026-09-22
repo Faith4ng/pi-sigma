@@ -1,7 +1,7 @@
 /**
  * Model fallback chain — Step 1 scope (invariants: `TODO.md` §4.2; design doc
  * deleted, recovery command in that file's §6): `resolveModelPlan`, the
- * `classifyProviderFailure` classifier and the `PI_SIGMA_MODEL_FALLBACKS`
+ * `classifyProviderFailure` classifier and the `limits.modelFallbacks`
  * budget. Step 1 never advances `plan.index`; the runtime advance is Step 2.
  *
  * The transport fixture is the real-machine capture from design appendix A
@@ -223,8 +223,8 @@ test("maxFallbacks 0 drops every declared fallback but keeps the parent safety n
     isAvailable,
   });
   assert.deepEqual(result.plan.tiers, [{ model: PARENT, source: "parent", declared: PARENT }]);
-  assert.match(result.notice ?? "", /PI_SIGMA_MODEL_FALLBACKS=0 dropped role profile fallback "opencode-go\/deepseek-v4-flash"/);
-  assert.match(result.notice ?? "", /PI_SIGMA_MODEL_FALLBACKS=0 dropped role profile fallback "opencode-go\/omen-alpha"/);
+  assert.match(result.notice ?? "", /dropped role profile fallback "opencode-go\/deepseek-v4-flash": the limits\.modelFallbacks budget \(0\)/);
+  assert.match(result.notice ?? "", /dropped role profile fallback "opencode-go\/omen-alpha": the limits\.modelFallbacks budget \(0\)/);
   assert.match(result.notice ?? "", /pin was dropped/);
 });
 

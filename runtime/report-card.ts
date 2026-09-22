@@ -27,7 +27,7 @@
  * that turns the lines produced here into TUI components.
  *
  * How much a *folded* card reveals is a budget, not a constant: header plus
- * `PI_SIGMA_CARD_LINES` report lines (default 1, clamped 1-20). Expanding always
+ * `display.cardLines` report lines (default 1, clamped 1-20). Expanding always
  * shows the whole report, so the knob only tunes how much work ctrl+o saves.
  */
 
@@ -146,7 +146,7 @@ export const MAX_BODY_LINES = 400;
 /**
  * How many report lines a *folded* card shows. The header plus one digest is
  * compact by default; an unbounded fold would put us back at the text wall the
- * card exists to avoid. Overridable per session with `PI_SIGMA_CARD_LINES`.
+ * card exists to avoid. Overridable per session with `display.cardLines`.
  */
 export const CARD_LINES_DEFAULT = 1;
 export const CARD_LINES_MAX = 20;

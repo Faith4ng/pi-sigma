@@ -93,7 +93,7 @@ export class SuppressedPushNotifier {
  * tests pin to exactly `"terminal" | "stalled"`.
  *
  * Rhythm (pure rule in `blocked-policy.ts#blockedNoticeSchedule`, env in
- * `PI_SIGMA_BLOCKED_REPEAT_MS` / `PI_SIGMA_BLOCKED_NOTIFY_LIMIT`): the first
+ * `notifications.blockedRepeatMs` / `notifications.blockedNotifyLimit`): the first
  * notice of an episode fires immediately, then one per 5 minutes, and after 6
  * notices this episode is never mentioned again. **Silence is not resolution**
  * — the waiting marker stays on the Job Board and the `⏸` stays on the tab
@@ -138,9 +138,9 @@ export function blockedWaitBody(notice: BlockedWaitNotice): string {
 }
 
 export interface BlockedWaitNotifierOptions {
-  /** Repeat interval; defaults to `PI_SIGMA_BLOCKED_REPEAT_MS` (300s). */
+  /** Repeat interval; defaults to `notifications.blockedRepeatMs` (300s). */
   repeatMs?: number;
-  /** Notices per episode before silence; defaults to `PI_SIGMA_BLOCKED_NOTIFY_LIMIT` (6). `0` = never notify. */
+  /** Notices per episode before silence; defaults to `notifications.blockedNotifyLimit` (6). `0` = never notify. */
   limit?: number;
   /** Clock seam, so the rhythm is testable without sleeping. */
   now?: () => number;

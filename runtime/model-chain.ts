@@ -4,7 +4,7 @@
  * deleted (recovery command in `TODO.md` §6) and the invariants it must not
  * break are in `TODO.md` §4.2. Dispatch-time plan resolution, the
  * provider-failure classifier, the
- * `PI_SIGMA_MODEL_FALLBACKS` budget (an upper bound only) and the runtime
+ * `limits.modelFallbacks` budget (an upper bound only) and the runtime
  * tier-advance predicate (`nextModelTier` — the attempt loop itself lives in
  * `task-manager.ts`).
  *
@@ -42,7 +42,7 @@ export interface ResolveModelPlanInput {
   /** Parent session model as `provider/id`. */
   parent?: string;
   /**
-   * Env cap on fallback-source tiers (`PI_SIGMA_MODEL_FALLBACKS`); the env can
+   * Env cap on fallback-source tiers (`limits.modelFallbacks`); the env can
    * only shrink the declared chain. Defaults to `MAX_MODEL_FALLBACKS`.
    */
   maxFallbacks?: number;
@@ -249,7 +249,7 @@ export function resolveModelPlan(input: ResolveModelPlanInput): ResolveModelPlan
         continue;
       }
       if (fallbackTiers >= maxFallbacks) {
-        lines.push(`PI_SIGMA_MODEL_FALLBACKS=${maxFallbacks} dropped role profile fallback "${declared}".`);
+        lines.push(`Pi Sigma dropped role profile fallback "${declared}": the limits.modelFallbacks budget (${maxFallbacks}) is already spent. Fix it on /pi-sigma.`);
         continue;
       }
       const capability = childUsable(input.isChildUsable, parent);
@@ -280,7 +280,7 @@ export function resolveModelPlan(input: ResolveModelPlanInput): ResolveModelPlan
       continue;
     }
     if (fallbackTiers >= maxFallbacks) {
-      lines.push(`PI_SIGMA_MODEL_FALLBACKS=${maxFallbacks} dropped role profile fallback "${declared}".`);
+      lines.push(`Pi Sigma dropped role profile fallback "${declared}": the limits.modelFallbacks budget (${maxFallbacks}) is already spent. Fix it on /pi-sigma.`);
       continue;
     }
     if (!append({ model: declared, source: "fallback", declared })) {

@@ -3,16 +3,13 @@
  *
  * The panel itself lives in `sigma-ui.ts`; this module only wires it to the
  * command, resolves the model candidates the model picker filters over, and
- * keeps the pure role-axis transitions the role-config tests pin down.
+ * keeps the pure role-axis transitions the role-override tests pin down.
  */
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
 } from "@earendil-works/pi-coding-agent";
-import {
-  composeRolePin,
-  type RoleConfig,
-} from "./role-config.ts";
+import { composeRolePin } from "./role-override.ts";
 import { splitThinkingSuffix, type ThinkingEffort } from "./model-default.ts";
 import { loadRoleProfile } from "./role-profile.ts";
 import {
@@ -24,43 +21,6 @@ import {
 } from "./settings.ts";
 import { SigmaSettingsUi, pick, saveFailureMessage, type Bilingual } from "./sigma-ui.ts";
 import { ROLES, type SigmaRole } from "./types.ts";
-
-export type InheritSetting = "(inherit)";
-
-function replaceRoleOverride(
-  config: RoleConfig,
-  role: SigmaRole,
-  override: { model?: string; thinking?: ThinkingEffort },
-): RoleConfig {
-  const roles = { ...config.roles };
-  if (override.model === undefined && override.thinking === undefined) delete roles[role];
-  else roles[role] = override;
-  return { version: 1, roles };
-}
-
-export function applyThinkingOverride(
-  config: RoleConfig,
-  role: SigmaRole,
-  level: ThinkingEffort | InheritSetting,
-): RoleConfig {
-  const current = config.roles[role] ?? {};
-  const next = { ...current };
-  if (level === "(inherit)") delete next.thinking;
-  else next.thinking = level;
-  return replaceRoleOverride(config, role, next);
-}
-
-export function applyModelOverride(
-  config: RoleConfig,
-  role: SigmaRole,
-  ref: string | InheritSetting,
-): RoleConfig {
-  const current = config.roles[role] ?? {};
-  const next = { ...current };
-  if (ref === "(inherit)") delete next.model;
-  else next.model = ref;
-  return replaceRoleOverride(config, role, next);
-}
 
 function modelReference(model: unknown): string | undefined {
   if (typeof model === "string") return model;

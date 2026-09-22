@@ -8,12 +8,8 @@ import type {
   Theme,
 } from "@earendil-works/pi-coding-agent";
 import type { Component, KeybindingsManager, TUI } from "@earendil-works/pi-tui";
-import { saveRoleConfig } from "../runtime/role-config.ts";
-import {
-  applyModelOverride,
-  applyThinkingOverride,
-  registerRoleSettingsCommand,
-} from "../runtime/role-settings.ts";
+import { applyRoleOverride, loadSettings, saveSettings, settingsPath } from "../runtime/settings.ts";
+import { registerRoleSettingsCommand } from "../runtime/role-settings.ts";
 import { tempDir, test } from "./temp-dir.ts";
 
 interface SettingsComponent extends Component {
@@ -215,10 +211,11 @@ test("left/right switches tabs and Enter edits the selected setting", async (con
 
 test("choosing inherit for both fields removes the role override", async (context) => {
   const dir = useAgentDir(context);
-  saveRoleConfig({
-    version: 1,
-    roles: { explorer: { model: "alpha/model-a", thinking: "max" } },
+  const seeded = applyRoleOverride(loadSettings().settings, "explorer", {
+    model: "alpha/model-a",
+    thinking: "max",
   });
+  saveSettings(seeded);
   const settings = await openInteractive();
 
   // explorer · model: the picker opens on the current override, so Up reaches (inherit).
@@ -289,18 +286,6 @@ test("the Language tab switches the whole panel between Chinese and English", as
   settings.component.handleInput("q");
   assert.equal(settings.isClosed(), true);
   await settings.closePromise;
-});
-
-test("pure transitions are immutable and inherit clears empty role objects", (context) => {
-  useAgentDir(context);
-  const original = { version: 1 as const, roles: { fixer: { model: "a/b", thinking: "high" as const } } };
-  const noThinking = applyThinkingOverride(original, "fixer", "(inherit)");
-  const empty = applyModelOverride(noThinking, "fixer", "(inherit)");
-  assert.deepEqual(original.roles.fixer, { model: "a/b", thinking: "high" });
-  assert.deepEqual(noThinking.roles.fixer, { model: "a/b" });
-  assert.deepEqual(empty, { version: 1, roles: {} });
-  assert.notEqual(noThinking, original);
-  assert.notEqual(noThinking.roles, original.roles);
 });
 
 function readFileIfPresent(path: string): string | undefined {
