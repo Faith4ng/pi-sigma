@@ -85,7 +85,7 @@ npm test                    # typecheck + 全部单测，不调模型
 
 `resume` 有上限（3 次），且**沿用原任务的权限根**；`model` 可覆盖，用于"原 provider 挂了/配额耗尽"时换模型继续。
 
-完成后的 child tab 默认保留 5 分钟（`PI_SIGMA_TAB_TTL_MS=0` 仍表示立刻关闭）。宿主正常退出并发出
+完成后的 child tab 默认保留 5 分钟（`panes.finishedPaneTtlMs` 设 0 表示报告落地即关）。宿主正常退出并发出
 `session_shutdown(reason: "quit")` 时会立即回收本进程已进入保留期的 tab；异常退出留下的孤儿会在扩展
 注册时扫描，并由 `subagent_status` 的 60 秒节流扫描继续兜底，不再依赖以后恰好派发新孩子。扫描只有正常
 返回才记为完成，抛错后第一次 spawn 仍会重试。reload/new/resume/fork 与正在运行的孩子不在退出回收范围内；
@@ -181,7 +181,7 @@ modelFallbacks:
   - parent          # 符号：父会话当前模型，派发期解析成具体 provider/id
 ```
 
-- **顺位总数硬上限 3**（`model:` 一条 + 最多 2 条 fallback）；`PI_SIGMA_MODEL_FALLBACKS=off|0|1|2` 只能**收紧**不能放宽。
+- **顺位总数硬上限 3**（`model:` 一条 + 最多 2 条 fallback）；`limits.modelFallbacks`（0|1|2）只能**收紧**不能放宽。
 - 派发期就把整条链解析完：每个显式条目过与 pin 同一套查表校验，`parent` 不查表（父会话正在用它），
   不可用的条目不占位但会在派发结果里**逐条明说被丢弃**；结果里会打印 `Model chain: tier 1/N; fallbacks: …`。
 - **运行期只在很窄的条件下推进**：该 attempt **没有产出任何报告**、失败类别是 `missing_report|premature_exit|process_error`、
@@ -245,94 +245,91 @@ assistant `stopReason:"aborted"`；tool 写 `toolResult.details.status:"aborted"
 
 ## 配置
 
-### 行为调节（父侧，随时可改，改完 `/reload`）
+配置只有**一个来源**：`<agentDir>/pi-sigma.json`（默认 `~/.pi/agent/pi-sigma.json`）。
+用 `/pi-sigma` 打开面板改，或直接编辑该文件；两处等价，面板只是把它变成 `←/→` 切标签的界面。
 
-| 环境变量 | 默认 | 作用 |
-|---|---|---|
-| `PI_SIGMA_CARD_LINES` | `1`（限 1-20） | 折叠结果卡默认仅显示 header + 1 条报告摘要；fullscreen 中可点击单卡展开/收起，`ctrl+o` 统一展开/收起全部卡，展开态始终给完整报告 |
-| `PI_SIGMA_DONE_GRACE_MS` | `30000` | 一般 `done` 无报告的宽限期；`0` 仅让一般 `done` 退回当场 `missing_report`，不关闭结构化中断证据触发的挂起 |
-| `PI_SIGMA_STALLED_MS` | `180000` | 非 fixer 角色多久无活动算 stalled（**只报不杀**；`subagent_interrupt` 是人/父显式发起的另一件事，stalled 路径自身绝不打断） |
-| `PI_SIGMA_STALLED_MS_FIXER` | `300000` | fixer 单独的无活动阈值：它的合法静默含长 `run` 与多文件编辑空档，默认 5 分钟（实测 09e92d3a 静默 3m03s 仍健康完成） |
-| `PI_SIGMA_STALLED_TICK_MS` | `5000` | stalled 巡检节拍 |
-| `PI_SIGMA_STALLED_PUSH` | 开 | `=0` 完全关闭 stalled 推送（标记仍留在板上） |
-| `PI_SIGMA_INTERRUPT_PUSH` | 开 | `=0` 关闭“孩子已被 ESC 中断但无人给下一步”的父侧 steer 提醒；不影响中断识别与终局挂起 |
-| `PI_SIGMA_STALLED_PUSH_LIMIT` | `2` | 同一次 silence 最多推送几次 |
-| `PI_SIGMA_PANE_LIVENESS_AFTER_MS` | `45000` | 静默多久后开始读子会话 pane footer 的 `↑/↓` token 计数作为补充活动证据。`0` = 关闭该探针。只认两次采样之间的**计数变化**，且刻意排除时钟与 spinner；实测 footer 的 usage 累计也可能直到整条消息结束才跳，所以它不能覆盖 thinking-only 长回合 |
-| `PI_SIGMA_GENERATION_REFRESH_MS` | `15000` | 子进程内 `message_update` 生成心跳的最小发布间隔；实测 thinking-only 回合中 herdr 状态/计数器、转录 mtime、pane 正文和 footer usage 可同时静止 196s～462s，只有 provider delta 事件仍在动。只数事件次数，不读取正文；`tokens.sigma_gen` 带 TTL，孩子死亡后自行过期 |
-| `PI_SIGMA_GENERATION_BRIDGE` | 开 | `=0` 完全关闭通过 herdr `tokens` 通道发布的子进程生成心跳；默认与 footer 活性探针并存，任一出现**采样间变化**都算活动 |
-| `PI_SIGMA_TOOL_INFLIGHT` | 开 | 工具在飞期间也算活动（否则长而静默的命令会假报 stalled）。两条腿：孩子侧在同一个 `tokens` 心跳里发“工具在飞”心跳，父侧另有一条转录兜底（末条 assistant 以未配对 `toolCall` 结尾）。`=0` 同时关掉两条腿，退回旧行为 |
-| `PI_SIGMA_TOOL_INFLIGHT_MAX_MS` | `900000` | 从本轮第一个工具起算的上界：到点后不再算活动，token 自然 TTL 过期 → 真挂死的工具仍能被报出来。两条腿共用这一个值 |
+环境变量**不参与配置**：本扩展要能作为一个包分发出去，而 shell profile 不是扩展契约的一部分。
+（仅少数运行时管道仍走环境变量：父子进程 IPC、沙盒边界、herdr 宿主探测。它们是实现细节，不是可调项。）
 
-> herdr 的 `state_labels` 是固定词表，新键会被服务端拒收；任意键元数据（包括生成心跳）必须使用 `tokens`。
-| `PI_SIGMA_TAB_TTL_MS` | `300000` | 孩子结束后其 tab 的保留时长 |
-| `PI_SIGMA_REUSE_WINDOW_MINUTES` | `120` | 重复派发抑制窗口（同任务不静默重跑） |
-| `PI_SIGMA_REUSE_MAX_PER_ROLE` | `2` | 窗口内同角色可保留的任务数 |
-| `PI_SIGMA_BLOCKED_REPEAT_MS` | `300000` | 等待提醒的重复间隔 |
-| `PI_SIGMA_BLOCKED_NOTIFY_LIMIT` | `6` | 单次等待的通知上限，过后只留在板上 |
-| `PI_SIGMA_BLOCKED_LABEL_TTL_MS` | `120000` | 等待标签存活时长；因为 herdr 不吃显式清除，**它同时是陈旧 `⏸` 的上界** |
-| `PI_SIGMA_BLOCKED_LABEL_REFRESH_MS` | `30000` | 对话框挂着时的续期间隔，必须远小于 TTL |
-| `PI_SIGMA_BLOCKED_BRIDGE` | 开 | `=0` 关掉子侧等待上报（只影响标签与通知，不影响对话框本身） |
+```jsonc
+{
+  "version": 1,
+  "language": "zh",              // 面板语言：zh | en
+  "roles": {                     // 每个角色的模型/思考档位覆盖
+    "fixer": { "model": "d1api/deepseek-v4.1-flash", "thinking": "high" }
+  },
+  "limits": {
+    "maxActiveChildren": 3,      // 并发子任务上限
+    "maxAttempts": 3,            // 每任务自动尝试次数
+    "maxRevives": 3,             // 每任务 revive 预算
+    "modelFallbacks": 2,         // 模型回退档位，0 关闭回退链
+    "reuseSessionsPerRole": 2,   // 复用池每角色上限
+    "reuseWindowMinutes": 120,   // 复用池时间窗
+    "defaultTimeoutSeconds": 1800
+  },
+  "supervision": {
+    "stalledMs": 180000,         // explorer/librarian 无活动多久算 stalled
+    "stalledMsFixer": 300000,    // fixer 单独阈值
+    "doneGraceMs": 30000         // done 无报告的宽限窗，0 = 立即判定
+  },
+  "panes": {
+    "finishedPaneTtlMs": 300000  // 完成 tab 保留时长，0 = 报告落地即关
+  },
+  "notifications": {
+    "stalledPush": true,         // 卡住时唤醒父会话（只报不杀）
+    "stalledPushLimit": 2,       // 每段卡住最多推送几次
+    "interruptPush": true,       // 子任务被打断时唤醒父会话
+    "blockedRepeatMs": 300000,   // 等待真人提醒的重复间隔
+    "blockedNotifyLimit": 6      // 每段等待最多通知几次，0 = 静默
+  },
+  "librarian": {
+    "webProvider": "exa",        // exa | tavily | duckduckgo
+    "egressTrust": "",           // "proxy" 信任 Clash/mihomo 的 fake-IP 段
+    "trustedEgressCidrs": ""     // 额外放行 CIDR，逗号分隔
+  },
+  "display": {
+    "cardLines": 1               // 报告卡折叠行数，1-20
+  }
+}
+```
 
-### 部署相关（一般不用碰）
+保存即生效，**无需 `/reload`**。少数按运行单元取值的项有明确语义：
 
-| 环境变量 | 默认 | 作用 |
-|---|---|---|
-| `PI_SIGMA_PI_BIN` | `pi` | 孩子用哪个 pi 可执行文件 |
-| `PI_SIGMA_PANE_LAUNCH` | `run` | `run` = 直接跑本轮 prompt；`start`/`agent` = 起会话后再投递（与父链接、`resume` 不兼容） |
-| `PI_SIGMA_TMP_ROOT` | 未设（用系统 tmp） | 重定位整个 sigma 临时根（含 tab claim 台账）；也是测试隔离用的 seam |
+| 项 | 何时生效 |
+|---|---|
+| `stalledMs` / `stalledMsFixer` | 每次监管 tick |
+| `maxAttempts` / `defaultTimeoutSeconds` | 每次任务运行开始时快照（保证同任务的持久化文案分母一致） |
+| `reuseSessionsPerRole` / `reuseWindowMinutes` | 每个父会话的 manager 构造时 |
+| `blockedRepeatMs` / `blockedNotifyLimit` | 每段等待首次通知时锚定（中途改不重排已发节拍） |
+| 其余 | 每次读取即时生效 |
 
-`PI_SIGMA_CHILD` / `PI_SIGMA_ROLE` / `PI_SIGMA_TASK_ID` / `PI_SIGMA_WORKSPACE_ROOT` /
-`PI_SIGMA_ALLOWED_*` / `PI_SIGMA_BLOCKED_READ_ROOTS` / `PI_SIGMA_SCRATCH_ROOT` 等是**父子之间的协议变量**，
-由 `childEnv()` 注入；手设不会提高权限（守卫只认自己算出来的根）。其中
-`PI_SIGMA_WORKSPACE_ROOT` 只参与上文那条一致性自检（只会多报一条告警，不会放宽任何判定）。
+**写坏的字段不会让扩展崩溃**：加载时逐字段校验，非法值收敛到合法范围或回退默认值。
+文件缺失、JSON 损坏、`version` 不为 1 都会退回全部默认值。
 
-### librarian 的 web 出口信任（透明代理 / fake-IP）
-
-librarian 的 `web_search` / `web_fetch` 在放行前会校验目标主机的**每一个**解析地址，默认拒绝 loopback、
-RFC1918、CGNAT、link-local、ULA、云 metadata 和 `198.18.0.0/15`。这在 Clash/mihomo 一类**透明代理 + fake-IP**
-网络里会误伤：DNS 返回的是代理伪造的地址，读起来就是私网地址，于是报
-`web_fetch blocked <host>: <addr> is ...`——很容易被误读成"被沙箱拦了"（pi 本身没有内建 sandbox）。
-
-两个开关都由**父侧**决定，并经 `childEnv()` 显式转发，子会话不能自行放宽：
-
-| 环境变量 | 默认 | 作用 |
-|---|---|---|
-| `PI_SIGMA_EGRESS_TRUST` | 空 | 设 `proxy` 时信任 Clash/mihomo 的 fake-IP 默认段：IPv4 `198.18.0.0/15`、IPv6 `fdfe:dcba:9876::/48`（即 `fake-ip-range` / `fake-ip-range-v6` 的默认值）。其他值直接报错 |
-| `PI_SIGMA_TRUSTED_EGRESS_CIDRS` | 空 | 逗号分隔的信任段，**IPv4 与 IPv6 都收**（裸 IP 等价 `/32`、`/128`；`::ffff:a.b.c.d` 按 IPv4 处理），与 `proxy` 叠加生效。任一条目非法即 fail-closed 并点名该条目 |
-
-信任只作用于**解析出来的地址**：主机名级拦截（`localhost`、`*.localhost`、`metadata.*`）任何模式下都不放宽，
-未列入信任的 RFC1918 / ULA / loopback 也照旧拒绝；默认姿态是"什么都不信"。被拦时报错会给出该地址属于哪类保留段，
-以及能覆盖它的 CIDR 和 `PI_SIGMA_EGRESS_TRUST=proxy` 两条修复路径。
-
-排障顺序：
-
-1. 确认是不是 fake-IP：
-   `node --input-type=module -e "import('node:dns/promises').then(async ({lookup}) => console.log(await lookup('<host>', {all: true, verbatim: true})))"`
-2. 返回 `198.18.x.x` 或 `fdfe:dcba:9876::*` → 按报错里的提示补 CIDR，或直接 `export PI_SIGMA_EGRESS_TRUST=proxy`
-3. **必须重启 pi**：`childEnv()` 读的是父进程环境，`/reload` 不会改变已运行进程的 env
-
-安全边界：信任某个 CIDR 等于"该网段内的任何 DNS 答案都放行"，所以只填你自己代理的伪造段；
-不要用 `0.0.0.0/0` 或 `::/0` 把整层 SSRF 防护关掉。
+> 迁移提示：早期版本用 `PI_SIGMA_*` 环境变量配置。这些变量现在**被完全忽略**，
+> 请把它们的内容搬进 `pi-sigma.json`（面板里改一遍即可）。
 
 ### librarian 的 web 搜索运营商链
 
-`web_search` 的 canonical 顺序是 **Exa → Tavily → DuckDuckGo**。`PI_SIGMA_WEB_PROVIDER` 经 trim/lowercase 后决定主腿，
-合法值为 `exa | tavily | duckduckgo`，空值默认 `exa`；其余运营商仍按 canonical 顺序顺延。例如选 `duckduckgo` 时顺序为
+`web_search` 的 canonical 顺序是 **Exa → Tavily → DuckDuckGo**。`librarian.webProvider` 决定主腿，
+合法值为 `exa | tavily | duckduckgo`，默认 `exa`；其余运营商仍按 canonical 顺序顺延。例如选 `duckduckgo` 时顺序为
 DuckDuckGo → Exa → Tavily。Exa 与 DuckDuckGo 恒可用；Tavily 仅在非空 `TAVILY_API_KEY` 存在时进入链。第一个非空结果胜出，
 主腿失败或返回空集都不会禁用后续运营商。
 
+**凭据仍走环境变量**（密钥不应进入可分发、可提交的配置文件）：
+
 | 环境变量 | 默认 | 作用 |
 |---|---|---|
-| `PI_SIGMA_WEB_PROVIDER` | `exa` | 选择主腿；合法值为 `exa`、`tavily`、`duckduckgo` |
 | `EXA_API_KEY` | 空 | 有值时以 `Authorization: Bearer` 头发给 `mcp.exa.ai/mcp`（不放 URL 查询参数）；无值时 Exa 仍使用 keyless 共享端点 |
 | `TAVILY_API_KEY` | 空 | 非空时启用 Tavily，并以 `Authorization: Bearer` 头发给 `api.tavily.com/search` |
 
 - **只转发给 librarian**：`childEnv()` 仅在 `role === "librarian"` 时转发 `EXA_API_KEY`、`TAVILY_API_KEY` 与运营商选择；explorer/fixer 不会收到这三个键
+- 运营商选择与出网信任来自 `pi-sigma.json`：父进程解析后转发给子进程（子进程只有环境变量这一条通道），改完下次 spawn 生效
 - 失败按 `policy | dns | timeout | tls | http | network | auth | rate_limit` 分类；顺延成功时提示统一为
   `[Pi Sigma: <failed provider> failed (<category>); served by <provider>]`，`auth` / `rate_limit` 还会附对应凭据或额度建议，且不会泄露 key
 - `web_fetch` **不走搜索运营商链**，继续使用原有直连 SSRF 守卫版 fetch
 - 存放建议：`~/.config/zsh/secrets.zsh` + `chmod 600`；不要在交互式 shell 里直接 `export`，明文会留在 `.zsh_history`
-- 改完要重启 pi：子会话环境取自父进程 `process.env`，`/reload` 不生效
+- 凭据改完要重启 pi：凭据取自父进程 `process.env`，`/reload` 不生效
 
 ## 部署形态（有意为之，别踩）
 

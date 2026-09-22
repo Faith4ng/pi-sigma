@@ -31,6 +31,8 @@
  * shows the whole report, so the knob only tunes how much work ctrl+o saves.
  */
 
+import { cardPreviewLineCount as configCardPreviewLineCount } from "./config.ts";
+
 /** The two custom types pushed by `runtime/main.ts`. */
 export const RESULT_CUSTOM_TYPE = "sigma_result";
 export const STALLED_CUSTOM_TYPE = "sigma_stalled";
@@ -203,11 +205,7 @@ export class CardExpansionState {
  * silently rendering nothing.
  */
 export function cardPreviewLineCount(env: NodeJS.ProcessEnv = process.env): number {
-  const raw = env.PI_SIGMA_CARD_LINES?.trim();
-  if (!raw) return CARD_LINES_DEFAULT;
-  const parsed = Number(raw);
-  if (!Number.isFinite(parsed)) return CARD_LINES_DEFAULT;
-  return Math.min(CARD_LINES_MAX, Math.max(1, Math.floor(parsed)));
+  return configCardPreviewLineCount();
 }
 
 /** Bound the expanded body, saying so instead of silently cutting. */

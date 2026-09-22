@@ -159,14 +159,22 @@ export class BlockedWaitNotifier {
   /** episode key → notices already spent on it. */
   private readonly spent = new Map<string, number>();
   private readonly notify: NotifyFn;
-  private readonly repeatMs: number;
-  private readonly limit: number;
+  private readonly repeatMs: number | undefined;
+  private readonly limit: number | undefined;
+  /**
+   * Rhythm anchored at the first notice of an episode. A settings edit made
+   * mid-episode must not reshuffle already-sent beats, so the schedule uses the
+   * values captured when this episode opened, not the current ones.
+   */
+  private readonly episodeRhythm = new Map<string, { repeatMs: number; limit: number }>();
   private readonly now: () => number;
 
   constructor(notify: NotifyFn, options: BlockedWaitNotifierOptions = {}) {
     this.notify = notify;
-    this.repeatMs = options.repeatMs ?? blockedRepeatMs();
-    this.limit = options.limit ?? blockedNotifyLimit();
+    // Left undefined when the caller does not pin them: each episode then reads
+    // the live settings, so an edit applies to the next episode without a reload.
+    this.repeatMs = options.repeatMs;
+    this.limit = options.limit;
     this.now = options.now ?? Date.now;
   }
 
@@ -181,6 +189,15 @@ export class BlockedWaitNotifier {
    */
   notifyWaiting(notice: BlockedWaitNotice): boolean {
     const key = `${notice.taskId}\u0000${notice.blockedSince}`;
+    // Freeze the rhythm on the episode's first beat; reuse it for later beats.
+    let rhythm = this.episodeRhythm.get(key);
+    if (!rhythm) {
+      rhythm = {
+        repeatMs: this.repeatMs ?? blockedRepeatMs(),
+        limit: this.limit ?? blockedNotifyLimit(),
+      };
+      this.episodeRhythm.set(key, rhythm);
+    }
     const schedule = blockedNoticeSchedule({
       // A caller that passes an explicit `now` wins: it is the same clock the
       // marker was raised with, so a test tick cannot be made due by two
@@ -188,8 +205,8 @@ export class BlockedWaitNotifier {
       now: this.now(),
       blockedSince: notice.blockedSince,
       sentCount: this.spent.get(key) ?? 0,
-      repeatMs: this.repeatMs,
-      limit: this.limit,
+      repeatMs: rhythm.repeatMs,
+      limit: rhythm.limit,
     });
     if (!schedule.fire) return false;
     // Accounted for first: even a notify that throws has spent this slot.
@@ -214,6 +231,8 @@ export class BlockedWaitNotifier {
       const oldest = this.spent.keys().next();
       if (oldest.done) return;
       this.spent.delete(oldest.value);
+      // Keep the anchored rhythm bounded alongside the budget bookkeeping.
+      this.episodeRhythm.delete(oldest.value);
     }
   }
 }

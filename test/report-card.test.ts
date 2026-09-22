@@ -37,6 +37,12 @@ import {
   type CardInput,
   type ReportCardDetails,
 } from "../runtime/report-card.ts";
+import { isolateAgentDir } from "./isolate-agent-dir.ts";
+import { invalidateSettingsCache, loadSettings, saveSettings } from "../runtime/settings.ts";
+
+// The fold budget now resolves through the settings layer, so the developer's
+// real pi-sigma.json must not decide this suite's notion of "the default".
+isolateAgentDir();
 
 const TASK_ID = "d41d8cd9-8f00-4400-a752-e80b6c01f901";
 
@@ -357,16 +363,26 @@ test("isSectionLabel: labels yes, sentences and prose no", () => {
 
 // ── the configurable fold budget ────────────────────────────────────────────
 test("cardPreviewLineCount: default 1, honoured, clamped, never zero", () => {
-  assert.equal(cardPreviewLineCount({}), CARD_LINES_DEFAULT);
+  assert.equal(cardPreviewLineCount(), CARD_LINES_DEFAULT);
   assert.equal(CARD_LINES_DEFAULT, 1, "the agreed default");
-  assert.equal(cardPreviewLineCount({ PI_SIGMA_CARD_LINES: "1" }), 1);
-  assert.equal(cardPreviewLineCount({ PI_SIGMA_CARD_LINES: " 8 " }), 8);
-  assert.equal(cardPreviewLineCount({ PI_SIGMA_CARD_LINES: String(CARD_LINES_MAX) }), CARD_LINES_MAX);
-  assert.equal(cardPreviewLineCount({ PI_SIGMA_CARD_LINES: "999" }), CARD_LINES_MAX, "clamped, not unlimited");
-  assert.equal(cardPreviewLineCount({ PI_SIGMA_CARD_LINES: "0" }), 1, "a fold always shows at least one line");
-  assert.equal(cardPreviewLineCount({ PI_SIGMA_CARD_LINES: "-4" }), 1);
-  for (const junk of ["", "   ", "many", "NaN", "Infinity", "3.5.1"]) {
-    assert.equal(cardPreviewLineCount({ PI_SIGMA_CARD_LINES: junk }), CARD_LINES_DEFAULT, junk);
+  const settings = loadSettings().settings;
+  const write = (value: unknown) => {
+    (settings.display as { cardLines: unknown }).cardLines = value;
+    saveSettings(settings);
+    invalidateSettingsCache();
+  };
+  write(8);
+  assert.equal(cardPreviewLineCount(), 8);
+  write(CARD_LINES_MAX);
+  assert.equal(cardPreviewLineCount(), CARD_LINES_MAX);
+  write(999);
+  assert.equal(cardPreviewLineCount(), CARD_LINES_MAX, "clamped, not unlimited");
+  write(0);
+  assert.equal(cardPreviewLineCount(), CARD_LINES_DEFAULT, "never zero");
+  // Junk is clamped on load rather than reaching the render path.
+  for (const junk of ["many", "Infinity", "3.5.1", null, -4]) {
+    write(junk);
+    assert.equal(cardPreviewLineCount(), CARD_LINES_DEFAULT, String(junk));
   }
 });
 

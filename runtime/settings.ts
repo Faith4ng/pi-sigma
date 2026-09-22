@@ -1,0 +1,395 @@
+/**
+ * User settings for Pi Sigma, stored in `<agentDir>/pi-sigma.json`.
+ *
+ * This file is the single user-facing configuration surface. It supersedes the
+ * environment variables and bare module constants the runtime used to carry,
+ * and it deliberately follows the `open-tui.json` shape next door: one
+ * `version`ed document, a `DEFAULT_SETTINGS` object, a tolerant
+ * `loadSettings()` that clamps every field back to its default instead of
+ * failing, and an atomic `saveSettings()`.
+ *
+ * Backward compatibility: the document is a superset of the previous
+ * `{ version: 1, roles }` role-config file. `loadRoleConfig()` reads
+ * `version` and `roles` only and ignores unknown top-level keys, so an old
+ * reader keeps working against the expanded file and no migration step is
+ * required — opening `/pi-sigma` and saving simply materializes the new
+ * groups next to `roles`.
+ *
+ * The numeric defaults here are product defaults and intentionally written as
+ * literals with a source pointer each. The runtime constants they mirror are
+ * still the live values during the transition; later phases invert that
+ * dependency so these become the single source of truth.
+ */
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import {
+  THINKING_EFFORT_LEVELS,
+  splitModelRef,
+  splitThinkingSuffix,
+  type ThinkingEffort,
+} from "./model-default.ts";
+import { writeTextAtomically } from "./storage.ts";
+import { ROLES, type SigmaRole } from "./types.ts";
+
+export interface RoleOverride {
+  model?: string;
+  thinking?: ThinkingEffort;
+}
+
+export type RoleOverrides = Partial<Record<SigmaRole, RoleOverride>>;
+
+export interface LimitSettings {
+  /** Concurrent child ceiling. Source: `MAX_ACTIVE_CHILDREN` (types.ts). */
+  maxActiveChildren: number;
+  /** Automatic attempts per task. Source: `MAX_ATTEMPTS` (types.ts). */
+  maxAttempts: number;
+  /** Revive budget per task. Source: `MAX_REVIVES` (types.ts). */
+  maxRevives: number;
+  /** Model fallback tiers, 0 disables the fallback chain. Source: `MAX_MODEL_FALLBACKS`. */
+  modelFallbacks: 0 | 1 | 2;
+  /** Session-reuse pool size per role. Source: `DEFAULT_REUSE_CONFIG`. */
+  reuseSessionsPerRole: number;
+  /** Session-reuse pool age window in minutes. Source: `DEFAULT_REUSE_CONFIG`. */
+  reuseWindowMinutes: number;
+  /** Default wall clock for a child, clamped to [1, 86400]. Source: `clampTimeout`. */
+  defaultTimeoutSeconds: number;
+}
+
+export interface SupervisionSettings {
+  /** No-activity budget for explorer/librarian. Source: `DEFAULT_STALLED_THRESHOLD_MS`. */
+  stalledMs: number;
+  /** No-activity budget for fixer, kept independent of the global value. Source: `DEFAULT_FIXER_STALLED_THRESHOLD_MS`. */
+  stalledMsFixer: number;
+  /** Grace window between a child's `done` and its settle. Source: `DEFAULT_DONE_GRACE_MS`. */
+  doneGraceMs: number;
+}
+
+export interface PaneSettings {
+  /** Finished child tab retention; 0 closes it as soon as the report lands. Source: `FINISHED_PANE_TTL_MS`. */
+  finishedPaneTtlMs: number;
+}
+
+export interface NotificationSettings {
+  /** Master switch for the stalled wake-up push. Source: `stalledPushEnabled`. */
+  stalledPush: boolean;
+  /** Push budget per stalled episode. Source: `STALLED_PUSH_LIMIT`. */
+  stalledPushLimit: number;
+  /** Master switch for the interrupted-child push. Source: `interruptPushEnabled`. */
+  interruptPush: boolean;
+  /** Repeat interval for the "waiting for a human" notice. Source: `DEFAULT_BLOCKED_REPEAT_MS`. */
+  blockedRepeatMs: number;
+  /** Notice budget per waiting episode; 0 silences it while the board keeps the state. */
+  blockedNotifyLimit: number;
+}
+
+export interface LibrarianSettings {
+  /** Preferred search backend. Source: `PI_SIGMA_WEB_PROVIDER`. */
+  webProvider: "exa" | "tavily" | "duckduckgo";
+  /** Trust the transparent proxy's fake-IP ranges. Source: `PI_SIGMA_EGRESS_TRUST`. */
+  egressTrust: "" | "proxy";
+  /** Extra CIDRs allowed through the egress guard, comma separated. Source: `PI_SIGMA_TRUSTED_EGRESS_CIDRS`. */
+  trustedEgressCidrs: string;
+}
+
+export interface DisplaySettings {
+  /** Collapsed report-card preview lines, clamped to [1, 20]. Source: `cardPreviewLineCount`. */
+  cardLines: number;
+}
+
+export type SettingsLanguage = "zh" | "en";
+
+export interface PiSigmaSettings {
+  version: 1;
+  /** Language of the settings panel itself; defaults to Chinese. */
+  language: SettingsLanguage;
+  roles: RoleOverrides;
+  limits: LimitSettings;
+  supervision: SupervisionSettings;
+  panes: PaneSettings;
+  notifications: NotificationSettings;
+  librarian: LibrarianSettings;
+  display: DisplaySettings;
+}
+
+export const DEFAULT_SETTINGS: PiSigmaSettings = {
+  version: 1,
+  language: "zh",
+  roles: {},
+  limits: {
+    maxActiveChildren: 3,
+    maxAttempts: 3,
+    maxRevives: 3,
+    modelFallbacks: 2,
+    reuseSessionsPerRole: 2,
+    reuseWindowMinutes: 120,
+    defaultTimeoutSeconds: 1800,
+  },
+  supervision: {
+    stalledMs: 180_000,
+    stalledMsFixer: 300_000,
+    doneGraceMs: 30_000,
+  },
+  panes: {
+    finishedPaneTtlMs: 5 * 60_000,
+  },
+  notifications: {
+    stalledPush: true,
+    stalledPushLimit: 2,
+    interruptPush: true,
+    blockedRepeatMs: 300_000,
+    blockedNotifyLimit: 6,
+  },
+  librarian: {
+    webProvider: "exa",
+    egressTrust: "",
+    trustedEgressCidrs: "",
+  },
+  display: {
+    cardLines: 1,
+  },
+};
+
+export interface SettingsWarning {
+  role?: SigmaRole;
+  message: string;
+}
+
+export function settingsPath(): string {
+  return join(getAgentDir(), "pi-sigma.json");
+}
+
+export function defaultSettings(): PiSigmaSettings {
+  return structuredClone(DEFAULT_SETTINGS);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+/** Recursive merge of a parsed document onto the defaults; arrays and scalars replace. */
+function deepMerge<T>(base: T, override: unknown): T {
+  if (!isPlainObject(base)) return (override as T) ?? base;
+  if (!isPlainObject(override)) return base;
+  const result: Record<string, unknown> = { ...base };
+  for (const key of Object.keys(override)) {
+    const baseValue = (base as Record<string, unknown>)[key];
+    const overrideValue = override[key];
+    if (isPlainObject(baseValue) && isPlainObject(overrideValue)) {
+      result[key] = deepMerge(baseValue, overrideValue);
+    } else if (overrideValue !== undefined) {
+      result[key] = overrideValue;
+    }
+  }
+  return result as T;
+}
+
+function numberAt(value: unknown, fallback: number, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(value)));
+}
+
+function booleanAt(value: unknown, fallback: boolean): boolean {
+  return typeof value === "boolean" ? value : fallback;
+}
+
+function enumAt<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
+  return typeof value === "string" && (allowed as readonly string[]).includes(value)
+    ? (value as T)
+    : fallback;
+}
+
+function stringAt(value: unknown, fallback: string): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+/** Clamp every field back to a legal value; a broken field never fails the load. */
+function normalizeRoles(
+  parsed: unknown,
+  warnings: SettingsWarning[],
+  path: string,
+): RoleOverrides {
+  if (!isPlainObject(parsed)) return {};
+  const roles: RoleOverrides = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    if (!(ROLES as readonly string[]).includes(key)) {
+      warnings.push({ message: `${path} contains unknown role "${key}"; ignoring that role override.` });
+      continue;
+    }
+    const role = key as SigmaRole;
+    if (!isPlainObject(value)) {
+      warnings.push({ role, message: `${path} has a non-object override for role "${role}"; ignoring it.` });
+      continue;
+    }
+    const override: RoleOverride = {};
+    if (Object.prototype.hasOwnProperty.call(value, "model")) {
+      const model = value.model;
+      const split = typeof model === "string" ? splitThinkingSuffix(model) : undefined;
+      if (typeof model !== "string" || !splitModelRef(split?.base) || split?.thinking) {
+        warnings.push({
+          message: `${path} model for role "${role}" must be a suffix-free, fully qualified "provider/model" reference; ignoring that model override.`,
+        });
+      } else {
+        override.model = model;
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(value, "thinking")) {
+      const thinking = value.thinking;
+      if (typeof thinking !== "string" || !(THINKING_EFFORT_LEVELS as readonly string[]).includes(thinking)) {
+        warnings.push({
+          message: `${path} thinking for role "${role}" must be one of ${THINKING_EFFORT_LEVELS.join(", ")}; ignoring that thinking override.`,
+        });
+      } else {
+        override.thinking = thinking as ThinkingEffort;
+      }
+    }
+    if (override.model !== undefined || override.thinking !== undefined) roles[role] = override;
+  }
+  return roles;
+}
+
+export interface LoadedSettings {
+  settings: PiSigmaSettings;
+  warnings: SettingsWarning[];
+}
+
+export function loadSettings(filePath: string = settingsPath()): LoadedSettings {
+  if (!existsSync(filePath)) return { settings: defaultSettings(), warnings: [] };
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(filePath, "utf8"));
+  } catch (error) {
+    return {
+      settings: defaultSettings(),
+      warnings: [{
+        message: `Pi Sigma settings ${filePath} could not be parsed (${error instanceof Error ? error.message : String(error)}); using defaults.`,
+      }],
+    };
+  }
+
+  if (!isPlainObject(parsed) || parsed.version !== 1) {
+    const detail = !isPlainObject(parsed)
+      ? "the document is not an object"
+      : `version is ${JSON.stringify(parsed.version)}, not 1`;
+    return {
+      settings: defaultSettings(),
+      warnings: [{ message: `Pi Sigma settings ${filePath} ${detail}; using defaults.` }],
+    };
+  }
+
+  const warnings: SettingsWarning[] = [];
+  return { settings: clampSettings(deepMerge(defaultSettings(), parsed), warnings, filePath), warnings };
+}
+
+/**
+ * Clamp every field of an already-merged document back to a legal value, so a
+ * broken field never fails a load and the settings UI can never persist an
+ * out-of-range edit. `loadSettings` and the editor both funnel through here.
+ */
+export function clampSettings(
+  merged: PiSigmaSettings,
+  warnings: SettingsWarning[] = [],
+  path: string = settingsPath(),
+): PiSigmaSettings {
+  return {
+    version: 1,
+    language: enumAt(merged.language, ["zh", "en"] as const, "zh"),
+    roles: normalizeRoles(merged.roles, warnings, path),
+    limits: {
+      maxActiveChildren: numberAt(merged.limits.maxActiveChildren, 3, 1, 32),
+      maxAttempts: numberAt(merged.limits.maxAttempts, 3, 1, 10),
+      maxRevives: numberAt(merged.limits.maxRevives, 3, 0, 10),
+      modelFallbacks: numberAt(merged.limits.modelFallbacks, 2, 0, 2) as 0 | 1 | 2,
+      reuseSessionsPerRole: numberAt(merged.limits.reuseSessionsPerRole, 2, 0, 32),
+      reuseWindowMinutes: numberAt(merged.limits.reuseWindowMinutes, 120, 0, 10_080),
+      defaultTimeoutSeconds: numberAt(merged.limits.defaultTimeoutSeconds, 1800, 1, 24 * 60 * 60),
+    },
+    supervision: {
+      stalledMs: numberAt(merged.supervision.stalledMs, 180_000, 1_000, 24 * 60 * 60 * 1000),
+      stalledMsFixer: numberAt(merged.supervision.stalledMsFixer, 300_000, 1_000, 24 * 60 * 60 * 1000),
+      doneGraceMs: numberAt(merged.supervision.doneGraceMs, 30_000, 0, 10 * 60_000),
+    },
+    panes: {
+      finishedPaneTtlMs: numberAt(merged.panes.finishedPaneTtlMs, 5 * 60_000, 0, 24 * 60 * 60 * 1000),
+    },
+    notifications: {
+      stalledPush: booleanAt(merged.notifications.stalledPush, true),
+      stalledPushLimit: numberAt(merged.notifications.stalledPushLimit, 2, 0, 100),
+      interruptPush: booleanAt(merged.notifications.interruptPush, true),
+      blockedRepeatMs: numberAt(merged.notifications.blockedRepeatMs, 300_000, 0, 24 * 60 * 60 * 1000),
+      blockedNotifyLimit: numberAt(merged.notifications.blockedNotifyLimit, 6, 0, 100),
+    },
+    librarian: {
+      webProvider: enumAt(merged.librarian.webProvider, ["exa", "tavily", "duckduckgo"] as const, "exa"),
+      egressTrust: enumAt(merged.librarian.egressTrust, ["" as const, "proxy" as const], ""),
+      trustedEgressCidrs: stringAt(merged.librarian.trustedEgressCidrs, ""),
+    },
+    display: {
+      cardLines: numberAt(merged.display.cardLines, 1, 1, 20),
+    },
+  };
+}
+
+export function saveSettings(settings: PiSigmaSettings, filePath: string = settingsPath()): boolean {
+  try {
+    const directory = getAgentDir();
+    if (!existsSync(directory)) mkdirSync(directory, { recursive: true, mode: 0o700 });
+    // The whole document, so the file doubles as the reference for what can be
+    // tuned and what each value currently is. A distributed extension should
+    // need nothing but this file and the panel that edits it.
+    writeTextAtomically(filePath, `${JSON.stringify(settings, null, 2)}\n`);
+    // A save is authoritative: refresh the in-memory copy the runtime reads.
+    cachedSettings = settings;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+let cachedSettings: PiSigmaSettings | undefined;
+
+/**
+ * The in-memory settings document the runtime resolves against.
+ *
+ * Hot paths resolve settings on every call — the report card does so on every
+ * repaint — so this must never touch the disk. `saveSettings` refreshes the
+ * cache in place, and `invalidateSettingsCache()` exists for a `/reload`-style
+ * reset. A hand edit of the file while pi runs is picked up after the next
+ * save, reload, or restart.
+ */
+export function currentSettings(): PiSigmaSettings {
+  cachedSettings ??= loadSettings().settings;
+  return cachedSettings;
+}
+
+export function invalidateSettingsCache(): void {
+  cachedSettings = undefined;
+}
+
+/** Immutable role-axis writer: an undefined value clears that axis. */
+export function withRoleAxis<K extends keyof RoleOverride>(
+  settings: PiSigmaSettings,
+  role: SigmaRole,
+  axis: K,
+  value: RoleOverride[K] | undefined,
+): PiSigmaSettings {
+  const current = { ...(settings.roles[role] ?? {}) };
+  if (value === undefined) delete current[axis];
+  else current[axis] = value;
+  return applyRoleOverride(settings, role, current);
+}
+
+/** Immutable role writer; an override with no axes left removes the role entry. */
+export function applyRoleOverride(
+  settings: PiSigmaSettings,
+  role: SigmaRole,
+  next: RoleOverride,
+): PiSigmaSettings {
+  const roles: RoleOverrides = { ...settings.roles };
+  if (next.model === undefined && next.thinking === undefined) delete roles[role];
+  else roles[role] = next;
+  return { ...settings, roles };
+}

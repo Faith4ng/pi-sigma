@@ -26,7 +26,7 @@ import {
   TOOL_PHASE,
   transcriptToolInFlightMs,
   initializeChildTabReaping,
-  FINISHED_PANE_TTL_MS,
+  finishedPaneTtl,
   herdrStateCandidates,
   herdrStateIntegration,
   lastSettledReport,
@@ -41,6 +41,13 @@ import {
   __test__,
 } from "../runtime/pane-runner.ts";
 import { claimTab, readTabClaim, releaseTabClaim, tabClaimsDir } from "../runtime/tab-claims.ts";
+import { isolateAgentDir } from "./isolate-agent-dir.ts";
+import { invalidateSettingsCache, loadSettings, saveSettings } from "../runtime/settings.ts";
+
+// The grace window and the librarian egress/provider values resolve through the
+// settings layer, so the developer's real pi-sigma.json must not decide these
+// suites. Point the agent dir at a throwaway directory for the whole process.
+isolateAgentDir();
 
 const user = (text: string) => ({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
 const assistant = (...blocks: any[]) => ({ type: "message", message: { role: "assistant", content: blocks } });
@@ -349,20 +356,19 @@ test("childEnv explicitly forwards the tool-in-flight switches the child's heart
   }
 });
 
-test("childEnv explicitly forwards the parent's egress trust mode", () => {
-  const previous = process.env.PI_SIGMA_EGRESS_TRUST;
+test("childEnv forwards the parent's egress trust mode, resolved from settings", () => {
   const options = {
     role: "librarian", taskId: "task", parentSessionPath: "parent", name: "child",
   } as ChildRunOptions;
-  try {
-    process.env.PI_SIGMA_EGRESS_TRUST = "proxy";
-    assert.equal(childEnv(options).PI_SIGMA_EGRESS_TRUST, "proxy");
-    delete process.env.PI_SIGMA_EGRESS_TRUST;
-    assert.equal(childEnv(options).PI_SIGMA_EGRESS_TRUST, "");
-  } finally {
-    if (previous === undefined) delete process.env.PI_SIGMA_EGRESS_TRUST;
-    else process.env.PI_SIGMA_EGRESS_TRUST = previous;
-  }
+  const settings = loadSettings().settings;
+  settings.librarian.egressTrust = "proxy";
+  saveSettings(settings);
+  invalidateSettingsCache();
+  assert.equal(childEnv(options).PI_SIGMA_EGRESS_TRUST, "proxy");
+  settings.librarian.egressTrust = "";
+  saveSettings(settings);
+  invalidateSettingsCache();
+  assert.equal(childEnv(options).PI_SIGMA_EGRESS_TRUST, "");
 });
 
 test("childEnv forwards EXA_API_KEY only to librarians, including an absent-key empty value", () => {
@@ -401,22 +407,23 @@ test("childEnv forwards TAVILY_API_KEY only to librarians, including an absent-k
   }
 });
 
-test("childEnv forwards PI_SIGMA_WEB_PROVIDER only to librarians, including an absent value", () => {
-  const previous = process.env.PI_SIGMA_WEB_PROVIDER;
+test("childEnv forwards PI_SIGMA_WEB_PROVIDER only to librarians, resolved by the parent", () => {
   const options = (role: ChildRunOptions["role"]) => ({
     role, taskId: "task", parentSessionPath: "parent", name: "child",
   }) as ChildRunOptions;
-  try {
-    process.env.PI_SIGMA_WEB_PROVIDER = "duckduckgo";
-    assert.equal(childEnv(options("librarian")).PI_SIGMA_WEB_PROVIDER, "duckduckgo");
-    assert.equal("PI_SIGMA_WEB_PROVIDER" in childEnv(options("fixer")), false);
-    assert.equal("PI_SIGMA_WEB_PROVIDER" in childEnv(options("explorer")), false);
-    delete process.env.PI_SIGMA_WEB_PROVIDER;
-    assert.equal(childEnv(options("librarian")).PI_SIGMA_WEB_PROVIDER, "");
-  } finally {
-    if (previous === undefined) delete process.env.PI_SIGMA_WEB_PROVIDER;
-    else process.env.PI_SIGMA_WEB_PROVIDER = previous;
-  }
+  const settings = loadSettings().settings;
+  settings.librarian.webProvider = "duckduckgo";
+  saveSettings(settings);
+  invalidateSettingsCache();
+  assert.equal(childEnv(options("librarian")).PI_SIGMA_WEB_PROVIDER, "duckduckgo");
+  assert.equal("PI_SIGMA_WEB_PROVIDER" in childEnv(options("fixer")), false);
+  assert.equal("PI_SIGMA_WEB_PROVIDER" in childEnv(options("explorer")), false);
+  // An unset provider forwards the built-in default, not an empty string, so the
+  // child parses a legal value instead of falling back on its own.
+  settings.librarian.webProvider = "exa";
+  saveSettings(settings);
+  invalidateSettingsCache();
+  assert.equal(childEnv(options("librarian")).PI_SIGMA_WEB_PROVIDER, "exa");
 });
 
 test("a fresh child names a new session, a resumed child continues the file (D16/D17)", () => {
@@ -840,7 +847,7 @@ test("session_shutdown quit closes retained tabs, while reload and running child
     quit: (target: string) => quit.push(target),
     closeTab: (tabId: string) => closed.push(tabId),
   } as never;
-  __test__.retainFinishedChildTab(herdr, "finished-agent", "wA:tFinished");
+  __test__.retainFinishedChildTab(herdr, "finished-agent", "wA:tFinished", finishedPaneTtl());
   // This represents a claimed/running child: it has not passed teardown and is
   // therefore deliberately absent from the retained-tab registry.
   const runningTab = "wA:tRunning";
@@ -863,7 +870,7 @@ test("session_shutdown quit closes retained tabs, while reload and running child
     available: false,
     quit: () => offlineCalls.push("quit"),
     closeTab: () => offlineCalls.push("close"),
-  } as never, "offline-agent", "wA:tOffline");
+  } as never, "offline-agent", "wA:tOffline", finishedPaneTtl());
   closeRetainedChildTabsForSessionShutdown("quit");
   assert.deepEqual(offlineCalls, [], "unavailable herdr is abandoned without blocking host shutdown");
 });
@@ -881,7 +888,7 @@ test("cleanup failures reach the task progress channel without escaping", async 
     },
   } as never;
 
-  __test__.retainFinishedChildTab(broken, "finished-agent", "wA:tShutdownFail", (message) => warnings.push(message));
+  __test__.retainFinishedChildTab(broken, "finished-agent", "wA:tShutdownFail", finishedPaneTtl(), (message) => warnings.push(message));
   assert.doesNotThrow(() => closeRetainedChildTabsForSessionShutdown("quit"));
   assert.match(warnings[0] ?? "", /host quit.*close RPC failed/);
 
@@ -1060,7 +1067,7 @@ test("H5: sigma never drives herdr's blocked state machine", () => {
 test("a running child's claim outlives its own wall budget plus retention", () => {
   const wall = 24 * 3600; // the clamp ceiling: the old flat TTL expired here
   const ttl = childClaimTtlMs(wall);
-  assert.ok(ttl > wall * 1000 + FINISHED_PANE_TTL_MS, `${ttl} must outlive wall + finished-tab retention`);
+  assert.ok(ttl > wall * 1000 + finishedPaneTtl(), `${ttl} must outlive wall + finished-tab retention`);
   assert.equal(childClaimTtlMs(600) < childClaimTtlMs(1800), true, "TTL tracks the budget, monotonic");
   for (const junk of [0, -5, Number.NaN]) {
     assert.ok(childClaimTtlMs(junk) > 0, `${junk} must still yield a positive TTL`);

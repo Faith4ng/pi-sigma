@@ -46,7 +46,16 @@ import type {
   TaskResult,
   TaskStatusView,
 } from "./types.ts";
-import { DEFAULT_REUSE_CONFIG, MAX_ACTIVE_CHILDREN, MAX_ATTEMPTS, MAX_MODEL_TIERS, MAX_REVIVES } from "./types.ts";
+import { MAX_MODEL_TIERS } from "./types.ts";
+import {
+  defaultTimeoutSeconds,
+  maxActiveChildren,
+  maxAttempts,
+  maxRevives,
+  reuseConfig,
+  stalledThresholdMs as configStalledThresholdMs,
+  stalledThresholdMsFor as configStalledThresholdMsFor,
+} from "./config.ts";
 
 /**
  * Compatibility re-export: `main.ts` and `test/revive-model.test.ts` import the
@@ -94,7 +103,7 @@ function positiveMs(value: string | undefined, fallback: number): number {
 
 /** The configured budget, resolved against `env` (exported so the rule itself is testable). */
 export function stalledThresholdMs(env: NodeJS.ProcessEnv = process.env): number {
-  return positiveMs(env.PI_SIGMA_STALLED_MS, DEFAULT_STALLED_THRESHOLD_MS);
+  return configStalledThresholdMs();
 }
 
 /**
@@ -105,12 +114,8 @@ export function stalledThresholdMs(env: NodeJS.ProcessEnv = process.env): number
  * (`PI_SIGMA_STALLED_MS`).
  */
 export function stalledThresholdMsFor(role: SigmaRole, env: NodeJS.ProcessEnv = process.env): number {
-  return role === "fixer"
-    ? positiveMs(env.PI_SIGMA_STALLED_MS_FIXER, DEFAULT_FIXER_STALLED_THRESHOLD_MS)
-    : stalledThresholdMs(env);
+  return configStalledThresholdMsFor(role);
 }
-
-export const STALLED_THRESHOLD_MS = stalledThresholdMs();
 
 /**
  * Transient signals that refresh activity but never become durable board text.
@@ -240,7 +245,7 @@ export class TaskManager {
   private stalledTimer: NodeJS.Timeout | undefined;
 
   constructor(options: TaskManagerOptions) {
-    this.options = { reuse: DEFAULT_REUSE_CONFIG, ...options };
+    this.options = { reuse: reuseConfig(), ...options };
     for (const task of options.store.list(options.parentSessionPath)) this.records.set(task.taskId, task);
     this.initializePersistedRecords();
     this.recoverStaleTasks();
@@ -1035,8 +1040,9 @@ export class TaskManager {
     if (this.active.has(task.taskId)) {
       throw new Error(`task ${task.taskId} is still shutting down its previous child process; wait for terminal settlement before reviving`);
     }
-    if ((task.reviveCount ?? 0) >= MAX_REVIVES) {
-      throw new Error(`task ${task.taskId} reached the revive limit (${MAX_REVIVES})`);
+    const reviveLimit = maxRevives();
+    if ((task.reviveCount ?? 0) >= reviveLimit) {
+      throw new Error(`task ${task.taskId} reached the revive limit (${reviveLimit})`);
     }
     const message = request.message.trim();
     if (!message) throw new Error("revive message must not be empty");
@@ -1405,7 +1411,7 @@ export class TaskManager {
     if (this.pumping) return;
     this.pumping = true;
     try {
-      while (this.active.size < MAX_ACTIVE_CHILDREN && this.queue.length > 0) {
+      while (this.active.size < maxActiveChildren() && this.queue.length > 0) {
         const taskId = this.queue.shift();
         if (!taskId) continue;
         const task = this.records.get(taskId);
@@ -1440,7 +1446,10 @@ export class TaskManager {
     const scratchRoot = task.scratchRoot ?? createTaskScratchRoot(task.taskId);
     task.scratchRoot = scratchRoot;
     const isRevive = Boolean(pendingRevive);
-    const maxRunAttempts = isRevive ? 1 : MAX_ATTEMPTS;
+    // Snapshotted for the whole run: the phase strings below are persisted, so a
+    // mid-run budget change must not rewrite the denominator on a later attempt.
+    const configuredAttempts = maxAttempts();
+    const maxRunAttempts = isRevive ? 1 : configuredAttempts;
     let runAttempt = 0;
     let lastTransientPersistAt = 0;
 
@@ -1479,7 +1488,7 @@ export class TaskManager {
       task.startedAt ??= new Date().toISOString();
       task.currentPhase = isRevive
         ? `starting revived attempt ${task.attemptNumber}`
-        : `starting automatic attempt ${runAttempt}/${MAX_ATTEMPTS}`;
+        : `starting automatic attempt ${runAttempt}/${configuredAttempts}`;
       task.updatedAt = new Date().toISOString();
       this.persist(task);
       this.emitProgress(task, { phase: task.currentPhase }, submitOptions);
@@ -1780,7 +1789,7 @@ export class TaskManager {
         && !signal.aborted;
       if (canRetry) {
         task.status = "retrying";
-        task.currentPhase = `retryable ${result.failureKind ?? "infrastructure"} failure; starting a new sibling (${runAttempt + 1}/${MAX_ATTEMPTS})`;
+        task.currentPhase = `retryable ${result.failureKind ?? "infrastructure"} failure; starting a new sibling (${runAttempt + 1}/${configuredAttempts})`;
         task.updatedAt = new Date().toISOString();
         this.persist(task);
         this.emitProgress(task, { phase: task.currentPhase }, submitOptions);
@@ -1901,7 +1910,7 @@ export class TaskManager {
    */
   private isReusable(task: TaskRecord): boolean {
     if (!isTaskTerminal(task.status)) return false;
-    if ((task.reviveCount ?? 0) >= MAX_REVIVES) return false;
+    if ((task.reviveCount ?? 0) >= maxRevives()) return false;
     const finishedAt = Date.parse(task.finishedAt ?? task.updatedAt);
     if (!Number.isFinite(finishedAt)) return false;
     const windowMs = this.options.reuse.windowMinutes * 60_000;
@@ -2204,7 +2213,7 @@ function isTaskTerminal(status: TaskRecord["status"]): status is "completed" | "
 }
 
 function clampTimeout(value: number | undefined): number {
-  if (!Number.isFinite(value)) return 30 * 60;
+  if (!Number.isFinite(value)) return defaultTimeoutSeconds();
   return Math.max(1, Math.min(24 * 60 * 60, Math.floor(value as number)));
 }
 
@@ -2322,10 +2331,10 @@ function failureReport(task: TaskRecord): string {
     "## Next steps",
     "",
     "Inspect the preserved attempt metadata and child sessions with subagent_status, /tasks, or /live before continuing.",
-    hasPreservedSession && (task.reviveCount ?? 0) < MAX_REVIVES
+    hasPreservedSession && (task.reviveCount ?? 0) < maxRevives()
       ? "If the failure or cancellation cause is now understood, use subagent with resume to continue the preserved child session without changing role or permissions."
-      : (task.reviveCount ?? 0) >= MAX_REVIVES
-        ? `The task has reached its revive limit (${MAX_REVIVES}); dispatch materially revised work as a new task.`
+      : (task.reviveCount ?? 0) >= maxRevives()
+        ? `The task has reached its revive limit (${maxRevives()}); dispatch materially revised work as a new task.`
         : "No preserved child session is available; dispatch materially revised work as a new task.",
     "Re-dispatch rules: an identical unreconciled re-dispatch will be suppressed by the duplicate guard. Adjust the task scope, evidence, role, or permissions before retrying; use allowDuplicate only when an external failure has been fixed and a clean rerun is intentional.",
     ...(looksLikeProviderQuotaError(latestErrorText(task))
@@ -2378,10 +2387,10 @@ function cancellationReport(task: TaskRecord, reason?: string): string {
     "",
     "## Next steps",
     "",
-    preservedSessionPath && (task.reviveCount ?? 0) < MAX_REVIVES
+    preservedSessionPath && (task.reviveCount ?? 0) < maxRevives()
       ? "Use subagent with resume only when there is a concrete reason the preserved child session can now continue."
-      : (task.reviveCount ?? 0) >= MAX_REVIVES
-        ? `The task has reached its revive limit (${MAX_REVIVES}); dispatch materially revised work as a new task.`
+      : (task.reviveCount ?? 0) >= maxRevives()
+        ? `The task has reached its revive limit (${maxRevives()}); dispatch materially revised work as a new task.`
         : "No preserved child session is available; dispatch materially revised work as a new task.",
     "",
   ].join("\n");

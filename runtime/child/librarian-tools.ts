@@ -441,7 +441,7 @@ export async function assertSafeWebUrl(
   if (blocked) {
     const detail = describeBlockedAddress(blocked);
     const remediation = detail.coveringCidr
-      ? `; if this is your transparent proxy's fake-IP range, add "${detail.coveringCidr}" to PI_SIGMA_TRUSTED_EGRESS_CIDRS (IPv4/IPv6 CIDRs, comma-separated)${detail.coveringCidr === "fc00::/7" ? " (this trusts the broad ULA range)" : ""} or set PI_SIGMA_EGRESS_TRUST=proxy`
+      ? `; if this is your transparent proxy's fake-IP range, add "${detail.coveringCidr}" to librarian.trustedEgressCidrs in the settings file${detail.coveringCidr === "fc00::/7" ? " (this trusts the broad ULA range)" : ""} (or set librarian.egressTrust to "proxy"), then respawn the task — both are on the /pi-sigma panel`
       : "";
     throw new WebFetchPolicyError(`web_fetch blocked ${hostname}: ${blocked} is ${detail.reason}${remediation}`);
   }

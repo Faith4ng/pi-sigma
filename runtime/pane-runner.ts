@@ -35,6 +35,7 @@ import {
   toPaneLabel,
 } from "./herdr.ts";
 import { claimTab, classifyClaim, pruneTabClaims, readTabClaim, releaseTabClaim } from "./tab-claims.ts";
+import { doneGraceMs as configDoneGraceMs, egressTrust, finishedPaneTtlMs, trustedEgressCidrs, webProvider } from "./config.ts";
 import { decodeBlockedSignal, withWaitingMark } from "./blocked-policy.ts";
 // The wire format of the generation token has exactly one home — the child side
 // that writes it. Importing the parser instead of re-deriving it here is what
@@ -208,7 +209,17 @@ export function paneLivenessEvidence(
 // outlive the tab. Orphans are swept at extension registration and on throttled
 // Job Board reads, while spawn keeps a once-per-parent fallback. Override with
 // PI_SIGMA_TAB_TTL_MS (0 closes finished tabs immediately after the report).
-export const FINISHED_PANE_TTL_MS = Number(process.env.PI_SIGMA_TAB_TTL_MS ?? 5 * 60_000);
+/**
+ * Finished-tab retention, resolved per call from settings then env then default.
+ *
+ * Kept as a function rather than a module constant: the value is materialized
+ * twice for one tab (the on-disk claim TTL at spawn and the close timer at
+ * teardown), and a module-level snapshot would freeze both at import time.
+ * Callers that need both to agree read it once and pass the value down.
+ */
+export function finishedPaneTtl(): number {
+  return finishedPaneTtlMs();
+}
 
 /** Minimum distance between opportunistic child-tab sweeps. */
 export const CHILD_TAB_SWEEP_THROTTLE_MS = 60_000;
@@ -226,9 +237,9 @@ const CLAIM_GRACE_MS = 10 * 60_000;
  * Deriving it from the budget keeps the guarantee the fence needs: a claim never
  * expires before the child could have finished plus its retention window.
  */
-export function childClaimTtlMs(timeoutSeconds: number): number {
+export function childClaimTtlMs(timeoutSeconds: number, ttlMs: number = finishedPaneTtl()): number {
   const wall = Number.isFinite(timeoutSeconds) && timeoutSeconds > 0 ? timeoutSeconds : 1;
-  return wall * 1000 + FINISHED_PANE_TTL_MS + CLAIM_GRACE_MS;
+  return wall * 1000 + ttlMs + CLAIM_GRACE_MS;
 }
 
 /** Default width of the V13 mid-run-`done` grace window. */
@@ -242,10 +253,7 @@ export const DEFAULT_DONE_GRACE_MS = 30_000;
  * `blocked-policy.ts`'s `positiveNumber`, with 0 allowed on purpose).
  */
 export function doneGraceMs(env: NodeJS.ProcessEnv = process.env): number {
-  const raw = env.PI_SIGMA_DONE_GRACE_MS?.trim();
-  if (raw === undefined || raw === "") return DEFAULT_DONE_GRACE_MS;
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : DEFAULT_DONE_GRACE_MS;
+  return configDoneGraceMs();
 }
 
 /** Monotonic milliseconds; immune to a wall-clock adjustment mid-window. Falls
@@ -819,12 +827,14 @@ export function childEnv(options: ChildRunOptions): Record<string, string> {
     // explicit env map. Web credentials and the web provider selection are
     // likewise selected by the parent, sent only to librarians, and cannot be
     // added by a child session itself.
-    PI_SIGMA_TRUSTED_EGRESS_CIDRS: process.env.PI_SIGMA_TRUSTED_EGRESS_CIDRS ?? "",
-    PI_SIGMA_EGRESS_TRUST: process.env.PI_SIGMA_EGRESS_TRUST ?? "",
+    // Resolved here rather than copied raw: the parent is the only side that can
+    // see the settings document, and the child keeps its env-only reader.
+    PI_SIGMA_TRUSTED_EGRESS_CIDRS: trustedEgressCidrs(),
+    PI_SIGMA_EGRESS_TRUST: egressTrust(),
     ...(options.role === "librarian" ? {
       EXA_API_KEY: process.env.EXA_API_KEY ?? "",
       TAVILY_API_KEY: process.env.TAVILY_API_KEY ?? "",
-      PI_SIGMA_WEB_PROVIDER: process.env.PI_SIGMA_WEB_PROVIDER ?? "",
+      PI_SIGMA_WEB_PROVIDER: webProvider(),
     } : {}),
   };
 }
@@ -1163,6 +1173,7 @@ function retainFinishedChildTab(
   herdr: Herdr,
   agentTarget: string,
   tabId: string,
+  retentionMs: number,
   onCleanupWarning?: (message: string) => void,
 ): void {
   const retained = {} as RetainedChildTab;
@@ -1172,7 +1183,7 @@ function retainFinishedChildTab(
     void closeLater(herdr, agentTarget, tabId, 0, onCleanupWarning).then((closed) => {
       if (closed) releaseTabClaim(tabId);
     });
-  }, FINISHED_PANE_TTL_MS);
+  }, retentionMs);
   Object.assign(retained, { herdr, agentTarget, tabId, timer, onCleanupWarning });
   forgetRetainedChildTab(tabId);
   retainedChildTabs.set(tabId, retained);
@@ -1411,8 +1422,11 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
       void closeLater(herdr, agentTarget, tabId, 0);
       return;
     }
-    claimTab(tabId!, { paneId: paneId!, label, ttlMs: FINISHED_PANE_TTL_MS + 60_000 });
-    retainFinishedChildTab(herdr, agentTarget, tabId!, (message) => {
+    // One read for both effects: the claim fence and the close timer must agree,
+    // and a settings edit made mid-run must not desynchronize them.
+    const retentionMs = finishedPaneTtl();
+    claimTab(tabId!, { paneId: paneId!, label, ttlMs: retentionMs + 60_000 });
+    retainFinishedChildTab(herdr, agentTarget, tabId!, retentionMs, (message) => {
       note(message);
       progress("tab cleanup warning", message);
     });

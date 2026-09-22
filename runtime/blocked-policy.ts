@@ -1,3 +1,4 @@
+import { blockedNotifyLimit as configBlockedNotifyLimit, blockedRepeatMs as configBlockedRepeatMs } from "./config.ts";
 /**
  * H5 (DESIGN-v2 §9) — 「blocked 等待真人」的纯规则。
  *
@@ -169,16 +170,13 @@ export function blockedBridgeEnabled(env: NodeJS.ProcessEnv = process.env): bool
 export const DEFAULT_BLOCKED_REPEAT_MS = 300_000;
 export const DEFAULT_BLOCKED_NOTIFY_LIMIT = 6;
 
-export function blockedRepeatMs(env: NodeJS.ProcessEnv = process.env): number {
-  return positiveNumber(env.PI_SIGMA_BLOCKED_REPEAT_MS, DEFAULT_BLOCKED_REPEAT_MS);
+export function blockedRepeatMs(): number {
+  return configBlockedRepeatMs();
 }
 
 /** `0` is a legal value: silence, with the waiting state still on the board. */
-export function blockedNotifyLimit(env: NodeJS.ProcessEnv = process.env): number {
-  const raw = env.PI_SIGMA_BLOCKED_NOTIFY_LIMIT?.trim();
-  if (raw === undefined || raw === "") return DEFAULT_BLOCKED_NOTIFY_LIMIT;
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : DEFAULT_BLOCKED_NOTIFY_LIMIT;
+export function blockedNotifyLimit(): number {
+  return configBlockedNotifyLimit();
 }
 
 export interface BlockedSchedule {

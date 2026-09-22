@@ -18,6 +18,7 @@
  * cycle: the tier-1 judgement and its notice wording exist in one copy each.
  */
 import { pinDroppedNotice, splitModelRef, splitThinkingSuffix, vetModelReference } from "./model-default.ts";
+import { modelFallbackBudget as configModelFallbackBudget } from "./config.ts";
 import {
   MAX_MODEL_FALLBACKS,
   MAX_MODEL_TIERS,
@@ -107,26 +108,14 @@ export function looksLikeProviderQuotaError(text: string | undefined): boolean {
 const INVALID_FALLBACK_ENV_NOTED = new Set<string>();
 
 /**
- * Read the `PI_SIGMA_MODEL_FALLBACKS` cap. Unset → `MAX_MODEL_FALLBACKS`;
- * `off`/`0` → 0; `1`/`2` → that value; anything else (including `9`, `junk`)
- * → the default cap plus a notice, **never a throw**: dispatch must not fail
- * because of a misconfigured env.
+ * The fallback cap, read from the settings file.
+ *
+ * The value is clamped to 0..`MAX_MODEL_FALLBACKS` on load, so an impossible
+ * request never reaches dispatch — the cap can only shrink the declared chain,
+ * which is the property the tier resolver relies on.
  */
-export function modelFallbackBudget(env: NodeJS.ProcessEnv = process.env): ModelFallbackBudget {
-  const value = env.PI_SIGMA_MODEL_FALLBACKS?.trim();
-  if (!value) return { cap: MAX_MODEL_FALLBACKS };
-  if (value === "off" || value === "0") return { cap: 0 };
-  if (value === "1" || value === "2") return { cap: Number(value) };
-  const notice = `PI_SIGMA_MODEL_FALLBACKS=${value} is not one of off|0|1|2; the declared fallback chain is used unchanged.`;
-  if (!INVALID_FALLBACK_ENV_NOTED.has(value)) {
-    INVALID_FALLBACK_ENV_NOTED.add(value);
-    try {
-      process.stderr.write(`[pi-sigma] ${notice}\n`);
-    } catch {
-      // Reporting must never become the crash itself.
-    }
-  }
-  return { cap: MAX_MODEL_FALLBACKS, notice };
+export function modelFallbackBudget(): ModelFallbackBudget {
+  return { cap: configModelFallbackBudget().cap };
 }
 
 /**

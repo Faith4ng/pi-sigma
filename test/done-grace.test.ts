@@ -17,9 +17,26 @@ import assert from "node:assert/strict";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { tempDir, test } from "./temp-dir.ts";
+import { tempDir, test as rawTest } from "./temp-dir.ts";
+
+// Wrap the harness so every drive() override is undone as soon as the test ends.
+const test = (name: string, fn: Parameters<typeof rawTest>[1]) =>
+  rawTest(name, async (context) => {
+    try {
+      await fn(context);
+    } finally {
+      while (driveRestores.length) driveRestores.pop()!();
+    }
+  });
 import { runPaneChild, __testOnly, createDoneWindow, doneGraceMs, doneVerdict, DEFAULT_DONE_GRACE_MS } from "../runtime/pane-runner.ts";
+import { invalidateSettingsCache, loadSettings, saveSettings } from "../runtime/settings.ts";
 import type { ChildInterruptOutcome, ChildRunOptions, ProgressUpdate } from "../runtime/types.ts";
+import { isolateAgentDir } from "./isolate-agent-dir.ts";
+
+// The grace window and the librarian egress/provider values resolve through the
+// settings layer, so the developer's real pi-sigma.json must not decide these
+// suites. Point the agent dir at a throwaway directory for the whole process.
+isolateAgentDir();
 
 const user = (text: string) => ({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
 const assistant = (...blocks: any[]) => ({ type: "message", message: { role: "assistant", content: blocks } });
@@ -176,6 +193,9 @@ interface DriveOptions {
   timeoutSeconds?: number;
 }
 
+/** Undo the settings each drive() call applied, in reverse order. */
+const driveRestores: Array<() => void> = [];
+
 async function drive(steps: Step[], env: Record<string, string> = {}, driveOptions: DriveOptions = {}): Promise<{
   result: Awaited<ReturnType<typeof runPaneChild>>;
   phases: string[];
@@ -189,7 +209,24 @@ async function drive(steps: Step[], env: Record<string, string> = {}, driveOptio
   const taskId = randomUUID();
   // runPaneChild claims the child tab in the process-wide store; without this
   // redirect every driven run leaves a real /tmp/pi-sigma/tab-claims file.
-  const merged = { PI_SIGMA_TMP_ROOT: tempDir("sigma-done-grace-claims-"), ...env };
+  // `PI_SIGMA_TMP_ROOT` is runtime plumbing (where the tab-claim store lives) and
+  // stays an env var. The grace window is configuration, so it is written to the
+  // settings file for this run.
+  const grace = env.PI_SIGMA_DONE_GRACE_MS;
+  if (grace !== undefined) {
+    const settings = loadSettings().settings;
+    settings.supervision.doneGraceMs = Number(grace);
+    saveSettings(settings);
+    invalidateSettingsCache();
+    // Scoped to this drive() call: a leaked window would decide the next test.
+    driveRestores.push(() => {
+      const restore = loadSettings().settings;
+      restore.supervision.doneGraceMs = DEFAULT_DONE_GRACE_MS;
+      saveSettings(restore);
+      invalidateSettingsCache();
+    });
+  }
+  const merged = { PI_SIGMA_TMP_ROOT: tempDir("sigma-done-grace-claims-") };
   const previous = { ...envSnapshot(Object.keys(merged)) };
   for (const [key, value] of Object.entries(merged)) process.env[key] = value;
   const fake = makeFake(sessionDir, sessionId, steps, {
@@ -501,16 +538,27 @@ test("a dead pane still terminates a parent-interrupted run instead of hanging f
 
 // ── the knobs and the backstops the loop above relies on ──────────────────────
 
-test("PI_SIGMA_DONE_GRACE_MS defaults to 30s, allows 0 as the kill switch, never propagates junk", () => {
+test("the done grace window defaults to 30s, allows 0 as the kill switch, and clamps junk", () => {
   assert.equal(DEFAULT_DONE_GRACE_MS, 30_000);
-  assert.equal(doneGraceMs({}), DEFAULT_DONE_GRACE_MS);
-  assert.equal(doneGraceMs({ PI_SIGMA_DONE_GRACE_MS: "" }), DEFAULT_DONE_GRACE_MS);
-  assert.equal(doneGraceMs({ PI_SIGMA_DONE_GRACE_MS: " 0 " }), 0, "0 must mean 'old behaviour', not 'default'");
-  assert.equal(doneGraceMs({ PI_SIGMA_DONE_GRACE_MS: "45000" }), 45_000);
-  assert.equal(doneGraceMs({ PI_SIGMA_DONE_GRACE_MS: "45.9" }), 45, "floored, never fractional");
-  for (const junk of ["abc", "NaN", "-1", "12.5.7", "Infinity", " "]) {
-    assert.equal(doneGraceMs({ PI_SIGMA_DONE_GRACE_MS: junk }), DEFAULT_DONE_GRACE_MS, junk);
+  assert.equal(doneGraceMs(), DEFAULT_DONE_GRACE_MS);
+  const write = (value: unknown) => {
+    const current = loadSettings().settings;
+    (current.supervision as { doneGraceMs: unknown }).doneGraceMs = value;
+    saveSettings(current);
+    invalidateSettingsCache();
+  };
+  write(0);
+  assert.equal(doneGraceMs(), 0, "0 must mean 'old behaviour', not 'default'");
+  write(45_000);
+  assert.equal(doneGraceMs(), 45_000);
+  // An unparseable value is clamped on load, never propagated. `-1` and `null`
+  // clamp to the legal floor (0), which is a value, not a fallback.
+  for (const junk of ["abc", "NaN", "Infinity", null]) {
+    write(junk);
+    assert.equal(doneGraceMs(), DEFAULT_DONE_GRACE_MS, String(junk));
   }
+  write(-1);
+  assert.equal(doneGraceMs(), 0, "a negative window clamps to the legal floor");
 });
 
 test("the grace is measured on a monotonic clock and closes on a dead pane immediately", () => {

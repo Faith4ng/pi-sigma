@@ -1,0 +1,311 @@
+import assert from "node:assert/strict";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { TestContext } from "node:test";
+import {
+  DEFAULT_SETTINGS,
+  applyRoleOverride,
+  clampSettings,
+  defaultSettings,
+  loadSettings,
+  saveSettings,
+  settingsPath,
+  withRoleAxis,
+} from "../runtime/settings.ts";
+import {
+  applyEditedValue,
+  fieldsForGroup,
+  formatFieldValue,
+  groupLabel,
+  pick,
+  readPath,
+  saveFailureMessage,
+  SIGMA_GROUPS,
+  SIGMA_SETTING_FIELDS,
+  withPath,
+} from "../runtime/sigma-ui.ts";
+import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { Component, KeybindingsManager, TUI } from "@earendil-works/pi-tui";
+import { registerRoleSettingsCommand } from "../runtime/role-settings.ts";
+import { tempDir, test } from "./temp-dir.ts";
+import { SigmaSettingsUi } from "../runtime/sigma-ui.ts";
+
+interface SettingsComponent extends Component {
+  handleInput(data: string): void;
+}
+
+/** Register the command on a stub API and return the captured registration. */
+function registered(): { run: (ctx: ExtensionContext) => void } {
+  let handler: ((args: string, ctx: ExtensionContext) => void | Promise<void>) | undefined;
+  const pi = {
+    registerCommand: (_name: string, options: { handler: typeof handler }) => { handler = options.handler; },
+  } as unknown as ExtensionAPI;
+  registerRoleSettingsCommand(pi);
+  assert.ok(handler);
+  return { run: (ctx) => void handler!("", ctx) };
+}
+
+function useAgentDir(context: TestContext): string {
+  const dir = tempDir("sigma-settings-agent-");
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  context.after(() => {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+  });
+  return dir;
+}
+
+test("missing settings file backs the defaults without creating the file", (context) => {
+  const dir = useAgentDir(context);
+  const loaded = loadSettings();
+  assert.deepEqual(loaded.settings, DEFAULT_SETTINGS);
+  assert.deepEqual(loaded.warnings, []);
+  assert.equal(settingsPath(), join(dir, "pi-sigma.json"));
+  assert.throws(() => readFileSync(join(dir, "pi-sigma.json"), "utf8"));
+});
+
+test("a full document round-trips through save and load", (context) => {
+  useAgentDir(context);
+  const settings = defaultSettings();
+  settings.panes.finishedPaneTtlMs = 60_000;
+  settings.notifications.stalledPush = false;
+  settings.limits.modelFallbacks = 1;
+  settings.librarian.webProvider = "tavily";
+  assert.equal(saveSettings(settings), true);
+  const loaded = loadSettings();
+  assert.deepEqual(loaded.settings, settings);
+  assert.deepEqual(loaded.warnings, []);
+});
+
+test("the expanded file stays readable by the legacy role-config reader", (context) => {
+  const dir = useAgentDir(context);
+  const settings = defaultSettings();
+  settings.roles.explorer = { model: "alpha/model-a", thinking: "high" };
+  saveSettings(settings);
+  // Unknown top-level groups must not disturb the older `{ version, roles }` reader.
+  const written = JSON.parse(readFileSync(join(dir, "pi-sigma.json"), "utf8"));
+  assert.equal(written.version, 1);
+  assert.deepEqual(written.roles, { explorer: { model: "alpha/model-a", thinking: "high" } });
+});
+
+test("broken fields clamp back to defaults while valid siblings survive", (context) => {
+  useAgentDir(context);
+  const path = settingsPath();
+  mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(path, JSON.stringify({
+    version: 1,
+    limits: { maxActiveChildren: 999, maxAttempts: "nope", modelFallbacks: 7 },
+    panes: { finishedPaneTtlMs: -5 },
+    display: { cardLines: 500 },
+    librarian: { webProvider: "bing" },
+  }), "utf8");
+
+  const loaded = loadSettings();
+  assert.equal(loaded.settings.limits.maxActiveChildren, 32);
+  assert.equal(loaded.settings.limits.maxAttempts, 3);
+  assert.equal(loaded.settings.limits.modelFallbacks, 2);
+  assert.equal(loaded.settings.panes.finishedPaneTtlMs, 0);
+  assert.equal(loaded.settings.display.cardLines, 20);
+  assert.equal(loaded.settings.librarian.webProvider, "exa");
+});
+
+test("an unparseable or wrongly versioned document degrades to defaults with one warning", (context) => {
+  useAgentDir(context);
+  const path = settingsPath();
+  mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(path, "{ not json", "utf8");
+  const broken = loadSettings();
+  assert.deepEqual(broken.settings, DEFAULT_SETTINGS);
+  assert.equal(broken.warnings.length, 1);
+
+  writeFileSync(path, JSON.stringify({ version: 2 }), "utf8");
+  const versioned = loadSettings();
+  assert.deepEqual(versioned.settings, DEFAULT_SETTINGS);
+  assert.equal(versioned.warnings.length, 1);
+});
+
+test("clampSettings is idempotent and never invents a value", (context) => {
+  useAgentDir(context);
+  const once = clampSettings(defaultSettings());
+  const twice = clampSettings(once);
+  assert.deepEqual(once, twice);
+  assert.deepEqual(once, DEFAULT_SETTINGS);
+});
+
+test("role axis writers stay immutable and drop an emptied override", (context) => {
+  useAgentDir(context);
+  const base = defaultSettings();
+  const withModel = withRoleAxis(base, "fixer", "model", "a/b");
+  assert.deepEqual(base.roles, {});
+  assert.deepEqual(withModel.roles.fixer, { model: "a/b" });
+  const cleared = withRoleAxis(withModel, "fixer", "model", undefined);
+  assert.deepEqual(cleared.roles, {});
+  const emptied = applyRoleOverride(withModel, "fixer", {});
+  assert.deepEqual(emptied.roles, {});
+  assert.notEqual(withModel.roles, base.roles);
+});
+
+test("every catalog field declares a distinct key and a known group", (context) => {
+  useAgentDir(context);
+  const keys = SIGMA_SETTING_FIELDS.map((field) => field.key);
+  assert.equal(new Set(keys).size, keys.length, "duplicate setting key");
+  assert.equal(SIGMA_SETTING_FIELDS.length, 27);
+  for (const field of SIGMA_SETTING_FIELDS) {
+    assert.ok((SIGMA_GROUPS as readonly string[]).includes(field.group), `unknown group ${field.group}`);
+    // Every string is bilingual: a missing side would render as `undefined`.
+    assert.ok(field.label.zh.length > 0 && field.label.en.length > 0, `${field.key} needs a bilingual label`);
+    assert.ok(field.description.zh.length > 0 && field.description.en.length > 0, `${field.key} needs a bilingual description`);
+    // Every non-role catalog key must address a default, or the panel renders "(default)".
+    // Role axes legitimately default to *absent*, which is their "inherit" state.
+    if (!field.key.startsWith("roles.")) {
+      assert.notEqual(readPath(DEFAULT_SETTINGS, field.key), undefined, `${field.key} is not in the defaults`);
+    }
+  }
+  assert.equal(
+    SIGMA_GROUPS.reduce((total, group) => total + fieldsForGroup(group).length, 0),
+    SIGMA_SETTING_FIELDS.length,
+    "a field is not reachable from its group",
+  );
+});
+
+test("withPath addresses nested leaves and deletes on undefined", (context) => {
+  useAgentDir(context);
+  const base = defaultSettings();
+  const updated = withPath(base, "notifications.stalledPushLimit", 5);
+  assert.equal(readPath(updated, "notifications.stalledPushLimit"), 5);
+  assert.equal(readPath(base, "notifications.stalledPushLimit"), 2, "withPath must not mutate");
+  const deleted = withPath(base, "roles.explorer.model", undefined);
+  assert.equal(readPath(deleted, "roles.explorer.model"), undefined);
+});
+
+test("edited values are clamped, typed, and rejected when unparseable", (context) => {
+  useAgentDir(context);
+  const base = defaultSettings();
+  const byKey = new Map(SIGMA_SETTING_FIELDS.map((field) => [field.key, field]));
+
+  const ttl = applyEditedValue(base, byKey.get("panes.finishedPaneTtlMs")!, "999999999");
+  assert.equal(readPath(ttl, "panes.finishedPaneTtlMs"), 86_400_000);
+
+  const push = applyEditedValue(base, byKey.get("notifications.stalledPush")!, "false");
+  assert.equal(readPath(push, "notifications.stalledPush"), false);
+
+  // A numeric enum must survive as a number, not the string its option list carries.
+  const fallbacks = applyEditedValue(base, byKey.get("limits.modelFallbacks")!, "1");
+  assert.equal(readPath(fallbacks, "limits.modelFallbacks"), 1);
+
+  assert.equal(applyEditedValue(base, byKey.get("limits.maxAttempts")!, "not-a-number"), undefined);
+
+  const inherit = applyEditedValue(base, byKey.get("librarian.egressTrust")!, "");
+  // Clamping materializes every field, so "inherit" lands on the declared default.
+  assert.equal(readPath(inherit, "librarian.egressTrust"), "");
+});
+
+test("formatFieldValue renders units, toggles, and inherit states", (context) => {
+  useAgentDir(context);
+  const settings = defaultSettings();
+  const byKey = new Map(SIGMA_SETTING_FIELDS.map((field) => [field.key, field]));
+  assert.equal(formatFieldValue(byKey.get("panes.finishedPaneTtlMs")!, settings), "300000 ms (5m)");
+  assert.equal(formatFieldValue(byKey.get("notifications.stalledPush")!, settings), "on");
+  assert.equal(formatFieldValue(byKey.get("roles.explorer.model")!, settings), "(继承)");
+  assert.equal(formatFieldValue(byKey.get("roles.explorer.thinking")!, settings), "(继承)");
+  assert.equal(formatFieldValue(byKey.get("limits.reuseWindowMinutes")!, settings), "120m");
+  // The same row follows the panel language.
+  assert.equal(formatFieldValue(byKey.get("roles.explorer.model")!, settings, "en"), "(inherit)");
+  assert.equal(formatFieldValue(byKey.get("language")!, settings, "en"), "中文");
+});
+
+test("the panel language defaults to Chinese and is itself a setting", (context) => {
+  useAgentDir(context);
+  const base = defaultSettings();
+  assert.equal(base.language, "zh");
+
+  const byKey = new Map(SIGMA_SETTING_FIELDS.map((field) => [field.key, field]));
+  const languageField = byKey.get("language")!;
+  assert.equal(languageField.group, "language");
+  assert.deepEqual(languageField.control, { type: "enum", options: ["zh", "en"], labels: { zh: "中文", en: "English" } });
+
+  // Switching it to English persists and immediately localizes the panel strings.
+  const english = applyEditedValue(base, languageField, "en")!;
+  assert.equal(english.language, "en");
+  assert.equal(formatFieldValue(byKey.get("notifications.stalledPush")!, english), "on");
+  assert.equal(pick({ zh: "角色", en: "Roles" }, english.language), "Roles");
+  assert.equal(groupLabel("language", english.language), "Language");
+  assert.match(saveFailureMessage("en", "/tmp/x"), /could not be saved/);
+  assert.match(saveFailureMessage("zh", "/tmp/x"), /无法保存/);
+
+  // A garbage language falls back to Chinese rather than breaking the load.
+  const fallback = clampSettings({ ...base, language: "fr" as never });
+  assert.equal(fallback.language, "zh");
+});
+
+test("every group renders a localized name in both languages", (context) => {
+  useAgentDir(context);
+  for (const group of SIGMA_GROUPS) {
+    assert.ok(groupLabel(group, "zh").length > 0, `${group} needs a Chinese name`);
+    assert.ok(groupLabel(group, "en").length > 0, `${group} needs an English name`);
+  }
+  assert.equal(SIGMA_GROUPS[SIGMA_GROUPS.length - 1], "language");
+});
+
+test("every tab renders the same fixed height, whatever its field count", async (context) => {
+  useAgentDir(context);
+  const ui = await openInteractiveWithoutClosing();
+  const heights: number[] = [];
+  for (const group of SIGMA_GROUPS) {
+    heights.push(ui.render(100).length);
+    ui.handleInput("\x1b[C"); // next tab
+  }
+  assert.equal(new Set(heights).size, 1, `tab heights must not vary: ${heights.join(", ")}`);
+  assert.ok(heights[0]! > 0);
+});
+
+test("an overflowing tab scrolls the window and reports its position on the hint line", async (context) => {
+  useAgentDir(context);
+  const ui = await openInteractiveWithoutClosing();
+  // Rows 4..8 are the fixed list body (title, tab strip, config path, blank).
+  const rows = () => ui.render(100).slice(4, 9);
+  assert.match(rows()[0]!, /explorer · 模型/, "starts at the top");
+
+  // Six fields but five rows: the position is reported on the hint line, not in
+  // an extra list row, which is what keeps the height constant.
+  const first = ui.render(100);
+  assert.match(first[10]!, /\(1\/6\)/, "the hint line carries the position");
+  assert.equal(rows().length, 5);
+
+  for (let i = 0; i < 5; i += 1) ui.handleInput("\x1b[B");
+  const body = rows().join("\n");
+  assert.match(body, /fixer · 思考档位/, "the window scrolled to keep the selection visible");
+  assert.doesNotMatch(body, /\(6\/6\)/, "the overflow row must not be rendered as a list row");
+  assert.equal(ui.render(100).length, first.length, "scrolling never changes the height");
+});
+
+/** Open the panel and return its component without closing it. */
+async function openInteractiveWithoutClosing(): Promise<SettingsComponent> {
+  const { run } = registered();
+  let component: SettingsComponent | undefined;
+  const tui = { requestRender() {} } as TUI;
+  const ctx = {
+    hasUI: true,
+    mode: "tui",
+    scopedModels: [],
+    modelRegistry: { getAvailable: () => [] },
+    ui: {
+      notify: () => {},
+      custom: (
+        factory: (tui: TUI, theme: Theme, kb: KeybindingsManager, done: (v: void) => void) => Component,
+      ) => {
+        const stubTheme = {
+          fg: (_c: string, text: string) => text,
+          bg: (_c: string, text: string) => text,
+          bold: (text: string) => text,
+        } as unknown as Theme;
+        component = factory(tui, stubTheme, {} as KeybindingsManager, () => {}) as SettingsComponent;
+        return Promise.resolve();
+      },
+    },
+  } as unknown as ExtensionContext;
+  run(ctx);
+  assert.ok(component);
+  return component;
+}

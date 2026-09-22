@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { installAutoName } from "./auto-name.ts";
 import { installSessionCompatibility, uninstallSessionCompatibility } from "./compatibility.ts";
+import { interruptPushEnabled, stalledPushEnabled, stalledPushLimit } from "./config.ts";
 import { modelFallbackBudget, resolveModelPlan } from "./model-chain.ts";
 import { vetModelReference } from "./model-default.ts";
 import { loadRoleConfig, resolveRolePin } from "./role-config.ts";
@@ -430,7 +431,8 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       // may separately choose the explicit subagent_interrupt action below.
       onActivityStalled: (task, info) => {
         const count = stalledPushes.get(task.taskId) ?? 0;
-        if (!stalledPushEnabled || count >= STALLED_PUSH_LIMIT) return;
+        // Resolved per event: these are hot toggles, not registration-time pins.
+        if (!stalledPushEnabled() || count >= stalledPushLimit()) return;
         stalledPushes.set(task.taskId, count + 1);
         // Same session guard as the terminal push: never wake a conversation
         // the child was not dispatched from. The observation stays on the
@@ -467,7 +469,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         );
       },
       onChildInterrupted: (task, info) => {
-        if (!interruptPushEnabled) return;
+        if (!interruptPushEnabled()) return;
         if (activeSessionFile && resolve(activeSessionFile) !== key) {
           pushNotifier.notifySuppressed({ kind: "interrupt", role: task.role, taskId: task.taskId, episodeKey: info.at });
           return;
@@ -534,13 +536,6 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
    * wake-up off entirely and leaves the observation as pure board state.
    */
   const stalledPushes = new Map<string, number>();
-  const STALLED_PUSH_LIMIT = (() => {
-    const configured = Number(process.env.PI_SIGMA_STALLED_PUSH_LIMIT ?? 2);
-    return Number.isFinite(configured) && configured >= 0 ? Math.floor(configured) : 2;
-  })();
-  const stalledPushEnabled = process.env.PI_SIGMA_STALLED_PUSH !== "0";
-  /** Report-only; every new aborted transcript record gets its own manager episode. */
-  const interruptPushEnabled = process.env.PI_SIGMA_INTERRUPT_PUSH !== "0";
 
   const suppressPush = (taskIds: readonly string[]): void => {
     for (const taskId of taskIds) pushSuppressed.add(taskId);

@@ -42,6 +42,12 @@ import {
   blockedWaitTitle,
   type BlockedWaitNotice,
 } from "../runtime/push-notify.ts";
+import { invalidateSettingsCache, loadSettings, saveSettings } from "../runtime/settings.ts";
+import { isolateAgentDir, resetSettingsFile } from "./isolate-agent-dir.ts";
+
+// The rhythm knobs now resolve through the settings layer, so the developer's
+// real pi-sigma.json must not decide this suite's defaults.
+isolateAgentDir();
 
 // ─────────────────────────────────────────────────── classification (D1) ────
 
@@ -196,15 +202,28 @@ test("the default rhythm is: immediate, every 5 minutes, silent after 6", () => 
   assert.equal(spent.nextAt, Number.POSITIVE_INFINITY);
 });
 
-test("the rhythm knobs read the documented env names and tolerate garbage", () => {
-  assert.equal(blockedRepeatMs({}), DEFAULT_BLOCKED_REPEAT_MS);
-  assert.equal(blockedRepeatMs({ PI_SIGMA_BLOCKED_REPEAT_MS: "1000" }), 1_000);
-  assert.equal(blockedRepeatMs({ PI_SIGMA_BLOCKED_REPEAT_MS: "nope" }), DEFAULT_BLOCKED_REPEAT_MS);
-  assert.equal(blockedNotifyLimit({}), DEFAULT_BLOCKED_NOTIFY_LIMIT);
-  assert.equal(blockedNotifyLimit({ PI_SIGMA_BLOCKED_NOTIFY_LIMIT: "2" }), 2);
+test("the rhythm knobs come from the settings file and tolerate garbage", () => {
+  assert.equal(blockedRepeatMs(), DEFAULT_BLOCKED_REPEAT_MS);
+  assert.equal(blockedNotifyLimit(), DEFAULT_BLOCKED_NOTIFY_LIMIT);
+  const write = (patch: { repeatMs?: unknown; limit?: unknown }) => {
+    const current = loadSettings().settings;
+    if (patch.repeatMs !== undefined) (current.notifications as { blockedRepeatMs: unknown }).blockedRepeatMs = patch.repeatMs;
+    if (patch.limit !== undefined) (current.notifications as { blockedNotifyLimit: unknown }).blockedNotifyLimit = patch.limit;
+    saveSettings(current);
+    invalidateSettingsCache();
+  };
+  write({ repeatMs: 1_000 });
+  assert.equal(blockedRepeatMs(), 1_000);
+  write({ repeatMs: "nope" });
+  assert.equal(blockedRepeatMs(), DEFAULT_BLOCKED_REPEAT_MS, "junk falls back, never propagates");
+  write({ limit: 2 });
+  assert.equal(blockedNotifyLimit(), 2);
   // `0` is a legal value: no notices at all, the wait still on the board.
-  assert.equal(blockedNotifyLimit({ PI_SIGMA_BLOCKED_NOTIFY_LIMIT: "0" }), 0);
-  assert.equal(blockedNotifyLimit({ PI_SIGMA_BLOCKED_NOTIFY_LIMIT: "-3" }), DEFAULT_BLOCKED_NOTIFY_LIMIT);
+  write({ limit: 0 });
+  assert.equal(blockedNotifyLimit(), 0);
+  write({ limit: -3 });
+  assert.equal(blockedNotifyLimit(), 0, "a negative budget clamps to the legal floor");
+  resetSettingsFile();
 });
 
 /** A clock the test owns, so a 5-minute beat costs nothing. */

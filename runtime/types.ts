@@ -392,9 +392,10 @@ export interface ReuseConfig {
   windowMinutes: number;
 }
 
+/** Built-in reuse geometry. The live value comes from the settings file. */
 export const DEFAULT_REUSE_CONFIG: ReuseConfig = {
-  maxSessionsPerRole: Number(process.env.PI_SIGMA_REUSE_MAX_PER_ROLE ?? 2),
-  windowMinutes: Number(process.env.PI_SIGMA_REUSE_WINDOW_MINUTES ?? 120),
+  maxSessionsPerRole: 2,
+  windowMinutes: 120,
 };
 
 export interface TaskStatusView {

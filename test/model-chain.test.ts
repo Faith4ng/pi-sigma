@@ -11,6 +11,10 @@
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { invalidateSettingsCache, loadSettings, saveSettings } from "../runtime/settings.ts";
+import { isolateAgentDir, resetSettingsFile } from "./isolate-agent-dir.ts";
+
+isolateAgentDir();
 import { resolveChildModel } from "../runtime/model-default.ts";
 import {
   classifyProviderFailure,
@@ -377,41 +381,29 @@ test("evidence is the matched line, trimmed and capped at 200 characters", () =>
 
 // ────────────────────────────────────────────────────── modelFallbackBudget ───
 
-test("modelFallbackBudget parses the env cap: unset/off/0/1/2/9/junk", () => {
-  assert.deepEqual(modelFallbackBudget({}), { cap: MAX_MODEL_FALLBACKS });
-  assert.deepEqual(modelFallbackBudget({ PI_SIGMA_MODEL_FALLBACKS: undefined }), { cap: MAX_MODEL_FALLBACKS });
-  assert.deepEqual(modelFallbackBudget({ PI_SIGMA_MODEL_FALLBACKS: "" }), { cap: MAX_MODEL_FALLBACKS });
-  for (const value of ["off", "0"]) {
-    assert.deepEqual(modelFallbackBudget({ PI_SIGMA_MODEL_FALLBACKS: value }), { cap: 0 }, value);
-  }
-  assert.deepEqual(modelFallbackBudget({ PI_SIGMA_MODEL_FALLBACKS: "1" }), { cap: 1 });
-  assert.deepEqual(modelFallbackBudget({ PI_SIGMA_MODEL_FALLBACKS: "2" }), { cap: 2 });
-  for (const value of ["9", "junk"]) {
-    const budget = modelFallbackBudget({ PI_SIGMA_MODEL_FALLBACKS: value });
-    assert.equal(budget.cap, MAX_MODEL_FALLBACKS, `${value}: cap never exceeds the declared chain`);
-    assert.equal(
-      budget.notice,
-      `PI_SIGMA_MODEL_FALLBACKS=${value} is not one of off|0|1|2; the declared fallback chain is used unchanged.`,
-    );
-  }
-});
-
-test("an invalid env cap reports to stderr once per value, never more", () => {
-  const stderr: string[] = [];
-  const original = process.stderr.write.bind(process.stderr);
-  process.stderr.write = ((chunk: any) => {
-    stderr.push(String(chunk));
-    return true;
-  }) as typeof process.stderr.write;
-  try {
-    for (let round = 0; round < 3; round += 1) {
-      modelFallbackBudget({ PI_SIGMA_MODEL_FALLBACKS: "bogus-once" });
-    }
-  } finally {
-    process.stderr.write = original;
-  }
-  assert.equal(stderr.length, 1, `expected exactly one stderr note, got ${stderr.length}`);
-  assert.match(stderr[0], /PI_SIGMA_MODEL_FALLBACKS=bogus-once is not one of off\|0\|1\|2/);
+test("modelFallbackBudget reads the settings cap and never exceeds the declared chain", () => {
+  assert.deepEqual(modelFallbackBudget(), { cap: MAX_MODEL_FALLBACKS });
+  const write = (value: unknown) => {
+    const current = loadSettings().settings;
+    (current.limits as { modelFallbacks: unknown }).modelFallbacks = value;
+    saveSettings(current);
+    invalidateSettingsCache();
+  };
+  write(0);
+  assert.deepEqual(modelFallbackBudget(), { cap: 0 }, "0 disables the chain");
+  write(1);
+  assert.deepEqual(modelFallbackBudget(), { cap: 1 });
+  write(2);
+  assert.deepEqual(modelFallbackBudget(), { cap: 2 });
+  // A hand-edited cap is clamped on load, so dispatch never sees a value that
+  // would grow the declared chain; junk falls back to the default.
+  write(9);
+  assert.equal(modelFallbackBudget().cap, MAX_MODEL_FALLBACKS, "9 clamps down to the ceiling");
+  write("junk");
+  assert.equal(modelFallbackBudget().cap, MAX_MODEL_FALLBACKS, "junk falls back to the default");
+  write(-3);
+  assert.equal(modelFallbackBudget().cap, 0, "a negative cap clamps to the legal floor");
+  resetSettingsFile();
 });
 
 test("looksLikeProviderQuotaError keeps its exact pre-move behaviour", () => {

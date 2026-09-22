@@ -220,8 +220,11 @@ test("fake-IP failures provide CIDR and proxy remedies without sandbox wording",
       assert.ok(error instanceof WebFetchPolicyError);
       assert.equal(error.category, "policy");
       assert.match(error.message, /fdfe:dcba:9876::\/48/);
-      assert.match(error.message, /PI_SIGMA_TRUSTED_EGRESS_CIDRS/);
-      assert.match(error.message, /PI_SIGMA_EGRESS_TRUST=proxy/);
+      // The remedy must name the configuration surface, not a removed env var.
+      assert.match(error.message, /librarian\.trustedEgressCidrs/);
+      assert.match(error.message, /librarian\.egressTrust/);
+      assert.match(error.message, /\/pi-sigma/);
+      assert.doesNotMatch(error.message, /PI_SIGMA_TRUSTED_EGRESS_CIDRS|PI_SIGMA_EGRESS_TRUST=/);
       assert.doesNotMatch(error.message, /sandbox/i);
       return true;
     },

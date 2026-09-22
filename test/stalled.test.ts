@@ -3,10 +3,13 @@ import { mkdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { join } from "node:path";
 import { tempDir, test } from "./temp-dir.ts";
 import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
+import { invalidateSettingsCache, loadSettings, saveSettings } from "../runtime/settings.ts";
+import { isolateAgentDir } from "./isolate-agent-dir.ts";
+
+isolateAgentDir();
 import {
   DEFAULT_FIXER_STALLED_THRESHOLD_MS,
   DEFAULT_STALLED_THRESHOLD_MS,
-  STALLED_THRESHOLD_MS,
   TaskManager,
   isStalled,
   stalledForSeconds,
@@ -983,13 +986,21 @@ test("transcript activity takes the maximum mtime across every candidate", async
 
 test("a queued child is starved rather than stalled, and the budget is configurable", async () => {
   assert.equal(DEFAULT_STALLED_THRESHOLD_MS, 180_000);
-  assert.equal(STALLED_THRESHOLD_MS, stalledThresholdMs());
-  assert.equal(stalledThresholdMs({ PI_SIGMA_STALLED_MS: "45000" }), 45_000);
-  assert.equal(stalledThresholdMs({ PI_SIGMA_STALLED_MS: "1234.9" }), 1_234);
-  assert.equal(stalledThresholdMs({}), DEFAULT_STALLED_THRESHOLD_MS);
-  assert.equal(stalledThresholdMs({ PI_SIGMA_STALLED_MS: "0" }), DEFAULT_STALLED_THRESHOLD_MS);
-  assert.equal(stalledThresholdMs({ PI_SIGMA_STALLED_MS: "-30" }), DEFAULT_STALLED_THRESHOLD_MS);
-  assert.equal(stalledThresholdMs({ PI_SIGMA_STALLED_MS: "soon" }), DEFAULT_STALLED_THRESHOLD_MS);
+  assert.equal(stalledThresholdMs(), DEFAULT_STALLED_THRESHOLD_MS);
+  // Configurable through the settings file; the environment is not a channel.
+  const tuneStall = (value: unknown) => {
+    const current = loadSettings().settings;
+    (current.supervision as { stalledMs: unknown }).stalledMs = value;
+    saveSettings(current);
+    invalidateSettingsCache();
+  };
+  tuneStall(45_000);
+  assert.equal(stalledThresholdMs(), 45_000);
+  tuneStall(0);
+  assert.equal(stalledThresholdMs(), 1_000, "a zero budget clamps to the legal floor");
+  tuneStall("soon");
+  assert.equal(stalledThresholdMs(), DEFAULT_STALLED_THRESHOLD_MS, "junk falls back to the default");
+  tuneStall(DEFAULT_STALLED_THRESHOLD_MS);
 
   const harness = createHarness({ stalledThresholdMs: 2_000 });
   try {
@@ -1171,23 +1182,32 @@ test("a reloaded manager supervises a live child it did not start", async () => 
 
 test("fixer has its own 5m stall budget, independent of the global one", () => {
   assert.equal(DEFAULT_FIXER_STALLED_THRESHOLD_MS, 300_000);
-  assert.equal(stalledThresholdMsFor("fixer", {}), 300_000);
-  assert.equal(stalledThresholdMsFor("explorer", {}), DEFAULT_STALLED_THRESHOLD_MS);
-  assert.equal(stalledThresholdMsFor("librarian", { PI_SIGMA_STALLED_MS: "45000" }), 45_000);
-  assert.equal(stalledThresholdMsFor("fixer", { PI_SIGMA_STALLED_MS_FIXER: "45000" }), 45_000);
-  // The global env must not silently shrink (or grow) the fixer budget.
-  assert.equal(stalledThresholdMsFor("fixer", { PI_SIGMA_STALLED_MS: "45000" }), 300_000);
-  assert.equal(stalledThresholdMsFor("fixer", { PI_SIGMA_STALLED_MS_FIXER: "0" }), 300_000);
-  assert.equal(stalledThresholdMsFor("fixer", { PI_SIGMA_STALLED_MS_FIXER: "soon" }), 300_000);
+  assert.equal(stalledThresholdMsFor("fixer"), 300_000);
+  assert.equal(stalledThresholdMsFor("explorer"), DEFAULT_STALLED_THRESHOLD_MS);
+  assert.equal(stalledThresholdMsFor("librarian"), DEFAULT_STALLED_THRESHOLD_MS);
+  // Shrinking the global budget must not shrink the fixer budget with it.
+  const settings = loadSettings().settings;
+  settings.supervision.stalledMs = 45_000;
+  saveSettings(settings);
+  invalidateSettingsCache();
+  assert.equal(stalledThresholdMsFor("explorer"), 45_000);
+  assert.equal(stalledThresholdMsFor("fixer"), 300_000, "the fixer budget is its own field");
+  // A zero is rejected by the clamp rather than disabling supervision entirely.
+  settings.supervision.stalledMsFixer = 0;
+  saveSettings(settings);
+  invalidateSettingsCache();
+  assert.equal(stalledThresholdMsFor("fixer"), 1_000, "clamped to the legal floor, never 0");
+  settings.supervision.stalledMs = 180_000;
+  settings.supervision.stalledMsFixer = 300_000;
+  saveSettings(settings);
+  invalidateSettingsCache();
 });
 
 test("a fixer child is stalled against its own budget when the manager does not inject one", async () => {
-  const saved = {
-    fixer: process.env.PI_SIGMA_STALLED_MS_FIXER,
-    global: process.env.PI_SIGMA_STALLED_MS,
-  };
-  process.env.PI_SIGMA_STALLED_MS_FIXER = "2000";
-  delete process.env.PI_SIGMA_STALLED_MS;
+  const settings = loadSettings().settings;
+  settings.supervision.stalledMsFixer = 2_000;
+  saveSettings(settings);
+  invalidateSettingsCache();
   let harness: ReturnType<typeof createHarness> | undefined;
   try {
     harness = createHarness({ useRoleBudget: true });
@@ -1209,10 +1229,10 @@ test("a fixer child is stalled against its own budget when the manager does not 
     assert.match(task.currentPhase ?? "", /no activity for 3s \(idle threshold 2s/);
     assert.deepEqual(harness.reports, [{ taskId: task.taskId, idleSeconds: 3, thresholdSeconds: 2 }]);
   } finally {
-    if (saved.fixer === undefined) delete process.env.PI_SIGMA_STALLED_MS_FIXER;
-    else process.env.PI_SIGMA_STALLED_MS_FIXER = saved.fixer;
-    if (saved.global === undefined) delete process.env.PI_SIGMA_STALLED_MS;
-    else process.env.PI_SIGMA_STALLED_MS = saved.global;
+    const restore = loadSettings().settings;
+    restore.supervision.stalledMsFixer = 300_000;
+    saveSettings(restore);
+    invalidateSettingsCache();
     harness?.finishChild();
     if (harness) cleanup(harness);
   }
