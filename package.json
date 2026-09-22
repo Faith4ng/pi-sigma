@@ -8,7 +8,7 @@
     ]
   },
   "scripts": {
-    "test": "bash scripts/typecheck.sh && node --test --test-concurrency=1 test/*.test.ts",
+    "test": "bash scripts/typecheck.sh && node --import ./test/preload.ts --test --test-concurrency=1 test/*.test.ts",
     "probe:herdr": "node scripts/probe-herdr.ts",
     "probe:pane": "node scripts/probe-pane-runner.ts",
     "probe:stalled": "node scripts/probe-stalled.ts",

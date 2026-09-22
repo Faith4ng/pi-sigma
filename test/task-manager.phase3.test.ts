@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { isolateAgentDir } from "./isolate-agent-dir.ts";
 import { tempDir, test } from "./temp-dir.ts";
 import { createTaskScratchRoot, removeTaskScratchRoot } from "../runtime/path-policy.ts";
 import { guardToolPath } from "../runtime/child/access-guard.ts";
@@ -12,6 +13,11 @@ import type {
   PersistedState,
   TaskRecord,
 } from "../runtime/types.ts";
+
+// The reuse pool geometry this suite asserts on comes from the settings file, so
+// pin the agent dir to a throwaway one; otherwise a developer's own
+// `pi-sigma.json` decides the expected cap and window.
+isolateAgentDir();
 
 class MemoryStore {
   readonly dir: string;
