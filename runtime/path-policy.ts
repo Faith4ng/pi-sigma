@@ -1,9 +1,28 @@
 import { existsSync, lstatSync, mkdirSync, realpathSync as nativeRealpath, rmSync, statSync, type Stats } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const SIGMA_SCRATCH_TTL_MS = 60 * 60 * 1000;
 export const WRITE_DENY_ROOTS = [canonicalExistingAncestor(join(homedir(), "miniconda3"))] as const;
+
+/** Pi's `UNICODE_SPACES` (dist/utils/paths.js:6). Copy it verbatim: a partial
+ *  class makes the invariant below silently false for the missing code points. */
+const PI_UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+
+/**
+ * Match Pi's executor path resolution: `resolveToCwd()` -> `resolvePath()` ->
+ * `normalizePath()` in `dist/utils/paths.js` (including `stripAtPrefix`,
+ * `normalizeUnicodeSpaces`, `expandTilde`, and `fileURLToPath`).
+ * Invariant: guardResolve(rawPath, cwd) === pi's resolveToCwd(rawPath, cwd).
+ */
+export function guardResolve(rawPath: string, cwd: string): string {
+  let normalized = rawPath.replace(/^@/, "").replace(PI_UNICODE_SPACES, " ");
+  if (normalized === "~") normalized = homedir();
+  else if (normalized.startsWith("~/")) normalized = join(homedir(), normalized.slice(2));
+  if (normalized.startsWith("file://")) normalized = fileURLToPath(normalized);
+  return resolve(cwd, normalized);
+}
 
 export class WorkspacePolicyError extends Error {
   constructor(message: string) {

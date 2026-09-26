@@ -3,7 +3,7 @@ import { closeSync, lstatSync, openSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { ROLE_TOOLS } from "../types.ts";
-import { assertPathAllowed, canonicalExistingAncestor, isWithin, safeTempRoot, WorkspacePolicyError } from "../path-policy.ts";
+import { assertPathAllowed, canonicalExistingAncestor, guardResolve, isWithin, safeTempRoot, WorkspacePolicyError } from "../path-policy.ts";
 
 const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const WRITE_TOOLS = new Set(["write", "edit"]);
@@ -115,7 +115,7 @@ export function guardToolPath(
   const rawPath = hasPath ? input.path as string : ".";
   try {
     assertSafeSearchPattern(toolName, input);
-    const resolved = assertPathAllowed(resolve(cwd, rawPath), allowedRoots, action, rawPath);
+    const resolved = assertPathAllowed(guardResolve(rawPath, cwd), allowedRoots, action, rawPath);
     assertNotSensitivePath(resolved, rawPath);
     if (action === "read") {
       assertProtectedReadPath(toolName, resolved, blockedReadRoots, rawPath);

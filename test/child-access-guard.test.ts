@@ -8,9 +8,9 @@
  * sub-agents — had no regression cover at all.
  */
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { tempDir, test } from "./temp-dir.ts";
 import {
   assertPathAllowed,
@@ -19,6 +19,7 @@ import {
   automaticReadRoots,
   automaticWriteRoots,
   canonicalExistingAncestor,
+  guardResolve,
   isWithin,
   resolveAccessRoot,
   resolveAuthorizedReadRoots,
@@ -65,6 +66,139 @@ test("the guard resolves a relative path against the session cwd it is handed", 
     const blocked = guardToolPath("read", { path: "package.json" }, "/tmp", [f.workspace], "read");
     assert.equal(blocked?.block, true);
     assert.match(blocked!.reason, /resolves to \/tmp\/package\.json/);
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("a tilde-prefixed read is checked against the actual home path", () => {
+  const f = createFixture();
+  try {
+    const blocked = guardToolPath("read", { path: "~/.pi/agent/auth.json" }, f.workspace, [f.workspace], "read");
+    assert.equal(blocked?.block, true);
+    assert.match(blocked!.reason, /read blocked outside authorized roots/);
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("an @-prefixed absolute read is checked after stripping the prefix", () => {
+  const f = createFixture();
+  try {
+    const blocked = guardToolPath("read", { path: "@/home/oyxl/x" }, f.workspace, [f.workspace], "read");
+    assert.equal(blocked?.block, true);
+    assert.match(blocked!.reason, /read blocked outside authorized roots/);
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("a file URL read is checked against its decoded absolute path", () => {
+  const f = createFixture();
+  try {
+    const blocked = guardToolPath("read", { path: "file:///home/oyxl/x" }, f.workspace, [f.workspace], "read");
+    assert.equal(blocked?.block, true);
+    assert.match(blocked!.reason, /read blocked outside authorized roots/);
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("an @-prefixed tilde read strips @ before expanding home", () => {
+  const f = createFixture();
+  try {
+    const blocked = guardToolPath("read", { path: "@~/.ssh/id_rsa" }, f.workspace, [f.workspace], "read");
+    assert.equal(blocked?.block, true);
+    assert.match(blocked!.reason, /read blocked outside authorized roots/);
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("a tilde-prefixed write outside the workspace is blocked by the root check", () => {
+  const f = createFixture();
+  try {
+    const blocked = guardToolPath("write", { path: "~/.bashrc" }, f.workspace, [f.workspace], "write");
+    assert.equal(blocked?.block, true);
+    assert.match(blocked!.reason, /write blocked outside authorized roots/);
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("a tilde-prefixed path resolving inside a home-based workspace is allowed", () => {
+  const workspace = mkdtempSync(join(homedir(), ".pi-sigma-guard-home-"));
+  const target = join(workspace, "README.md");
+  try {
+    writeFileSync(target, "workspace file\n", "utf8");
+    const homeRelativeTarget = relative(homedir(), target).split(sep).join("/");
+    const rawPath = `~/${homeRelativeTarget}`;
+    assert.equal(guardResolve(rawPath, workspace), target);
+    assert.equal(guardToolPath("read", { path: rawPath }, workspace, [workspace], "read"), undefined);
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test("an @-prefixed relative path resolving inside the workspace is allowed", () => {
+  const f = createFixture();
+  try {
+    const target = join(f.workspace, "src", "file.ts");
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, "export {};\n", "utf8");
+    assert.equal(guardResolve("@src/file.ts", f.workspace), target);
+    assert.equal(guardToolPath("read", { path: "@src/file.ts" }, f.workspace, [f.workspace], "read"), undefined);
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("guardResolve matches Pi executor paths for representative spellings", () => {
+  const f = createFixture();
+  try {
+    // Pi's internal path module has no existing test precedent for direct import;
+    // pin its concrete absolute results here while guardToolPath tests the boundary.
+    const cases: Array<[string, string]> = [
+      ["source.ts", resolve(f.workspace, "source.ts")],
+      ["~/Projects/pi-sigma/README.md", resolve(homedir(), "Projects/pi-sigma/README.md")],
+      ["@src/file.ts", resolve(f.workspace, "src/file.ts")],
+      ["@/home/oyxl/x", "/home/oyxl/x"],
+      ["file:///home/oyxl/x", "/home/oyxl/x"],
+      ["@~/.ssh/id_rsa", resolve(homedir(), ".ssh/id_rsa")],
+      ["@@src/file.ts", resolve(f.workspace, "@src/file.ts")],
+      ["space\u00A0name/\u202Ffile.txt", resolve(f.workspace, "space name", " file.txt")],
+    ];
+    for (const [rawPath, expected] of cases) {
+      assert.equal(guardResolve(rawPath, f.workspace), expected, rawPath);
+    }
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("guardResolve normalizes every Unicode space Pi normalizes", () => {
+  const f = createFixture();
+  try {
+    // Pi's UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g
+    // (dist/utils/paths.js:6). A narrower replica breaks the "guardResolve ===
+    // execute-path" invariant WITHOUT failing any other test, so pin the whole
+    // class here: the guard must agree with Pi for every code point Pi maps.
+    const codePoints = [0x00a0, 0x202f, 0x205f, 0x3000];
+    for (let cp = 0x2000; cp <= 0x200a; cp++) codePoints.push(cp);
+    for (const cp of codePoints) {
+      const sp = String.fromCodePoint(cp);
+      const label = `U+${cp.toString(16).toUpperCase().padStart(4, "0")}`;
+      // A leading exotic space breaks Pi's `~` prefix exactly like a plain space
+      // does, so the result must equal the plain-space result.
+      assert.equal(
+        guardResolve(`${sp}~/.ssh/id_rsa`, f.workspace),
+        guardResolve(" ~/.ssh/id_rsa", f.workspace),
+        `${label} as a leading character`,
+      );
+      assert.equal(guardResolve(`a${sp}b`, f.workspace), resolve(f.workspace, "a b"), `${label} inside a segment`);
+    }
+    // The reference the loop compares against, pinned to its concrete value.
+    assert.equal(guardResolve(" ~/.ssh/id_rsa", f.workspace), resolve(f.workspace, " ~/.ssh/id_rsa"));
   } finally {
     cleanup(f);
   }
