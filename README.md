@@ -16,6 +16,7 @@ npm test                    # typecheck + 全部单测，不调模型
 ```
 
 然后在当前 pi 会话里执行 `/reload`（改 `runtime/` 任何文件都只需 `/reload`，入口也在其中）。
+新增工具同时修改代码白名单与角色档案后，必须先 reload 再派发；旧父进程会把档案里的新工具名拒为 unknown tool。
 验证它真的活着：`npm run probe:pane`（**会真调模型**，约 1 分钟，20 项检查）。
 
 ## 你会用到的工具与命令
@@ -26,21 +27,34 @@ npm test                    # typecheck + 全部单测，不调模型
 |---|---|---|
 | `subagent` | 派发孩子。**只有发射后不管一种模式**：立即返回，孩子 settled 时报告自动以 steer 唤醒父回合 | 没有阻塞模式（`wait` 已删除，硬塞也会被忽略并回一句说明）；`resume: <taskId>` 续跑同一个会话 |
 | `subagent_status` | 看 Job Board、看单任务、`includeReport` 取报告、`collect` 一次收割所有已到手的报告 | 经此读走的报告**不再重复推送**（不灌两遍上下文）；`collect` **绝不等待**，还在跑的任务只列出、不阻塞、不取消 |
-| `subagent_message` | 给还在跑的孩子补一句指令或更正 | 孩子会把这条 follow-up 记进 lineage，并在 transcript 里可见 ack |
+| `subagent_message` | 给还在跑的孩子补一句指令或更正 | 区分已发送与 transcript 中已观察到；`ackedAt` 只证明记录可见，不证明模型已理解或处理 |
 | `subagent_interrupt` | 向 `working` 孩子当前回合只注入一次 ESC，可选立即 `redirect` | 打断工具/生成但任务仍是 `running`；`took:false` 先看 tab，不得盲重试 |
 
 **为什么没有“同步等孩子”这个选项**：父回合是你唯一的对话通道，工具在飞时它一个字也发不出来；
 而过去解冻的唯一手段（ESC）会直接 `cancel` 孩子、丢掉它已经做完的活。所以“等”这个动作从模型手里收走了：
 需要报告就结束本轮，推送会唤醒你；想盯着看用 `/live`；想一次拿多份用 `subagent_status` 的 `collect`（它只读不等）。
 不变式由 `test/no-blocking-dispatch.test.ts` 守着。
+内部 `TaskManager.submit()`、阻塞 `collect()` 和 `CollectResult` 已退役；仓外直接调用者需迁移到
+`spawn()` + `awaitTerminal()` 并自行选择取消策略，或用非阻塞 `harvest()`。模型侧 `subagent_status.collect` 不变，旧参数和旧台账兼容保留。
 
-后台 push 与取报告类 `subagent_status` 共享稳定的 report envelope：结构化摘要、任务标题、状态、模型/attempt 信息、raw report、transcript/report 路径和下一步动作彼此分开；TUI 中的结果、stalled、interrupted 消息则使用同一份数据渲染为可折叠卡片。
+后台 push 与取报告类 `subagent_status` 共享 report envelope；raw report 与摘要、运行状态、模型/attempt、路径和下一步动作分开。TUI 中结果、stalled、interrupted 使用可折叠卡片。
+
+**运行结束不等于交付完成，更不等于验证通过**：
+- `status` 仅描述运行终态，`completed` 表示已有最终报告，不判断任务是否完成。
+- `delivery_self_report`：`completed | partial | blocked | unknown`；`verification_self_report`：`not_run | passed | failed | unknown`。
+- 两轴来自可选的 `self_report` 工具；缺失、非法或过期声明均为 `unknown`，不能把“没有声明”推断为“未运行”。
+  `passed` 也只是**子代理自报，未经独立验证**，不授权额外测试；交付 `blocked` 与等待真人的 live blocked marker 无关。
+- 声明须在其他工作结束后、最终正文前单独调用。父侧从同次报告的 transcript 工具结果取值，核对当前 branch 的 call/result 配对；
+  新用户消息、后续工具、ESC、retry/续跑不能继承旧声明。声明只附于 attempt，不重写 `TaskStatus`，也不改变报告正文格式。
 
 `subagent_message` 的消息和 `subagent_interrupt.redirect` 必须让孩子继续做**真实工作**，或要求它给出**真实进度报告**；
 不要发“回答 OK / 收到请回复”之类寒暄。任意一句非空、且不以 toolCall 结尾的 assistant 短回复都会被
 `lastSettledReport` 当作定稿，任务可能就以一句空话 exit 0。
-| `/tasks` | Job Board：活跃/排队/未对账、follow-up、revive 次数、可续跑标记 | |
-| `/live` | 把 herdr 焦点切到孩子的真实 tab；tab 已回收则按 session 重开只读 `↺` tab；都不适用才回落只读 overlay | 多个孩子在跑时进 chooser：`↑/↓` 选、Enter/1-9 跳 tab、`t` 看 transcript、`r` 刷新、Esc 关（提示串在 `runtime/live-viewer.ts:344`） |
+
+| 命令 | 干什么 | 用法 |
+|---|---|---|
+| `/tasks` | Job Board：活跃/排队/未对账、follow-up、revive 次数、续跑推荐 | |
+| `/live` | 把 herdr 焦点切到孩子的真实 tab；tab 已回收则按 session 重开只读 `↺` tab；都不适用才回落只读 overlay | 多任务 chooser 稳定前置等待真人的 `⏸` 孩子，不隐藏其他任务；`↑/↓` 选、Enter/1-9 跳 tab、`t` 看 transcript、`r` 刷新、Esc 关 |
 | `/board` | 会话 board（本扩展的 session picker）：父子森林 + 搜索 + 折叠 + 改名 + 删组；`/resume` 也走它，但 pin 是 `/board` 专有 | 键位见下表 |
 | `/pi-sigma` | 按角色交互设置孩子的模型与 thinking effort | 写入 `~/.pi/agent/pi-sigma.json`；绝不改 `runtime/agents/*.md` |
 
@@ -85,6 +99,9 @@ npm test                    # typecheck + 全部单测，不调模型
 
 `resume` 有上限（3 次），且**沿用原任务的权限根**：resume **不需要传 `workspaceRoot`**（传了会被忽略，返回文案会明说），也不弹授权框、不重新解析 workspace——它继续用被保留任务的 workspace 与原权限根。`model` 可覆盖，用于"原 provider 挂了/配额耗尽"时换模型继续。
 
+`RESUME RECOMMENDED` 只是推荐：`reuseSessionsPerRole` / `reuseWindowMinutes` 控制推荐数量与新近窗口；0 可隐藏推荐，
+不禁止对池外或较旧会话显式 `resume`。原有权限、保留会话与 revive 预算要求仍适用。
+
 完成后的 child tab 默认保留 5 分钟（`panes.finishedPaneTtlMs` 设 0 表示报告落地即关）。宿主正常退出并发出
 `session_shutdown(reason: "quit")` 时会立即回收本进程已进入保留期的 tab；异常退出留下的孤儿会在扩展
 注册时扫描，并由 `subagent_status` 的 60 秒节流扫描继续兜底，不再依赖以后恰好派发新孩子。扫描只有正常
@@ -95,16 +112,23 @@ npm test                    # typecheck + 全部单测，不调模型
 
 角色档案在 [`runtime/agents/`](./runtime/agents/)（`explorer.md` / `librarian.md` / `fixer.md`），
 frontmatter 的 `tools` 是**唯一真相源**——它同时决定 `--tools` 和 `PI_SIGMA_ALLOWED_TOOLS`，两处同源由测试钉住。
+档案正文与 `tools` 也是**唯一人工维护源**：缺文件时的 fallback 表由
+`npm run generate:roles`（`scripts/generate-role-fallbacks.ts`）生成到 `runtime/generated/role-fallbacks.ts`，
+`npm test` / `npm run typecheck` 会自动先跑这一步；改完档案记得重新生成。
 
 | 角色 | 工具 | 说明 |
 |---|---|---|
-| `explorer` | `read, grep, find, ls` | **没有 bash**，只能读 |
-| `librarian` | `read, grep, find, ls, web_search, web_fetch` | 联网调研（两个工具都是本仓库注册的；早先的 `sigma_web_*` 同义别名已删） |
-| `fixer` | `read, grep, find, ls, edit, write, run` | `run` 是受限执行器（见 `runtime/child/exec-policy.ts`），不是任意 shell |
+| `explorer` | `read, grep, find, ls, self_report` | **没有 bash**，文件操作只读 |
+| `librarian` | `read, grep, find, ls, web_search, web_fetch, self_report` | 联网调研；web 工具由本仓库注册 |
+| `fixer` | `read, grep, find, ls, edit, write, run, self_report` | `run` 是受限执行器（见 `runtime/child/exec-policy.ts`），不是任意 shell |
 
-档案里出现未知工具名会**拒绝派发**，不会静默放宽边界。工具名集合由 `runtime/types.ts:15-21` 钉住，
-profile 只能从这个集合里挑（`KNOWN_TOOLS`，`runtime/role-profile.ts:60,132-137`）——**profile 加不了
-`bash`**，那需要改代码。
+`self_report` 只返回两项声明，不读写文件、不执行命令、不联网、不终结任务。只有角色工具表显式列出时才激活；
+调用可选，不能违反 Task 的禁工具要求，也不要求给 JSON/纯数字等正文加标题或尾注。
+缺档案时的生成 fallback 不含模型 pin，仍继承父模型；档案存在但损坏则拒绝，不静默降级。
+
+档案里出现未知工具名会**拒绝派发**，不会静默放宽边界。工具名集合是**代码白名单**
+（`KNOWN_CHILD_TOOLS`，`runtime/role-profile.ts`）——**profile 加不了 `bash`**，也不靠生成的 fallback 表自扩权，
+那需要改代码。
 
 #### fixer `run` 的进程与环境边界
 
@@ -213,13 +237,15 @@ modelFallbacks:
    显式授权它——**不放宽默认判定是刻意选择**，放宽等于允许 symlink 把请求带出围栏。
 3. **敏感文件与不可写区域优先于授权根**：孩子不得读写 `.env*`、private key、credentials/secrets、
    database/log、`.ssh` 等敏感路径；目录 `grep` 必须给 narrowing `glob`，`grep`/`find` 的 catch-all 或
-   sensitive pattern 会被拒。任何 `.git` metadata 与 `~/miniconda3`（可由 `PI_SIGMA_WRITE_DENY_ROOTS`
+   sensitive pattern 会被拒。拒绝报文区分“实际路径被禁止”与“搜索模式无法证明安全”，后者给出窄查询建议，
+   并不表示已发现或读取敏感文件；这不是放宽过滤规则。任何 `.git` metadata 与 `~/miniconda3`（可由 `PI_SIGMA_WRITE_DENY_ROOTS`
    扩展）永久不可写，`authorizedPaths` 不能覆盖这些禁令。
 
 ### 并发与重试上限（`runtime/types.ts:2-4`）
 
 - 同时最多 **3** 个活跃孩子，多余的排队（`task-manager.ts:1110`）
 - 可重试类失败**自动**重派，最多 3 次尝试（`MAX_ATTEMPTS`）；手动 `resume` 不叠加自动重试（只跑一次）
+- 自动 sibling 是新会话，但会收到上一 attempt ID、失败类别与至多 2000 字符的已有报告片段（未验证数据）。无报告表示进度/副作用未知，不等于没有改动；不编造文件归属、不自动回滚，原 Task 与权限不变。
 - 手动 `resume`（revive）上限 3 次（`MAX_REVIVES`）
 
 ## 后端前提：只有 pane（herdr）
@@ -275,8 +301,8 @@ assistant `stopReason:"aborted"`；tool 写 `toolResult.details.status:"aborted"
     "maxAttempts": 3,            // 每任务自动尝试次数
     "maxRevives": 3,             // 每任务 revive 预算
     "modelFallbacks": 2,         // 模型回退档位，0 关闭回退链
-    "reuseSessionsPerRole": 2,   // 复用池每角色上限
-    "reuseWindowMinutes": 120,   // 复用池时间窗
+    "reuseSessionsPerRole": 2,   // 每角色续跑推荐上限；0 隐藏推荐
+    "reuseWindowMinutes": 120,   // 推荐新近窗口，不限制旧会话显式 resume
     "defaultTimeoutSeconds": 1800
   },
   "supervision": {
@@ -399,7 +425,9 @@ DuckDuckGo → Exa → Tavily。Exa 与 DuckDuckGo 恒可用；Tavily 仅在非�
 
 ## 验证
 
-不调模型（可随时跑）：
+以下是可选验证入口；代理仅在用户明确要求后执行，不因修改代码而自动运行。当前改进的待验证范围见 TODO §7。
+
+不调模型：
 
 ```bash
 npm test                          # typecheck + 单测

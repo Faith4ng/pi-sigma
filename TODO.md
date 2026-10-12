@@ -10,7 +10,7 @@
 - 以 **path source 包**装在 `~/.pi/agent/settings.json` → `packages: ["../../Projects/pi-sigma"]`，入口 `runtime/main.ts`。
   pi 不复制代码，所以**改 `runtime/` 立刻就是"新孩子"的代码，而已加载的父会话还是旧模块**。
 - 因此：**父侧改动必须 `/reload` 才对新派发的孩子生效**（子侧每次 spawn 重新加载，改完即生效）。
-  混态下新孩子会拿旧 header——无害（守卫与工具读同一个基准），只是 `workspaceRoot` 不发力。
+  不要把新旧模块混用当成无害：角色档案每次重读，旧父进程的代码白名单可能拒绝新工具（例如 `self_report`）；新增工具后先 reload 再派发。
 - 同源的坑：仓库改名/搬迁后，已加载的父会话仍从旧目录读 `runtime/agents/<role>.md`，读不到就没有 `model:` pin，
   孩子**静默**跑父模型（告警只在派发结果里）。搬迁之后先 reload，别信"跑起来没报错"。
 
@@ -21,8 +21,8 @@
   （`origin = github.com/Faith4ng/pi-sigma`，private）；`~/backups/*.bundle` 只是同盘双保险，不算离盘。
   残余风险：只有一个 owner、无 fork、无第二份；加固办法是推第二个 host（maxwell 需开机）或开 Actions artifact。
 
-### 1.3 闸门命令（跑它们，别信本文任何数字）
-- 常规：`npm test`（typecheck + 全部单测）· `npm run verify:test-temp-clean`（真实 `/tmp` 台账零泄漏）·
+### 1.3 闸门命令（仅用户明确要求验证后执行）
+- 常规：`npm test`（生成角色 fallback + typecheck + 全部单测）· `npm run verify:test-temp-clean`（真实 `/tmp` 台账零泄漏）·
   `npm run verify:install`（path source 包登记无重复加载）。
 - 碰 pane/herdr：`npm run probe:pane`（含"保留期回收"与"孤儿 tab 清扫"两项）。
 - 碰等待/中断：`npm run probe:blocked`（herdr 会抢跑 `done` 而任务仍存活——这正是 `PI_SIGMA_DONE_GRACE_MS` 存在的理由）、
@@ -34,8 +34,8 @@
 
 ### 1.4 开工三步
 1. `/reload`。
-2. 派一个极小 explorer，肉眼确认结果卡（折叠 = 头 + 5 行；tab 标签取 taskId **前 4 位**）。
-3. 改码先 `npm test`，再按 §1.3 选探针。
+2. 阅读当前任务边界；不为“确认没问题”自行派验证任务。
+3. 只有用户明确要求验证时，才执行 `npm test` 或按 §1.3 选探针；未运行必须如实标注。
 
 ## 2. 未修的 BUG
 
@@ -86,12 +86,12 @@
   - 第一版**始终断网，没有 net-on 开关、没有域名代理**。
   - 只放行一份**系统依赖最小固定清单**；仓外依赖只读，且必须**已有显式授权**；**symlink 不自动扩权**
     （取代旧的"自动收集并绑定所有依赖目标"）。
-  - workspace 可写，但敏感文件 / 禁写子路径仍需保护；**不把 whole bind 当成完整隔离**。
+  - workspace 可写，但敏感文件 / `.git` 等禁写子路径仍需保护；隐藏真实 HOME、其他项目、`/mnt/c` 与 WSL interop；**不把 whole bind 当成完整隔离**。
   - 保留 argv、stdout、退出码、超时/取消语义。
   - bwrap 放最外层，策略层保持纯函数。
 - 历史记录（**非本轮验证**）：本机 `/usr/bin/bwrap` 在、unprivileged userns 可用，`--unshare-net`/`--clearenv`/`--ro-bind` 曾实测工作（WSL2）；
   node/npm 在 `/usr` 下；不 bind `/home` 时真实 home 在沙箱内不存在。以上只是**历史事实记录**，具体兼容性待用户要求验收时再验，**不主动探测、不安装**。
-  **本仓库 `node_modules/@earendil-works/*` 是指向 `~/.npm-global` 的符号链接**——按新边界，symlink 不自动扩权：
+  历史安装中的 `node_modules/@earendil-works/*` 曾指向 `~/.npm-global`（当前安装态未验证）——按新边界，symlink 不自动扩权：
   这些仓外目标只有在**已有显式授权**时才只读 bind；否则沙箱内会因缺依赖而 fail-closed 拒绝，不能靠自动 realpath 收集绕过。
 - 落点与验收：`runtime/child/fixer-exec.ts`（探测 bwrap、组装 bind 列表、包装 spawn、结果头标注）+ `path-policy.ts`
   新增"显式授权目标收集"纯函数（**不跟随 symlink 自动扩权**）+ 新的 `test/fixer-sandbox.test.ts` 探针（凭证不外泄 / HOME 掩蔽得 ENOENT /
@@ -107,10 +107,6 @@
 约束是"形状可过边界、**凭据不可**"。现在不做：孩子其实共享真实 HOME，但扩展 provider 的凭据通常内联在扩展里，
 只桥形状无用；用户侧替代 = 把它配进 pi 自己的 config。死管线已删、只剩守卫；**别再长出第二条写 `state_labels` 的通道**。
 
-### 3.3 `/live` 给 `⏸` 优先跳转权
-纯体验，需先拍设计：`runtime/live-policy.ts` 现在只管"选哪个 tab"，等真人的孩子除了 `⏸` tab 标记与 Job Board 的
-`awaiting input` 之外没有入口区分。
-
 ### 3.4 硬化报告遗留、未拍板的两条（原文已删）
 ① `subagent.timeoutSeconds` 改 required——不做的理由：缺省 1800s 本身就是护栏，"必须显式传"更适合写进任务书；
 ② 强制长命令走 `idle-run`——同理，靠任务书 + 探针 fixture 纪律，而不是 runtime 嗅探命令串。真要收紧先写设计。
@@ -119,7 +115,7 @@
 
 ### 4.1 herdr 线上事实（别再试探）
 1. `pane.report_agent` 的 **`message` 不在线上**（事件 schema 里没这个属性）→ 任何"靠状态上报带文本"的方案作废。
-2. **`state_labels` 是唯一可读的文本通道，且只认属主**：孩子自己写有效，父进程代写会被接受但不生效。
+2. **等待说明走 `state_labels`，且只认属主**：孩子自己写有效，父进程代写会被接受但不生效；不要把此限制推广成 transcript 工具结果也不可读。
 3. **退休靠 TTL，不靠 clear**：属主的清除写被接受但标签不消，直到 TTL 到期。所以等待标签的 TTL 同时是"陈旧 `⏸` 最长存活时间"，
    刷新间隔必须远小于它。
 4. **刻意不驱动 herdr 的 `blocked` 状态机**：释放边 4 次里 3 次插入 `done`，会把"真人刚答完话"的孩子误判成 `missing_report`。
@@ -135,10 +131,10 @@
   但 transcript 一旦出现结构化中断证据（assistant `stopReason:"aborted"`，或 tool 的 `toolResult.details.status:"aborted"`
   + `aborted:true`），run 级中断证据会同时挂起 live pane 的 `idle|done`，直到打断之后出现真报告；pane 死亡与墙钟仍兜底。
 - **模型侧不存在任何阻塞路径**：`subagent` 没有 `wait`，`subagent_status` 的收割叫 `collect`（旧名 `waitFor` 作惰性别名）且**纯读不 await**；
-  全仓库只有 `pushTerminalResult` 会 await 孩子终局，而它是脱离工具返回路径的 `void …then()`。
+  模型工具返回路径不等待孩子终局；`pushTerminalResult` 的等待脱离该路径，内部 `awaitTerminal` 仍供后台 push 和显式编排使用。
   理由不是体验而是安全：父轮是对人唯一的通道，工具在飞时一个字也发不出来，而过去解冻的唯一手段 ESC 会直接 `cancel` 孩子、丢掉它已做完的活。
-  `TaskManager.collect()`（会等）因此降为**内部原语、无模型可达调用方**；不变式由 `test/no-blocking-dispatch.test.ts` 守调用点清单
-  （`awaitTerminal` 恰好 1 处且在 push 里、`.collect(` 0 处、`params.wait*` 只允许出现在探测器的 JSDoc 里、`harvest` 源码里无 `await`）。
+  `TaskManager.submit()`、阻塞 `collect()` 与 `CollectResult` 已退役；测试便利包装在 `test/manager-submit.ts`，不是生产 API。
+  保留 `spawn`、`awaitTerminal` 与同步 `harvest`；`test/no-blocking-dispatch.test.ts` 约束模型侧不可达阻塞等待。
   为何不能只删 schema：**pi 不校验工具入参**（`dist/core/tools/tool-definition-wrapper.js` 把 `params` 直通 `execute`，无 `Value.Check`/ajv），
   删 schema 只是不再广告；硬约束来自"没有代码读它" + 类型里没它（`execute` 的 `params: Static<TParams>`，读了就编译失败）。
   旧名走 `removedFlag()`/`legacyWaitFor()` 惰性接受并在结果里说明，**不要 return failed**（拒绝烧一轮还诱发重试）。
@@ -151,6 +147,11 @@
   `wall_timeout`/取消/权限拒绝/档案损坏不换；revive 不推进；**不给孩子任何"我的顺位"信息**；不新增失败类别。
 - **自动重试交接**：新 sibling 不恢复 transcript，但会收到上一 attempt 的有限事实与副作用未知提示；原 Task 和权限不变。
   失败不等于零修改；不自动回滚、不假定文件归属、不把前次报告当指令或验证结论，首次派发与手动续跑不加此块。
+- **交付/验证只接收结构化自报**：可选 `self_report` 的两个枚举不改变 `TaskStatus` 或最终正文格式。
+  只读取当前报告对应的新鲜工具配对；无声明/非法/过期为 unknown，绝不从正文、stdout 或 exitCode 猜测；自报 passed 不等于独立验证。
+- **角色单源**：`runtime/agents/*.md` 人工维护，`npm run generate:roles` 生成 fallback；`KNOWN_CHILD_TOOLS` 仍是独立代码白名单。
+- **兼容与审计保留**：旧参数/旧台账迁移、task 与 attempt 报告副本继续保留；本轮不设置淘汰期，不删文件。
+- **续跑池只推荐**：容量/窗口不限制显式 resume，原权限、保留会话及 revive 预算仍生效；follow-up 的 `ackedAt` 只表示 transcript 可见，不表示模型已处理。
 - **模型优先级**：显式 `model` 参数 > `/pi-sigma` 覆盖（`~/.pi/agent/pi-sigma.json`，存盘即生效、不需 reload）>
   档案 `model:` > 父会话。覆盖项没过 spawn 前校验时大声丢弃并回落到档案 pin；配置坏掉 = "无覆盖" + 一条告警。
 - **tab 台账规则**：`mine`/`owned-live` 永不 prune；存在性只看全局 `tab list`（带 `--workspace` 的会把"本工作区没有"
@@ -174,11 +175,11 @@
 ## 5. 环境硬约束（违反 = 浪费下一位的时间）
 1. bash 工具 120s **无输出**即杀（`bash-timeout-guard` 扩展）。跑测试/探针用
    `~/Tools/scripts/idle-run <idle> <max> -- cmd`，**两个参数都要显式传**（脚本里 `MAX` 省略即 0 = 无墙钟上限），命令必须自带进度输出。
-2. **超过 5 分钟的构建/编译交给用户**（输出确切命令 + 验收标准）；秒级到几分钟的验收自己跑。
+2. **超过 5 分钟的构建/编译交给用户**（输出确切命令 + 验收标准）；用户已要求的秒级到几分钟验收自己跑，未要求就不运行。
 3. 命令被 timeout 杀掉后，**不许**用 `setsid`/`nohup`/`&` 甩到后台再轮询。
 4. 派子代理**新建**任务必须显式给 `workspaceRoot`（`resume` **不需要**传，传了会被忽略并在返回文案里说明，因为 resume 沿用原任务的 workspace 与权限根）；`timeoutSeconds` **不用传**，`clampTimeout` 缺省 1800s 就是护栏（见 §3.4①）。派发只有 push 一种交付，`wait` 已不存在（§4.2）；要一次拿多份报告用 `subagent_status` 的 `collect`——纯读、不等，还在跑的只会列出来。
 5. 本地 `rm` 禁止（只输出命令）；`/home/oyxl/miniconda3` 只读；网页正文用 `websearch`/`agent-browser`，不用 curl。
-6. 上面这些只约束"模型手里的工具"——fixer 的 `run` 内脚本拿的是本用户全部权限（见 §2.4）。
+6. 上面这些只约束"模型手里的工具"——fixer 的 `run` 内脚本拿的是本用户全部权限（见 §2.3）。
 
 ## 6. 历史文档（已删，本文是唯一活文档）
 
@@ -194,65 +195,19 @@ git show $D^:doc/pi-agent-constraints-hardening-report.md  # 硬约束固化报�
 
 更早的 `DESIGN.md` / `DESIGN-v2.md` 同理（代码注释里的 `§x` / `D-number` 是历史考古指针）。
 
-## 7. 改进路线（非沙箱，按优先级）
+## 7. 待用户要求的验证
 
-沙箱不在本轮路线内（§3.1 只同步边界，不实现、不探测）。以下写清**目标 / 边界 / 完成标准**；
-其中 P1a 实现与测试代码已落盘、待用户要求验证；P1c 实现与测试代码已落盘、待用户要求验证；P1b 待实施，P2 是待用户拍板的去留项，P3 是体验项。
+本轮约定的实施项已落盘；**未执行 tests / typecheck / lint / 构建 / 真机 probes**，仅执行过已授权的角色 fallback 生成。以下都须用户明确要求后才运行，不把测试代码或静态阅读当成通过证据。
+既有 runner/报告 artifact 对首尾空白仍有规范化；本轮正文逐字保持用例限于内存/envelope，不宣称持久化恢复后的全链路字节一致。
 
-### 7.1 P1a 待验证：fallback / 自动重试的工作交接
-- `runtime/task-manager.ts` → `runtime/child-prompt.ts`：仅自动 sibling 重试注入上一 attempt ID、失败类别，
-  以及至多 2000 字符的已有报告片段（标为未验证数据）；无报告时明确进度/副作用未知。不转发 runner 日志或模型顺位。
-- **边界**：不假设失败等于零修改，不编造文件归属或完成/验证结论，不自动回滚；不新增文件追踪、git 快照或持久化 schema。
-  首次派发、手动 revive/continuation、原 Task、权限根和重试预算保持原有语义。
-- **待验证**：`test/child-prompt.test.ts`、`test/model-fallback.test.ts`、`test/task-manager.phase1.test.ts` 已补交接/截断/
-  前次写入保留/权限与 Task 不变/不重放 follow-up 用例，**未运行**；模型实际是否避免重复修改仍需用户要求后的真实场景验收。
-  测试代码只能证明设计覆盖，不能提前宣称行为通过。
+| 待验证范围 | 验收重点 |
+|---|---|
+| 报告自由格式与 continuation | 原 Task 协议不被五段模板覆盖；JSON/整数/空白正文保持；Conclusion 优先、否则有界正文摘录 |
+| 自动 retry / fallback 交接 | 半写入后不自动回滚、不编造归属；报告片段有界且标为未验证；权限/预算不变、follow-up 不跨 attempt 重放 |
+| 可选 `self_report` | 三角色均可用但可省略；当前 branch/attempt、user/ESC/后续工具及非法声明的新鲜性；unknown ≠ not_run；自报与 run status、独立验证分开；save/load 与三出口一致 |
+| 守卫诊断 | 区分实际敏感路径与静态模式拒绝；窄查询建议可用且回显有界；原文件/工具/symlink/scratch 边界不放松。`**/{AGENTS,CLAUDE}.md` 被拒不自行定为安全误报 |
+| 角色生成与旧 API 退役 | 生成表与 md 一致、未知工具仍拒绝、缺文件模型语义不变；spawn/awaitTerminal/harvest 保留取消、duplicate、retry/revive 语义 |
+| 推荐与交互 | `/live` 只稳定前置权威等待者，不把 stalled 当 blocked；显式目标/单任务不变；池外仍可显式 resume；插话记录可见不冒充模型已处理 |
+| 异步交付回归 | ESC 后续跑、collect/push 竞态、父 reload 与报告恢复、旧参数/旧 ledger、task/attempt 审计副本保留 |
 
-### 7.2 P1b 待实施：分开运行终态、交付情况与验证情况
-- **目标**：把三种语义拆开——运行终态（怎么结束的）、交付情况（完成/部分/受阻）、验证情况（未执行/通过/失败）。
-  **子代理自报不等于独立验证**。
-- **边界**：先确定轻量表达，**避免重写 `TaskStatus` 状态机**；具体协议待设计。
-- **完成标准**：报告/状态能分别读出交付与验证两轴，且"自报完成"不会被当成"已验证通过"。
-
-### 7.3 P1c 待验证：权限守卫诊断 / 正常源码查询误拒
-- **目标**：区分"路径被禁止"与"搜索模式不安全 / 无法证明"，给出具体可用的窄查询建议（例如该用哪个 `glob` / 目录）。
-- **边界**：**不放松敏感路径边界**。本轮 `**/{AGENTS,CLAUDE}.md` 被拒、但精确文件名可用，是**案例**；
-  未经独立验证不得据此定为"安全误报"。
-- **实现（`runtime/child/access-guard.ts`，范围仅此一处）**：`assertNarrowRecursiveSearch` 的三条拒绝共用新的
-  `recursiveSearchRefusal()` 消息构造器，按类分类并给出建议；判定顺序、guard 算法、敏感路径/symlink/scratch/工具边界全部不变。
-  - **实际路径禁令**（`assertNotSensitivePath`）保持既有 `protected sensitive path (<class>)` 形态，**不带**模式预判语，
-    与模式拒绝在文本上可区分。
-  - 三类模式拒绝各自带类别：`missing narrowing glob`（目录 grep 无 glob）、`catch-all search pattern`（`isCatchAllSearchPattern`）、
-    `pattern may select sensitive path`（`searchPatternCouldSelectSensitive`）；后两类回显被拒模式，经 `quoteForSearchMessage()` 截断
-    （>120 字符加 `…(<n> chars)`），避免超长无界文本。
-  - 消息明确指出 `glob` 是 grep 的文件过滤参数、`pattern` 是 find 的名字过滤参数；建议按工具给出可用窄查询——
-    grep 用 `"*.ts"` 或改 grep 单个已授权文件；find 用精确文件名（如 `AGENTS.md`、`CLAUDE.md`，各查一次）或更窄的目录。
-    建议**不含**"加权限"、不诱导重新加 `**` 前缀（后者会再次触发同一拒绝）。
-  - 三类消息均声明这是**静态模式预检，不是发现**：没有找到也没有读取任何受保护文件。
-  - **不放松 glob 过滤、不实现搜索代理、不运行真实用户文件搜索**；无新依赖/配置/role/工具参数/持久化字段/通用策略框架。
-- **测试（`test/child-access-guard.test.ts`，只编写未运行）**：扩展原有三条安全负例（仍断言 block 与类别，未删）；新增
-  `**/{AGENTS,CLAUDE}.md` 案例、精确文件名 `AGENTS.md`/`CLAUDE.md` 仍 allow 的对照、
-  真实敏感路径拒绝（`protected sensitive path`）与模式拒绝（`recursive search refused` + 该预检声明）的互斥断言、
-  超长 catch-all 模式回显有界。断言只钉类别/参数名/关键词与互斥关系，**不逐字锁整段文案**。fixture 全在测试临时目录。
-- **完成标准**：拒绝报文能指出属于哪一类拒绝，并在可行时给出一个具体可用的替代查询。（实现已落盘；**未运行验证**，
-  不得据此宣称"安全误报已修复"或任何行为已验收。）
-
-### 7.4 P2 待决项（分别写明去留问题，待用户拍板）
-- **角色 md / 内置副本单源**：去留未定——缺文件时是 fail，还是生成副本？
-- **无生产调用的 `submit` / 阻塞 `collect` 退役**：外部使用未知；若仅为测试便利的封装，可移到测试侧。
-- **reuse 窗口/容量**：当前仅"提示"还是"强制准入"（用户未选）。
-- **旧参数/旧台账兼容**：保留范围与退出条件未定（未确认是否还有旧数据用户）。
-- **task/attempt 报告副本**：先确认审计需求，**不删文件**。
-
-### 7.5 P3 体验（只有用户明确要求验证才运行）
-- `/live` 优先等待真人。
-- 插话送达 / 记录可见 / 模型实际处理的**准确状态说明**：不把 observed 当 understood。
-- 按需高价值回归场景：半写入后 fallback、ESC 续跑、collect/push 竞态、reload 恢复、自由格式 continuation。
-
-### 7.6 非目标
-- 自动角色路由、嵌套、多模型竞赛、复杂调度、新 dashboard、强行通用化 stalled/blocked。
-
-### 7.7 已完成第一批（**勿再列为待实现**）
-- runtime child-prompt 取消固定五段；main/report-card 共同构造；continuation 优先 Conclusion，否则 600 字符正文摘录。
-  测试代码已补但**未运行**。
-- 待用户要求后验证（**不虚构测试通过**）。
+**本轮不做**：§2 的环境依赖问题、§3 暂缓功能、沙箱实现/安装/探测；也不增加自动角色路由、嵌套、模型竞赛、复杂调度、新 dashboard 或通用 stalled/blocked 框架。
