@@ -4,11 +4,13 @@ import { join } from "node:path";
 import { tempDir, test } from "./temp-dir.ts";
 import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
 import { TaskManager } from "../runtime/task-manager.ts";
+import { submitAndWait } from "./manager-submit.ts";
 import type {
   ChildRunOptions,
   ChildRunResult,
   PersistedState,
   TaskRecord,
+  TaskResult,
 } from "../runtime/types.ts";
 
 class MemoryStore {
@@ -127,7 +129,7 @@ function cleanup(harness: Harness): void {
 test("Job Board persists unreconciled reports and includeReport reconciles idempotently", async () => {
   const harness = createHarness();
   try {
-    const first = await harness.manager.submit(request(harness), new AbortController().signal);
+    const first = await submitAndWait(harness.manager, request(harness), new AbortController().signal);
     assert.equal(first.task.status, "completed");
     assert.equal(first.task.reconciled, false);
     assert.deepEqual(harness.manager.board().unreconciled.map((item) => item.taskId), [first.task.taskId]);
@@ -161,8 +163,8 @@ test("Job Board persists unreconciled reports and includeReport reconciles idemp
 test("duplicate guard suppresses the same unreconciled authorization envelope", async () => {
   const harness = createHarness();
   try {
-    const first = await harness.manager.submit(request(harness), new AbortController().signal);
-    const duplicate = await harness.manager.submit(
+    const first = await submitAndWait(harness.manager, request(harness), new AbortController().signal);
+    const duplicate = await submitAndWait(harness.manager, 
       request(harness, "Inspect the workspace  \r\n"),
       new AbortController().signal,
     );
@@ -173,12 +175,22 @@ test("duplicate guard suppresses the same unreconciled authorization envelope", 
     assert.equal(harness.calls.count, 1);
     assert.equal(harness.manager.list().length, 1);
 
+    const aborted = new AbortController();
+    aborted.abort();
+    const abortedDuplicate = await submitAndWait(harness.manager, request(harness), aborted.signal);
+    assert.equal(abortedDuplicate.duplicateSuppressed, true);
+    assert.equal(abortedDuplicate.task.taskId, first.task.taskId);
+    assert.equal(abortedDuplicate.report, duplicate.report);
+    assert.equal(abortedDuplicate.task.status, "completed", "a duplicate caller's abort must not cancel the existing task");
+    assert.equal(abortedDuplicate.task.reconciled, false, "duplicate suppression must not silently consume the report");
+    assert.equal(harness.calls.count, 1);
+
     harness.manager.reconcile(first.task.taskId);
-    const afterReconciliation = await harness.manager.submit(request(harness), new AbortController().signal);
+    const afterReconciliation = await submitAndWait(harness.manager, request(harness), new AbortController().signal);
     assert.notEqual(afterReconciliation.task.taskId, first.task.taskId);
     assert.equal(harness.calls.count, 2);
 
-    const override = await harness.manager.submit(
+    const override = await submitAndWait(harness.manager, 
       { ...request(harness), allowDuplicate: true },
       new AbortController().signal,
     );
@@ -193,13 +205,13 @@ test("duplicate guard suppresses the same unreconciled authorization envelope", 
 test("duplicate guard does not suppress changed task text or authorization roots", async () => {
   const harness = createHarness();
   try {
-    await harness.manager.submit(request(harness), new AbortController().signal, {
+    await submitAndWait(harness.manager, request(harness), new AbortController().signal, {
       allowedReadRoots: [harness.workspace],
     });
-    await harness.manager.submit(request(harness, "Inspect the workspace and tests"), new AbortController().signal, {
+    await submitAndWait(harness.manager, request(harness, "Inspect the workspace and tests"), new AbortController().signal, {
       allowedReadRoots: [harness.workspace],
     });
-    await harness.manager.submit(request(harness), new AbortController().signal, {
+    await submitAndWait(harness.manager, request(harness), new AbortController().signal, {
       allowedReadRoots: [harness.workspace, harness.extraRoot],
     });
 
@@ -213,7 +225,7 @@ test("duplicate guard does not suppress changed task text or authorization roots
 test("duplicate matching is scoped to one parent session", async () => {
   const harness = createHarness();
   try {
-    const first = await harness.manager.submit(request(harness), new AbortController().signal);
+    const first = await submitAndWait(harness.manager, request(harness), new AbortController().signal);
     const otherParent = new TaskManager({
       parentSessionPath: join(harness.root, "other-parent.jsonl"),
       parentCwd: harness.workspace,
@@ -221,7 +233,7 @@ test("duplicate matching is scoped to one parent session", async () => {
       store: harness.store as never,
       runChild: successfulRunner(harness.calls),
     });
-    const second = await otherParent.submit(request(harness), new AbortController().signal);
+    const second = await submitAndWait(otherParent, request(harness), new AbortController().signal);
 
     assert.notEqual(second.task.taskId, first.task.taskId);
     assert.equal(second.duplicateSuppressed, undefined);
@@ -310,7 +322,7 @@ test("Job Board exposes active state without creating another task", async () =>
 
   let pending: Promise<unknown> | undefined;
   try {
-    pending = harness.manager.submit(request(harness), new AbortController().signal);
+    pending = submitAndWait(harness.manager, request(harness), new AbortController().signal);
     await new Promise<void>((resolve) => setImmediate(resolve));
     const beforeCount = harness.manager.list().length;
     const board = harness.manager.board();
@@ -354,7 +366,7 @@ test("terminal failure report explains duplicate-safe re-dispatch", async () => 
   });
 
   try {
-    const result = await harness.manager.submit(request(harness), new AbortController().signal);
+    const result = await submitAndWait(harness.manager, request(harness), new AbortController().signal);
     assert.equal(result.task.status, "failed");
     assert.match(result.report, /identical unreconciled re-dispatch will be suppressed/);
     assert.match(result.report, /use allowDuplicate only when an external failure has been fixed/);
@@ -408,7 +420,7 @@ test("running task accepts, persists, and acknowledges parent follow-ups", async
 
   let pending: Promise<unknown> | undefined;
   try {
-    pending = harness.manager.submit(request(harness), new AbortController().signal);
+    pending = submitAndWait(harness.manager, request(harness), new AbortController().signal);
     await readyGate;
     const taskId = harness.manager.list()[0].taskId;
     const acknowledged = await harness.manager.sendMessage(taskId.slice(0, 8), "  Use the corrected path.  ");
@@ -468,7 +480,7 @@ test("running task without a ready follow-up channel rejects it clearly", async 
 
   let pending: Promise<unknown> | undefined;
   try {
-    pending = harness.manager.submit(request(harness), new AbortController().signal);
+    pending = submitAndWait(harness.manager, request(harness), new AbortController().signal);
     await new Promise<void>((resolve) => setImmediate(resolve));
     const task = harness.manager.list()[0];
     assert.equal(task.status, "running");
@@ -538,7 +550,7 @@ test("failed task revives the same child session and preserves prior attempt art
   });
 
   try {
-    const failed = await harness.manager.submit(request(harness, "Inspect preserved state"), new AbortController().signal);
+    const failed = await submitAndWait(harness.manager, request(harness, "Inspect preserved state"), new AbortController().signal);
     assert.equal(failed.task.status, "failed");
     const sourceAttemptId = failed.task.attempts[0].attemptId;
     const sourceReportPath = failed.task.attempts[0].reportPath;
@@ -615,7 +627,7 @@ test("revive attempts are bounded and do not trigger automatic sibling retries",
   });
 
   try {
-    let result = await harness.manager.submit(request(harness, "Bounded revive"), new AbortController().signal);
+    let result = await submitAndWait(harness.manager, request(harness, "Bounded revive"), new AbortController().signal);
     const originalSessionId = result.task.childSessionId;
     for (let index = 1; index <= 3; index += 1) {
       result = await harness.manager.revive({
@@ -669,7 +681,7 @@ test("revive rejects a terminal task whose child session artifact is missing", a
   });
 
   try {
-    const failed = await harness.manager.submit(request(harness, "Missing session"), new AbortController().signal);
+    const failed = await submitAndWait(harness.manager, request(harness, "Missing session"), new AbortController().signal);
     assert.equal(failed.task.status, "failed");
     await assert.rejects(
       harness.manager.revive({ taskId: failed.task.taskId, message: "continue" }, new AbortController().signal),
@@ -741,9 +753,9 @@ test("follow-ups stay bound to their attempt and are not replayed on an automati
     },
   });
 
-  let pending: Promise<Awaited<ReturnType<TaskManager["submit"]>>> | undefined;
+  let pending: Promise<TaskResult> | undefined;
   try {
-    pending = harness.manager.submit(request(harness, "Retry without replay"), new AbortController().signal, {
+    pending = submitAndWait(harness.manager, request(harness, "Retry without replay"), new AbortController().signal, {
       onUpdate: (_task, update) => {
         if (update.phase.startsWith("retryable ")) enteredRetry?.();
       },

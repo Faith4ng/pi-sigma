@@ -181,20 +181,20 @@ export const SIGMA_SETTING_FIELDS: readonly SigmaSettingField[] = [
   {
     key: "limits.reuseSessionsPerRole",
     group: "limits",
-    label: { zh: "复用池·每角色上限", en: "Reuse pool per role" },
+    label: { zh: "续跑推荐·每角色上限", en: "Resume recommendations per role" },
     description: {
-      zh: "每个角色的会话复用池容量；0 表示关闭复用。",
-      en: "Session-reuse pool size per role; 0 disables reuse.",
+      zh: "每个角色的续跑推荐数量上限；0 隐藏推荐，不禁止显式 resume。续跑仍需满足权限、保留会话及 revive 预算。",
+      en: "Resume recommendation cap per role; 0 hides recommendations, not explicit resume. Permissions, a preserved session and revive budget still apply.",
     },
     control: { type: "number", min: 0, max: 32, step: 1, unit: "count" },
   },
   {
     key: "limits.reuseWindowMinutes",
     group: "limits",
-    label: { zh: "复用池·时间窗", en: "Reuse window" },
+    label: { zh: "续跑推荐·新近窗口", en: "Resume recommendation recency window" },
     description: {
-      zh: "池中会话保持可复用的时长。",
-      en: "How long a pooled session stays reusable.",
+      zh: "推荐新近会话的时间窗，不限制旧会话显式 resume；续跑仍需满足权限、保留会话及 revive 预算。",
+      en: "Recency window for recommendations, not an age limit on explicit resume of older sessions; permissions, a preserved session and revive budget still apply.",
     },
     control: { type: "number", min: 0, max: 10_080, step: 1, unit: "minutes" },
   },

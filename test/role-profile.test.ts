@@ -10,6 +10,7 @@ import { tempDir, test } from "./temp-dir.ts";
 import { CHILD_DISCIPLINE, ROLE_INSTRUCTIONS, makeChildPrompt, makeRevivePrompt } from "../runtime/child-prompt.ts";
 import { buildPaneChildArgs, childEnv, childToolBoundary } from "../runtime/pane-runner.ts";
 import {
+  KNOWN_CHILD_TOOLS,
   ROLE_PROFILE_DIR,
   builtinRoleProfile,
   loadRoleProfile,
@@ -18,6 +19,7 @@ import {
   profileFallbackNotice,
   type RoleProfile,
 } from "../runtime/role-profile.ts";
+import { GENERATED_PATH, renderRoleFallbacks } from "../scripts/generate-role-fallbacks.ts";
 import { splitModelRef } from "../runtime/model-default.ts";
 import { ROLES, ROLE_TOOLS, type ChildRunOptions, type SigmaRole } from "../runtime/types.ts";
 
@@ -179,12 +181,28 @@ test("a missing profile file falls back to the built-ins with a one-time stderr 
   assert.match(stderr[0], /\[pi-sigma\] role profile .+librarian\.md not found; role "librarian" falls back/);
 });
 
-test("the shipped runtime/agents profiles equal the built-in fallback (drift guard)", () => {
+test("the generated fallback module is exactly what the shipped profiles render (drift guard)", () => {
+  // The three Markdown files are the only hand-maintained source; the fallback
+  // tables are generated from them. This is the guard that they were actually
+  // regenerated after the last Markdown edit — not "two human texts agree".
+  const rendered = renderRoleFallbacks();
+  const committed = readFileSync(GENERATED_PATH, "utf8");
+  assert.equal(committed, rendered, "runtime/generated/role-fallbacks.ts is stale; run `npm run generate:roles`");
+  // Deterministic: the same inputs always render byte-identically.
+  assert.equal(renderRoleFallbacks(), rendered, "the generator must be deterministic");
+
   for (const role of ROLES as readonly SigmaRole[]) {
     const file = loadRoleProfileFrom(ROLE_PROFILE_DIR, role);
     assert.equal(file.source, "file", `${role}.md must exist in the shipped profile dir`);
-    assert.deepEqual([...file.tools], [...ROLE_TOOLS[role]], `${role} file tools must match the built-in table`);
-    assert.equal(file.instructions, builtinRoleProfile(role).instructions, `${role} file body must match the built-in text`);
+    // The fallback file the runtime actually serves is the generated one, and
+    // it matches the on-disk profile it was produced from.
+    assert.deepEqual([...file.tools], [...ROLE_TOOLS[role]], `${role} file tools must match the generated fallback table`);
+    assert.equal(file.instructions, builtinRoleProfile(role).instructions, `${role} file body must match the generated fallback text`);
+    // Hard boundary, unchanged: no Markdown edit can add a tool name the code
+    // whitelist has never vetted (`bash` can never appear here).
+    for (const tool of file.tools) {
+      assert.ok(KNOWN_CHILD_TOOLS.includes(tool), `${role}.md declares tool "${tool}" outside the code-owned whitelist`);
+    }
     // Children run on a pinned default model, not the parent's; the value must
     // stay fully qualified so a cross-provider duplicate id can never be picked
     // up by accident (`qwen3.8-flash` exists under two providers here).
@@ -194,6 +212,28 @@ test("the shipped runtime/agents profiles equal the built-in fallback (drift gua
   assert.equal(loadRoleProfile("explorer").model, "opencode-go/glm-5.3-flash:max");
   assert.equal(loadRoleProfile("librarian").model, "opencode-go/glm-5.3-flash:max");
   assert.equal(loadRoleProfile("fixer").model, "openai-codex/gpt-5.6-sol:high");
+});
+
+test("self_report is authorized for every shipped role and fallback without widening other capabilities", () => {
+  const expected = {
+    explorer: ["read", "grep", "find", "ls", "self_report"],
+    librarian: ["read", "grep", "find", "ls", "web_search", "web_fetch", "self_report"],
+    fixer: ["read", "grep", "find", "ls", "edit", "write", "run", "self_report"],
+  };
+  assert.deepEqual([...KNOWN_CHILD_TOOLS], ["read", "grep", "find", "ls", "web_search", "web_fetch", "edit", "write", "run", "self_report"]);
+  const missingDir = tempDir("sigma-self-report-profile-");
+  for (const role of ROLES) {
+    assert.deepEqual([...loadRoleProfile(role).tools], expected[role]);
+    assert.deepEqual([...builtinRoleProfile(role).tools], expected[role]);
+    const fallback = loadRoleProfileFrom(missingDir, role);
+    assert.deepEqual([...fallback.tools], expected[role]);
+    assert.equal(fallback.model, undefined);
+    assert.equal(fallback.modelFallbacks, undefined);
+    assert.deepEqual(parseRoleProfile(role, "---\ntools: self_report\n---\nbody", "test:self-report").tools, ["self_report"]);
+    for (const tool of ["bash", "powershell", "sudo", "subagent"]) {
+      assert.throws(() => parseRoleProfile(role, `---\ntools: self_report, ${tool}\n---\nbody`, "test:boundary"), /declares unknown tool/);
+    }
+  }
 });
 
 test("the built-in fallback carries no model pin (a missing file keeps inheriting the parent)", () => {

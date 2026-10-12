@@ -7,6 +7,7 @@ import { createTaskScratchRoot, removeTaskScratchRoot } from "../runtime/path-po
 import { guardToolPath } from "../runtime/child/access-guard.ts";
 import { envelopePath } from "../runtime/pane-runner.ts";
 import { TaskManager } from "../runtime/task-manager.ts";
+import { submitAndWait } from "./manager-submit.ts";
 import type {
   ChildRunOptions,
   ChildRunResult,
@@ -160,7 +161,7 @@ test("a revived session keeps its owning scratch root so its brief stays readabl
   });
 
   try {
-    const first = await harness.manager.submit(request(harness), new AbortController().signal);
+    const first = await submitAndWait(harness.manager, request(harness), new AbortController().signal);
     await harness.manager.revive(
       { taskId: first.task.taskId, message: "Read the updated brief and continue" },
       new AbortController().signal,
@@ -225,7 +226,7 @@ test("a revived session keeps its owning scratch root so its brief stays readabl
   }
 });
 
-test("spawn returns immediately and collect waits for the terminal report", async () => {
+test("spawn returns immediately, harvest names the running child, and awaitTerminal delivers the report", async () => {
   const harness = createHarness();
   let release: (() => void) | undefined;
   const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -261,29 +262,45 @@ test("spawn returns immediately and collect waits for the terminal report", asyn
       `spawn returned synchronously in an active state, got ${spawned.task.status}`,
     );
 
-    const collecting = harness.manager.collect([spawned.task.taskId], new AbortController().signal);
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    // The non-blocking read names the running child without waiting, and does
+    // not reconcile a report it did not return.
+    const before = harness.manager.harvest([spawned.task.taskId]);
+    assert.equal(typeof (before as unknown as { then?: unknown }).then, "undefined");
+    assert.deepEqual(before.unfinished, [spawned.task.taskId]);
+    assert.equal(before.items.length, 0);
     assert.equal(harness.manager.status(spawned.task.taskId).status, "running", "child is still working while the parent continues");
+    assert.notEqual(harness.manager.status(spawned.task.taskId).reconciled, true, "unfinished reports must remain due for push");
 
     release?.();
-    const result = await collecting;
-    assert.equal(result.unfinished.length, 0);
-    assert.equal(result.timedOut, false);
-    assert.equal(result.items.length, 1);
-    assert.equal(result.items[0].taskId, spawned.task.taskId);
-    assert.equal(result.items[0].status, "completed");
-    assert.equal(result.items[0].report, "spawned report");
-    // E7: collected terminal reports are reconciled.
+    // awaitTerminal stays the real internal wait primitive; here it is driven
+    // by the test instead of a tool return path.
+    const settled = await harness.manager.awaitTerminal(spawned.task.taskId, new AbortController().signal, 10);
+    assert.ok(settled);
+    assert.equal(settled.task.status, "completed");
+    assert.equal(settled.report, "spawned report");
+
+    // Harvest reconciles reports it returns; subsequent default sweeps omit them.
+    const after = harness.manager.harvest([spawned.task.taskId]);
+    assert.deepEqual(after.unfinished, []);
+    assert.equal(after.items.length, 1);
+    assert.equal(after.items[0].taskId, spawned.task.taskId);
+    assert.equal(after.items[0].status, "completed");
+    assert.equal(after.items[0].report, "spawned report");
+    // E7: harvested terminal reports are reconciled.
     const status = harness.manager.status(spawned.task.taskId);
     assert.equal(status.reconciled, true);
     assert.equal(harness.manager.status(spawned.task.taskId).status, "completed");
+    assert.equal(harness.manager.harvest().items.length, 0, "a reconciled report is not harvested twice by the default sweep");
+    const reread = harness.manager.harvest([spawned.task.taskId]);
+    assert.equal(reread.items.length, 1, "explicit ids may reread a reconciled report");
+    assert.equal(reread.items[0].report, "spawned report");
   } finally {
     release?.();
     cleanup(harness);
   }
 });
 
-test("collect waits only for the specified tasks", async () => {
+test("awaitTerminal waits only for the specified task and leaves the others running", async () => {
   const harness = createHarness();
   let releaseSecond: (() => void) | undefined;
   const secondGate = new Promise<void>((resolve) => { releaseSecond = resolve; });
@@ -320,24 +337,30 @@ test("collect waits only for the specified tasks", async () => {
     firstTaskId = first.task.taskId;
     secondTaskId = second.task.taskId;
 
-    // Collect only the first task; the second is still gated and must not block us.
-    const collected = await harness.manager.collect([firstTaskId], new AbortController().signal);
-    assert.equal(collected.items.length, 1);
-    assert.equal(collected.items[0].taskId, firstTaskId);
+    // Wait only for the first task; the second is still gated and must not block us.
+    const settled = await harness.manager.awaitTerminal(firstTaskId!, new AbortController().signal, 10);
+    assert.equal(settled?.task.taskId, firstTaskId);
     assert.equal(harness.manager.status(secondTaskId).status, "running");
 
-    // Omit taskIds: wait for all remaining active tasks.
+    // The non-blocking sweep names exactly the two tasks (one terminal, one
+    // still running) without waiting for either.
+    const sweep = harness.manager.harvest([firstTaskId!, secondTaskId!]);
+    assert.deepEqual(sweep.unfinished, [secondTaskId]);
+    assert.equal(sweep.items.length, 1);
+    assert.equal(sweep.items[0].taskId, firstTaskId);
+
+    // Now settle the second one too.
     releaseSecond?.();
-    const all = await harness.manager.collect(undefined, new AbortController().signal);
-    assert.equal(all.items.length, 1);
-    assert.equal(all.items[0].taskId, secondTaskId);
+    const secondSettled = await harness.manager.awaitTerminal(secondTaskId!, new AbortController().signal, 10);
+    assert.equal(secondSettled?.task.taskId, secondTaskId);
+    assert.equal(secondSettled?.report, "report 2");
   } finally {
     releaseSecond?.();
     cleanup(harness);
   }
 });
 
-test("collect timeout returns an intermediate snapshot without cancelling children", async () => {
+test("awaitTerminal timeout returns undefined without cancelling children", async () => {
   const harness = createHarness();
   let release: (() => void) | undefined;
   const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -366,24 +389,119 @@ test("collect timeout returns an intermediate snapshot without cancelling childr
 
   try {
     const spawned = harness.manager.spawn(request(harness, "Slow task"));
-    const snapshot = await harness.manager.collect([spawned.task.taskId], new AbortController().signal, { timeoutSeconds: 1 });
-    assert.equal(snapshot.timedOut, true);
-    assert.deepEqual(snapshot.unfinished, [spawned.task.taskId]);
-    assert.equal(snapshot.items.length, 0);
-    // The child is still running; it must NOT have been cancelled by the collect timeout.
+    const snapshot = await harness.manager.awaitTerminal(spawned.task.taskId, new AbortController().signal, 1);
+    assert.equal(snapshot, undefined);
+    // The child is still running; a wait timeout must NOT have cancelled it.
     assert.equal(harness.manager.status(spawned.task.taskId).status, "running");
+    const nonBlocking = harness.manager.harvest([spawned.task.taskId]);
+    assert.deepEqual(nonBlocking.unfinished, [spawned.task.taskId]);
+    assert.equal(nonBlocking.items.length, 0);
 
     release?.();
-    const collected = await harness.manager.collect([spawned.task.taskId], new AbortController().signal, { timeoutSeconds: 10 });
-    assert.equal(collected.unfinished.length, 0);
-    assert.equal(collected.items[0].report, "late report");
+    const collected = await harness.manager.awaitTerminal(spawned.task.taskId, new AbortController().signal, 10);
+    assert.ok(collected);
+    assert.equal(collected.report, "late report");
   } finally {
     release?.();
     cleanup(harness);
   }
 });
 
-test("multiple waiters on the same task all receive the terminal result", async () => {
+test("aborting an awaitTerminal waiter leaves the child and background waiter intact", async () => {
+  const harness = createHarness();
+  let release = (): void => {};
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let childSignal: AbortSignal | undefined;
+  harness.manager = new TaskManager({
+    parentSessionPath: harness.parentSessionPath,
+    parentCwd: harness.workspace,
+    sessionDir: harness.sessionDir,
+    store: harness.store as never,
+    runChild: async (options: ChildRunOptions): Promise<ChildRunResult> => {
+      childSignal = options.signal;
+      await gate;
+      return successfulRunner(harness.calls)(options);
+    },
+  });
+
+  const controller = new AbortController();
+  let background: ReturnType<TaskManager["awaitTerminal"]> | undefined;
+  try {
+    const { task } = harness.manager.spawn(request(harness, "Detached wait"));
+    background = harness.manager.awaitTerminal(task.taskId, new AbortController().signal);
+    const interrupted = harness.manager.awaitTerminal(task.taskId, controller.signal);
+    controller.abort();
+    assert.equal(await interrupted, undefined);
+    assert.equal(await harness.manager.awaitTerminal(task.taskId, controller.signal), undefined, "an already-aborted waiter also detaches");
+    assert.equal(childSignal?.aborted, false, "waiter abort must not cancel the runner");
+    assert.equal(harness.manager.status(task.taskId).status, "running");
+    assert.notEqual(harness.manager.status(task.taskId).reconciled, true);
+    assert.deepEqual(harness.manager.harvest([task.taskId]).unfinished, [task.taskId]);
+
+    release();
+    const settled = await background;
+    assert.equal(settled?.task.status, "completed");
+    assert.equal(settled?.report, "complete report 1", "the push-style waiter must still receive the report");
+    assert.notEqual(harness.manager.status(task.taskId).reconciled, true, "waiting itself does not consume the report");
+    assert.equal(harness.manager.harvest().items[0]?.taskId, task.taskId);
+  } finally {
+    release();
+    await background;
+    cleanup(harness);
+  }
+});
+
+for (const preAborted of [false, true]) {
+  test(`test-side submitAndWait cancels but waits for runner settlement (pre-aborted=${preAborted})`, async () => {
+    const harness = createHarness();
+    let release = (): void => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let childSignal: AbortSignal | undefined;
+    harness.manager = new TaskManager({
+      parentSessionPath: harness.parentSessionPath,
+      parentCwd: harness.workspace,
+      sessionDir: harness.sessionDir,
+      store: harness.store as never,
+      runChild: async (options: ChildRunOptions): Promise<ChildRunResult> => {
+        childSignal = options.signal;
+        await gate;
+        return {
+          ...await successfulRunner(harness.calls)(options),
+          cancelled: options.signal.aborted,
+          report: "report after runner shutdown",
+        };
+      },
+    });
+
+    let pending: ReturnType<typeof submitAndWait> | undefined;
+    const controller = new AbortController();
+    if (preAborted) controller.abort();
+    try {
+      let returned = false;
+      pending = submitAndWait(harness.manager, request(harness, "Cancel test helper"), controller.signal)
+        .then((result) => { returned = true; return result; });
+      if (!preAborted) controller.abort();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(childSignal?.aborted, true);
+      assert.equal(harness.manager.list()[0]?.status, "cancelled");
+      assert.equal(returned, false, "the helper must not return a provisional cancellation result before runner shutdown");
+
+      release();
+      const settled = await pending;
+      assert.equal(settled.task.status, "cancelled");
+      assert.equal(settled.task.attempts.at(-1)?.status, "cancelled");
+      assert.equal(settled.report, "report after runner shutdown");
+      assert.equal(settled.task.reconciled, false);
+      assert.equal(harness.calls.count, 1, "cancellation must not retry");
+    } finally {
+      release();
+      await pending;
+      cleanup(harness);
+    }
+  });
+}
+
+test("multiple awaitTerminal waiters on the same task all receive the terminal result", async () => {
   const harness = createHarness();
   let release: (() => void) | undefined;
   const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -413,14 +531,17 @@ test("multiple waiters on the same task all receive the terminal result", async 
   try {
     const spawned = harness.manager.spawn(request(harness, "Shared task"));
     const signal = new AbortController().signal;
-    const waiterA = harness.manager.collect([spawned.task.taskId], signal);
-    const waiterB = harness.manager.collect([spawned.task.taskId], signal);
+    const waiterA = harness.manager.awaitTerminal(spawned.task.taskId, signal, 10);
+    const waiterB = harness.manager.awaitTerminal(spawned.task.taskId, signal, 10);
     release?.();
     const [a, b] = await Promise.all([waiterA, waiterB]);
-    assert.equal(a.items.length, 1);
-    assert.equal(b.items.length, 1);
-    assert.equal(a.items[0].report, "shared report");
-    assert.equal(b.items[0].report, "shared report");
+    assert.equal(a?.report, "shared report");
+    assert.equal(b?.report, "shared report");
+    // The terminal report is then consumed by the non-blocking harvest, which
+    // reconciles it.
+    const harvested = harness.manager.harvest([spawned.task.taskId]);
+    assert.equal(harvested.items.length, 1);
+    assert.equal(harvested.items[0].report, "shared report");
     assert.equal(harness.manager.status(spawned.task.taskId).reconciled, true);
   } finally {
     release?.();
@@ -490,7 +611,7 @@ test("completed tasks continue in the same session with a continuation envelope"
   });
 
   try {
-    const completed = await harness.manager.submit(request(harness, "Inspect and prepare"), new AbortController().signal);
+    const completed = await submitAndWait(harness.manager, request(harness, "Inspect and prepare"), new AbortController().signal);
     assert.equal(completed.task.status, "completed");
 
     const continued = await harness.manager.revive({
@@ -646,7 +767,7 @@ test("continuation envelopes prefer a Conclusion section and fall back to a trun
     harness.manager = new TaskManager(managerOptions);
 
     try {
-      const completed = await harness.manager.submit(request(harness, `Continue ${item.name}`), new AbortController().signal);
+      const completed = await submitAndWait(harness.manager, request(harness, `Continue ${item.name}`), new AbortController().signal);
       assert.equal(completed.task.status, "completed", item.name);
       if (!item.priorReport.trim()) {
         harness.store.seed({ ...completed.task, finalReport: item.priorReport });
@@ -715,7 +836,7 @@ test("cancel-based revive keeps the revive envelope kind", async () => {
   });
 
   try {
-    const failed = await harness.manager.submit(request(harness, "Revive kind"), new AbortController().signal);
+    const failed = await submitAndWait(harness.manager, request(harness, "Revive kind"), new AbortController().signal);
     const revived = await harness.manager.revive({ taskId: failed.task.taskId, message: "try again" }, new AbortController().signal);
     assert.match(childPrompts[1], /\[Pi Sigma revive — resuming your previous session\]/);
     assert.equal(revived.task.reviveHistory?.[0].kind, "revive");

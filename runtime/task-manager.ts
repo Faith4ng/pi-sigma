@@ -16,6 +16,7 @@ import {
 import { CHILD_CONTEXT_SOURCES, createAttemptId, makeChildPrompt, makeChildSessionName, makeContinuationPrompt, makeRevivePrompt, makeSystemSnapshot } from "./child-prompt.ts";
 import { looksLikeProviderQuotaError, classifyProviderFailure, nextModelTier } from "./model-chain.ts";
 import { loadRoleProfile } from "./role-profile.ts";
+import { parseSelfReport } from "./self-report.ts";
 import { findSessionFile, GENERATION_PHASE, newestSessionFile, PANE_LIVENESS_PHASE, runPaneChild, TOOL_PHASE, transcriptToolInFlightMs } from "./pane-runner.ts";
 import { toolInFlightEnabled, toolInFlightMaxMs } from "./child/generation-bridge.ts";
 import { reportSuppressed, runGuarded } from "./timer-guard.ts";
@@ -29,7 +30,6 @@ import type {
   ChildRunOptions,
   ChildRunResult,
   CollectItem,
-  CollectResult,
   FollowUpDelivery,
   FollowUpRecord,
   HarvestResult,
@@ -313,6 +313,11 @@ export class TaskManager {
       attemptNumber: task.attemptNumber,
       model: task.model,
       lastFailureKind: task.attempts.at(-1)?.failureKind,
+      // Active runs (including retry backoff and queued revive) have no settled declaration.
+      selfReport: isTaskTerminal(task.status)
+        && task.attempts.at(-1)?.attemptId !== task.revivedFrom?.attemptId
+        ? parseSelfReport(task.attempts.at(-1)?.selfReport)
+        : undefined,
       securityWarnings: [...(task.securityWarnings ?? [])],
       childSessionPath: task.childSessionPath,
       reportPath: task.reportPath,
@@ -784,7 +789,7 @@ export class TaskManager {
       try {
         outcome = await channel.interrupt();
         if (outcome.took && normalizedRedirect) {
-          // Reuse the ordinary steer path so lineage and transcript acknowledgement
+          // Reuse the ordinary steer path so lineage and transcript observation
           // remain one invariant rather than a second ad-hoc delivery protocol.
           // The child may settle after ESC confirmation but before this call;
           // preserve the confirmed outcome and expose redirect failure as delivery.
@@ -815,7 +820,7 @@ export class TaskManager {
       if (attemptStillActive) {
         if (outcome.took) {
           task.currentPhase = delivery
-            ? `interrupted by parent; redirect ${delivery.ackedAt ? "delivered and acknowledged" : delivery.queued ? "sent but unacknowledged" : "not delivered"}`
+            ? `interrupted by parent; redirect ${delivery.ackedAt ? "observed in child transcript" : delivery.queued ? "sent but not yet observed in child transcript" : "not delivered"}`
             : "interrupted by parent; awaiting direction (stopped at prompt; stalled reminder and wall clock remain fallbacks)";
         } else {
           task.currentPhase = `parent interrupt did not take (${outcome.before} -> ${outcome.after}); inspect the child tab before retrying`;
@@ -832,7 +837,7 @@ export class TaskManager {
           ? !attemptStillActive
             ? "interrupt was confirmed; the task settled before any redirect could be delivered"
             : delivery
-              ? `task remains running; the redirect used the existing follow-up channel${delivery.ackedAt ? " and was acknowledged" : " but was not acknowledged"}`
+              ? `task remains running; the redirect used the existing follow-up channel${delivery.ackedAt ? " and was observed in child transcript" : " but was not yet observed in child transcript"}`
               : "task remains running but is stopped at its prompt with no new direction; stalled reporting and the wall clock are fallbacks"
           : "interrupt was not confirmed; do not retry blindly—inspect the child tab first",
       };
@@ -847,35 +852,19 @@ export class TaskManager {
     return this.options.sessionDir;
   }
 
-  /** E6: whether the task is currently eligible for revive/continuation reuse. */
+  /** E6: resume recommendation only; pool membership does not gate explicit resume. */
   reusable(taskId: string): boolean {
     const task = this.records.get(taskId);
     return task ? this.isReusable(task) : false;
   }
 
-  async submit(request: TaskRequest, signal: AbortSignal, submitOptions: SubmitOptions = {}): Promise<TaskResult> {
-    const spawned = this.spawn(request, submitOptions);
-    if (spawned.duplicateSuppressed) return this.duplicateResult(spawned.task);
-
-    const abortHandler = () => {
-      void this.cancel(spawned.task.taskId, "cancelled by parent tool");
-    };
-    if (signal.aborted) abortHandler();
-    else signal.addEventListener("abort", abortHandler, { once: true });
-
-    try {
-      const completed = await this.awaitTerminal(spawned.task.taskId, signal);
-      if (!completed) return this.resultFor(spawned.task);
-      return completed;
-    } finally {
-      signal.removeEventListener("abort", abortHandler);
-    }
-  }
-
   /**
-   * E4: enqueue a child task and return immediately. The caller can later
-   * block with {@link awaitTerminal} or {@link collect}. Auto-starts the
-   * queue pump; duplicate guard runs before a record is created.
+   * E4: enqueue a child task and return immediately. Auto-starts the queue
+   * pump; duplicate guard runs before a record is created. This is the only
+   * dispatch entry point: production delivery is push-only, so nothing on the
+   * model-facing surface waits here. `{@link awaitTerminal}` stays available
+   * for background push; manual revive retains its own waiter and cancellation
+   * policy. `{@link harvest}` is the non-blocking pull read.
    */
   spawn(request: TaskRequest, submitOptions: SubmitOptions = {}): SpawnResult {
     const fingerprint = this.fingerprintForRequest(request, submitOptions);
@@ -947,61 +936,17 @@ export class TaskManager {
   }
 
   /**
-   * E4: wait for the given tasks (or all currently active tasks when
-   * `taskIds` is omitted) to reach terminal states. Timeout or abort returns
-   * an intermediate snapshot; tasks are never cancelled by collection.
-   *
-   * ⚠ Internal primitive with **no model-facing caller**: waiting here holds
-   * the parent's turn open, and a frozen parent turn is the one thing the
-   * dispatch surface must never do (TODO §4.2 — the parent's turn is the only
-   * channel to the human, and the human's only remedy, ESC, used to cancel the
-   * child and throw its work away). Tools call `harvest()` instead.
-   * `test/no-blocking-dispatch.test.ts` fails if a tool wires this back up.
-   */
-  async collect(taskIds: readonly string[] | undefined, signal: AbortSignal, options: { timeoutSeconds?: number } = {}): Promise<CollectResult> {
-    const targets = taskIds && taskIds.length > 0
-      ? taskIds.map((id) => this.resolveTask(id)).filter((task): task is TaskRecord => Boolean(task))
-      : this.list().filter((task) => isTaskActive(task.status));
-    const uniqueIds = [...new Set(targets.map((task) => task.taskId))];
-
-    const settled = await Promise.all(uniqueIds.map(async (taskId) => {
-      const outcome = await this.awaitTerminal(taskId, signal, options.timeoutSeconds);
-      return { taskId, outcome };
-    }));
-
-    const items: CollectItem[] = [];
-    const unfinished: string[] = [];
-    for (const { taskId, outcome } of settled) {
-      if (!outcome) {
-        unfinished.push(taskId);
-        continue;
-      }
-      this.reconcile(taskId);
-      items.push({
-        taskId: outcome.task.taskId,
-        status: outcome.task.status,
-        role: outcome.task.role,
-        title: outcome.task.taskTitle,
-        report: outcome.report || undefined,
-        error: outcome.task.error,
-      });
-    }
-    const timedOut = unfinished.length > 0 && !signal.aborted;
-    return { items, unfinished, board: this.board(), timedOut, aborted: signal.aborted };
-  }
-
-  /**
    * Non-blocking harvest: read whatever is terminal *right now* and name what
    * is still running. There is no `await` anywhere in this method, so it is
    * structurally incapable of holding the parent's turn open — which is the
-   * whole point (TODO §4.2). It replaces the model-facing `waitFor` block.
+   * whole point (TODO §4.2).
    *
-   * Two deliberate differences from `collect()`:
+   * The two properties that make it the safe pull side:
    * 1. **Nothing is waited for**, so `unfinished` means "still running, report
    *    will be pushed", never "the wait expired".
-   * 2. **Only what is actually returned is reconciled.** The old blocking path
-   *    suppressed the push for every requested id *up front*, so a child that
-   *    was still running when the wait timed out had its report swallowed
+   * 2. **Only what is actually returned is reconciled.** A blocking path that
+   *    suppressed the push for every requested id *up front* would let a child
+   *    that was still running when the wait ended have its report swallowed
    *    permanently (`pushTerminalResult` treats a suppressed id as already
    *    consumed and stays silent). Callers must suppress exactly
    *    `items[].taskId` — never `unfinished`.
@@ -1033,6 +978,10 @@ export class TaskManager {
         role: outcome.task.role,
         title: outcome.task.taskTitle,
         report: outcome.report || undefined,
+        // A revive may fail before constructing its first new attempt.
+        selfReport: outcome.task.attempts.at(-1)?.attemptId !== outcome.task.revivedFrom?.attemptId
+          ? parseSelfReport(outcome.task.attempts.at(-1)?.selfReport)
+          : undefined,
         error: outcome.task.error,
       });
     }
@@ -1370,15 +1319,6 @@ export class TaskManager {
     });
   }
 
-  private duplicateResult(task: TaskRecord): TaskResult {
-    const existing = this.resultFor(task);
-    return {
-      task,
-      report: duplicateSuppressedReport(task, existing.report),
-      duplicateSuppressed: true,
-    };
-  }
-
   private reportBody(task: TaskRecord): string | undefined {
     return task.finalReport
       ?? task.partialReport
@@ -1700,6 +1640,8 @@ export class TaskManager {
       attempt.failureKind = result.failureKind;
       attempt.retryable = result.retryable;
       attempt.report = result.report || undefined;
+      const selfReport = result.report.trim() ? parseSelfReport(result.selfReport) : undefined;
+      if (selfReport) attempt.selfReport = selfReport;
       if (result.report.trim()) this.writeAttemptReportArtifact(task, attempt, result.report);
       if (result.securityWarnings?.length) {
         attempt.securityWarnings = [...result.securityWarnings];
@@ -1962,9 +1904,10 @@ export class TaskManager {
   }
 
   /**
-   * E6: whether a terminal task is currently eligible for revive/continuation
-   * reuse: within the reuse window, below the per-role pool cap, and below
-   * the explicit reuse budget (MAX_REVIVES).
+   * E6: whether to recommend a terminal task for resume: within the recency
+   * window, below the per-role recommendation cap, and below MAX_REVIVES.
+   * A zero cap hides recommendations. Neither the cap nor the window gates
+   * explicit resume; permissions, a preserved session and revive budget still apply.
    */
   private isReusable(task: TaskRecord): boolean {
     if (!isTaskTerminal(task.status)) return false;
@@ -2386,15 +2329,15 @@ function failureReport(task: TaskRecord): string {
     "",
     ...(attempts.length > 0 ? attempts.map((line) => `- ${line}`) : ["- No child attempt record was produced."]),
     ...(unackedFollowUps.length > 0
-      ? unackedFollowUps.map((followUp) => `- Unacknowledged parent follow-up \`${followUp.followUpId}\` sent to attempt \`${followUp.attemptId}\`: ${followUp.warning ?? followUp.error ?? followUp.message}`)
-      : ["- All recorded parent follow-ups were acknowledged, or no follow-up was sent."]),
+      ? unackedFollowUps.map((followUp) => `- Parent follow-up \`${followUp.followUpId}\` for attempt \`${followUp.attemptId}\` not yet observed in child transcript: ${followUp.warning ?? followUp.error ?? followUp.message}`)
+      : ["- All recorded parent follow-ups were observed in child transcript, or no follow-up was sent. Record visibility does not confirm the model processed it."]),
     "",
     "## Findings or implementation details",
     "",
     `Role: ${task.role}`,
     `Task: ${task.taskTitle}`,
     `Wall timeout: ${task.timeoutSeconds}s (the only timeout backstop)`,
-    `Follow-ups: ${task.followUps?.length ?? 0} total; ${unackedFollowUps.length} unacknowledged`,
+    `Follow-ups: ${task.followUps?.length ?? 0} total; ${unackedFollowUps.length} not yet observed in child transcript`,
     task.lastActivityAt ? `Last activity: ${task.lastActivityAt}` : "Last activity: none recorded",
     ...(chained && plan
       ? [
@@ -2429,19 +2372,6 @@ function failureReport(task: TaskRecord): string {
   ].join("\n");
 }
 
-function duplicateSuppressedReport(task: TaskRecord, report: string): string {
-  return [
-    report.trimEnd(),
-    "",
-    "---",
-    "",
-    "[duplicate-spawn suppressed]",
-    `Pi Sigma did not create a new task because unreconciled task \`${task.taskId}\` has the same normalized objective and authorization envelope.`,
-    "Read and reconcile this report, adjust the task materially, or set allowDuplicate only when an intentional clean rerun is required.",
-    "",
-  ].join("\n");
-}
-
 function cancellationReport(task: TaskRecord, reason?: string): string {
   const unackedFollowUps = (task.followUps ?? []).filter((followUp) => !followUp.ackedAt);
   const preservedSessionPath = [task.childSessionPath, ...task.attempts.map((attempt) => attempt.sessionPath)]
@@ -2459,8 +2389,8 @@ function cancellationReport(task: TaskRecord, reason?: string): string {
     `- Task: ${task.taskTitle}`,
     `- Attempts started: ${task.attempts.length}`,
     preservedSessionPath ? `- Preserved child session: ${preservedSessionPath}` : "- No persisted child session artifact is currently available.",
-    `- Follow-ups: ${task.followUps?.length ?? 0} total; ${unackedFollowUps.length} unacknowledged`,
-    ...unackedFollowUps.map((followUp) => `- Unacknowledged follow-up \`${followUp.followUpId}\` for attempt \`${followUp.attemptId}\`: ${followUp.warning ?? followUp.error ?? followUp.message}`),
+    `- Follow-ups: ${task.followUps?.length ?? 0} total; ${unackedFollowUps.length} not yet observed in child transcript`,
+    ...unackedFollowUps.map((followUp) => `- Follow-up \`${followUp.followUpId}\` for attempt \`${followUp.attemptId}\` not yet observed in child transcript: ${followUp.warning ?? followUp.error ?? followUp.message}`),
     "",
     "## Findings or implementation details",
     "",
@@ -2468,7 +2398,7 @@ function cancellationReport(task: TaskRecord, reason?: string): string {
     "",
     "## Uncertainty and risks",
     "",
-    "An unacknowledged follow-up may not have been incorporated before cancellation.",
+    "A follow-up not yet observed in child transcript may not have arrived before cancellation. Record visibility does not confirm the model processed it.",
     "",
     "## Next steps",
     "",

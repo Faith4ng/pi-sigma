@@ -46,9 +46,9 @@ export interface LimitSettings {
   maxRevives: number;
   /** Model fallback tiers, 0 disables the fallback chain. Source: `MAX_MODEL_FALLBACKS`. */
   modelFallbacks: 0 | 1 | 2;
-  /** Session-reuse pool size per role. Source: `DEFAULT_REUSE_CONFIG`. */
+  /** Resume recommendations per role; 0 hides recommendations, not explicit resume. Source: `DEFAULT_REUSE_CONFIG`. */
   reuseSessionsPerRole: number;
-  /** Session-reuse pool age window in minutes. Source: `DEFAULT_REUSE_CONFIG`. */
+  /** Recommendation recency window in minutes, not a resume age limit; permissions, preserved session and revive budget still apply. Source: `DEFAULT_REUSE_CONFIG`. */
   reuseWindowMinutes: number;
   /** Default wall clock for a child, clamped to [1, 86400]. Source: `clampTimeout`. */
   defaultTimeoutSeconds: number;

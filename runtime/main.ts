@@ -594,6 +594,9 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
           role: task.role,
           title: task.taskTitle,
           status: task.status,
+          selfReport: task.attempts.at(-1)?.attemptId !== task.revivedFrom?.attemptId
+            ? task.attempts.at(-1)?.selfReport
+            : undefined,
           report,
           elapsedSeconds: seconds,
           model: task.model,
@@ -935,6 +938,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
             role: item.role,
             title: item.title,
             status: item.status,
+            selfReport: item.selfReport,
             report: item.report,
             missingReport: "(no report artifact)",
             error: item.error,
@@ -986,7 +990,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent_message",
     label: "Pi Sigma Message",
-    description: "Send a correction or additional context to one active Pi Sigma child. This continues the same task and does not create a child.",
+    description: "Send a correction or additional context to one active Pi Sigma child. This continues the same task and does not create a child. Delivery reports transcript visibility, not confirmation that the model processed it.",
     promptSnippet: "Steer an active Pi Sigma child without cancelling or redispatching its task",
     promptGuidelines: [
       "Use only for running or retrying work and identify the task by full id or an unambiguous prefix.",
@@ -1003,28 +1007,28 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       const runtime = getRuntime(ctx);
       if (!runtime) {
         return {
-          content: [{ type: "text", text: "Pi Sigma messaging requires a persisted parent session." }],
+          content: [{ type: "text", text: "Pi Sigma messaging requires a persisted parent session. Record visibility does not confirm the model processed it." }],
           details: { queued: false, reason: "parent session is not persisted" },
         };
       }
       try {
         const delivery = await runtime.manager.sendMessage(params.taskId, params.message);
         const acknowledgement = delivery.ackedAt
-          ? `acknowledged at ${delivery.ackedAt}`
-          : delivery.warning ?? delivery.error ?? "queued without an acknowledgement timestamp";
+          ? `observed in child transcript at ${delivery.ackedAt}`
+          : `not yet observed in child transcript: ${delivery.warning ?? delivery.error ?? "no transcript observation timestamp"}`;
         return {
           content: [{
             type: "text",
             text: delivery.queued
-              ? `Pi Sigma follow-up ${delivery.followUpId} queued for attempt ${delivery.deliveredToAttempt}: ${acknowledgement}`
-              : `Pi Sigma follow-up ${delivery.followUpId} was not queued: ${acknowledgement}`,
+              ? `Pi Sigma follow-up ${delivery.followUpId} sent to attempt ${delivery.deliveredToAttempt}: ${acknowledgement}. Record visibility does not confirm the model processed it.`
+              : `Pi Sigma follow-up ${delivery.followUpId} was not queued: ${acknowledgement}. Record visibility does not confirm the model processed it.`,
           }],
           details: delivery,
         };
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         return {
-          content: [{ type: "text", text: `Pi Sigma follow-up rejected: ${message}` }],
+          content: [{ type: "text", text: `Pi Sigma follow-up rejected: ${message}. Record visibility does not confirm the model processed it.` }],
           details: { queued: false, reason: message },
         };
       }
@@ -1034,7 +1038,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent_interrupt",
     label: "Pi Sigma Interrupt",
-    description: "Interrupt one active Pi Sigma child's current working turn with a single ESC while keeping the task alive; optionally redirect it immediately.",
+    description: "Interrupt one active Pi Sigma child's current working turn with a single ESC while keeping the task alive; optionally redirect it immediately. Redirect delivery reports transcript visibility, not confirmation that the model processed it.",
     promptSnippet: "Stop a working child turn without cancelling the task, then optionally steer its next turn",
     promptGuidelines: [
       "Only a child currently observed as working can be interrupted; idle, done, unknown, or unreadable state is rejected.",
@@ -1046,7 +1050,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
     executionMode: "parallel",
     parameters: Type.Object({
       taskId: Type.String({ minLength: 1, description: "Exact task id or an unambiguous id prefix for an active task" }),
-      redirect: Type.Optional(Type.String({ minLength: 1, maxLength: 20_000, description: "New direction to deliver through the existing acknowledged follow-up channel after interruption" })),
+      redirect: Type.Optional(Type.String({ minLength: 1, maxLength: 20_000, description: "New direction to send through the existing follow-up channel after interruption; transcript visibility does not confirm model processing" })),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const runtime = getRuntime(ctx);
@@ -1059,7 +1063,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       try {
         const outcome = await runtime.manager.interrupt(params.taskId, params.redirect);
         const redirect = outcome.redirect
-          ? ` Redirect ${outcome.redirect.queued ? "queued" : "not queued"}${outcome.redirect.ackedAt ? ` and acknowledged at ${outcome.redirect.ackedAt}` : ""}.`
+          ? ` Redirect ${outcome.redirect.queued ? "sent" : "not queued"}; ${outcome.redirect.ackedAt ? `observed in child transcript at ${outcome.redirect.ackedAt}` : `not yet observed in child transcript: ${outcome.redirect.warning ?? outcome.redirect.error ?? "no transcript observation timestamp"}`}. Record visibility does not confirm the model processed it.`
           : "";
         return {
           content: [{
@@ -1233,7 +1237,7 @@ async function showTasks(ctx: ExtensionCommandContext, manager: TaskManager | un
       isStalled(task) ? `STALLED ${stalledForSeconds(task) ?? "?"}s` : "",
       task.reviveCount ? `REVIVED ${task.reviveCount}` : "",
       followUps ? `FOLLOW-UPS ${followUps}` : "",
-      manager.reusable(task.taskId) ? "REUSABLE" : "",
+      manager.reusable(task.taskId) ? "RESUME RECOMMENDED" : "",
     ].filter(Boolean).join(" · ");
     return `${task.status}${indicators ? ` · ${indicators}` : ""} · ${task.role} · ${task.taskTitle} · ${task.taskId.slice(0, 8)}`;
   }));
@@ -1244,10 +1248,10 @@ async function showTasks(ctx: ExtensionCommandContext, manager: TaskManager | un
 
 function formatTask(task: TaskRecord, reusable = false): string {
   return [
-    `${task.status}: ${task.role} · ${task.taskTitle}${reusable ? " · REUSABLE" : ""}`,
+    `${task.status}: ${task.role} · ${task.taskTitle}${reusable ? " · RESUME RECOMMENDED" : ""}`,
     `Task: ${task.taskId}`,
     `Attempts: ${task.attempts.length} total · ${task.reviveCount ?? 0} revive(s)`,
-    `Follow-ups: ${task.followUps?.length ?? 0} total · ${task.followUps?.filter((followUp) => !followUp.ackedAt).length ?? 0} unacked`,
+    `Follow-ups: ${task.followUps?.length ?? 0} total · ${task.followUps?.filter((followUp) => !followUp.ackedAt).length ?? 0} not yet observed in child transcript`,
     task.revivedFrom ? `Revived from: ${task.revivedFrom.attemptId} · ${task.revivedFrom.reason}` : "",
     `Reconciled: ${task.reconciled === true ? `yes${task.reconciledAt ? ` (${task.reconciledAt})` : ""}` : "no"}`,
     `Phase: ${stalledPhase(task) ?? task.currentPhase ?? "unknown"}`,
@@ -1290,6 +1294,7 @@ function formatStatus(status: ReturnType<TaskManager["status"]>): string {
         role: status.role,
         title: status.title,
         status: status.status,
+        selfReport: status.selfReport,
         report,
         model: status.model,
         attemptNumber: status.attemptNumber,

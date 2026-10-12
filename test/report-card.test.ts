@@ -81,7 +81,7 @@ test("the folded header carries icon, role, 8-char taskId, status and elapsed", 
     cardDetails({ taskId: TASK_ID, role: "fixer", status: "completed", elapsedSeconds: 243 }),
     resultContent(),
   )!;
-  assert.equal(card.header, "✓ fixer · d41d8cd9 · completed (4m03s)");
+  assert.equal(card.header, "✓ fixer · d41d8cd9 · run completed (4m03s)");
   assert.equal(card.kind, "result");
 });
 
@@ -300,7 +300,7 @@ test("a content accessor that throws degrades to an empty plain-text render inst
 test("malformed details shapes are read as missing fields, not as a crash", () => {
   const details = cardDetails({ taskId: 123, role: {}, status: null, idleSeconds: "nope", elapsedSeconds: -5, stalled: "yes" });
   assert.deepEqual(details, {
-    taskId: undefined, role: undefined, status: undefined, stalled: undefined,
+    taskId: undefined, role: undefined, status: undefined, selfReport: undefined, stalled: undefined,
     idleSeconds: undefined, thresholdSeconds: undefined, sessionPath: undefined,
     parentSessionPath: undefined, elapsedSeconds: undefined,
     title: undefined, model: undefined, attemptNumber: undefined, reviveCount: undefined,
@@ -313,7 +313,7 @@ test("malformed details shapes are read as missing fields, not as a crash", () =
 test("numeric details arrive as numeric strings and still format", () => {
   const details = cardDetails({ taskId: TASK_ID, role: "fixer", status: "completed", elapsedSeconds: "243" });
   assert.equal(details.elapsedSeconds, 243);
-  assert.equal(buildCard(RESULT_CUSTOM_TYPE, details, resultContent())!.header, "✓ fixer · d41d8cd9 · completed (4m03s)");
+  assert.equal(buildCard(RESULT_CUSTOM_TYPE, details, resultContent())!.header, "✓ fixer · d41d8cd9 · run completed (4m03s)");
 });
 
 // ── the real report shape: numbered sections, no markdown hashes ────────────
@@ -528,6 +528,7 @@ test("reportCardDetailsFromEnvelope projects the push details from the envelope"
     role: "fixer",
     title: "t",
     status: "failed",
+    selfReport: undefined,
     sessionPath: "/tmp/child.jsonl",
     reportPath: "/tmp/report.md",
     parentSessionPath: "/tmp/parent.jsonl",
@@ -553,6 +554,7 @@ test("reportCardDetailsFromEnvelope leaves unavailable facts undefined and keeps
     role: undefined,
     title: undefined,
     status: undefined,
+    selfReport: undefined,
     sessionPath: undefined,
     reportPath: undefined,
     parentSessionPath: undefined,
@@ -595,4 +597,76 @@ test("interrupted messages use the same collapsible card surface", () => {
   assert.match(card.header, /interrupted/);
   assert.match(card.header, /inspect runtime/);
   assert.ok(expandedLines(card).some((line) => line.text.includes("real follow-up")));
+});
+
+test("delivery and verification declarations are separate from completed run status on every surface", () => {
+  for (const delivery of ["partial", "blocked", "completed"] as const) {
+    const selfReport = { delivery, verification: "passed" as const };
+    const envelope = buildResultEnvelope({ kind: "result", status: "completed", selfReport, report: "42", actions: [] });
+    const text = formatReportEnvelope(envelope);
+    assert.match(text, /^status: completed$/m);
+    assert.match(text, /^status_scope: run status only; not delivery or verification$/m);
+    assert.match(text, new RegExp(`^delivery_self_report: ${delivery}$`, "m"));
+    assert.match(text, /^verification_self_report: passed$/m);
+    assert.match(text, /child declaration; not independently verified/);
+    assert.deepEqual(stripReportEnvelope(text).envelope?.selfReport, selfReport);
+    const details = reportCardDetailsFromEnvelope(envelope);
+    assert.deepEqual(details.selfReport, selfReport);
+    assert.deepEqual(cardDetails(details).selfReport, selfReport);
+    for (const metadata of [details, {}]) {
+      const card = buildCard(RESULT_CUSTOM_TYPE, metadata, text)!;
+      assert.match(card.header, /run completed/);
+      assert.ok(card.metaLines.includes(`Delivery (child self-report): ${delivery}`));
+      assert.ok(card.metaLines.includes("Verification (child self-report; not independently verified): passed"));
+      assert.deepEqual(card.bodyLines, ["42"]);
+      assert.equal(collapsedLines(card, 1).length, 2);
+    }
+  }
+});
+
+test("missing and malformed declarations stay unknown, even when the report claims tests passed", () => {
+  for (const selfReport of [undefined, null, [], { delivery: "completed" }, { delivery: "done", verification: "passed" }, { delivery: "completed", verification: true }]) {
+    const envelope = buildResultEnvelope({ kind: "result", status: "completed", selfReport: selfReport as never, report: "Delivery completed. Tests passed.", actions: [] });
+    assert.equal(envelope.selfReport, undefined);
+    assert.equal(cardDetails({ selfReport }).selfReport, undefined);
+    // Formatter and details projection must also reject hand-made envelopes.
+    const malformed = { ...envelope, selfReport: selfReport as never };
+    assert.equal(reportCardDetailsFromEnvelope(malformed).selfReport, undefined);
+    const text = formatReportEnvelope(malformed);
+    assert.match(text, /^delivery_self_report: unknown$/m);
+    assert.match(text, /^verification_self_report: unknown$/m);
+    assert.doesNotMatch(text, /not_run/);
+    const card = buildCard(RESULT_CUSTOM_TYPE, {}, text)!;
+    assert.ok(card.metaLines.includes("Verification (child self-report; not independently verified): unknown"));
+  }
+  const legacy = "[Pi Sigma report envelope]\nstatus: completed\n[/Pi Sigma report envelope]\n\nTests passed.";
+  assert.equal(stripReportEnvelope(legacy).envelope?.selfReport, undefined);
+  const malformed = legacy.replace("status: completed", "status: completed\ndelivery_self_report: completed\nverification_self_report: green");
+  assert.equal(stripReportEnvelope(malformed).envelope?.selfReport, undefined);
+  for (const text of [legacy, malformed]) {
+    const card = buildCard(RESULT_CUSTOM_TYPE, {}, text)!;
+    assert.ok(card.metaLines.includes("Delivery (child self-report): unknown"));
+    assert.ok(card.metaLines.includes("Verification (child self-report; not independently verified): unknown"));
+  }
+});
+
+test("explicit not_run is distinguishable from unknown and failed remains only a declaration", () => {
+  for (const verification of ["unknown", "not_run", "failed"] as const) {
+    const envelope = buildResultEnvelope({ kind: "result", status: "completed", selfReport: { delivery: "partial", verification }, report: "body", actions: [] });
+    const text = formatReportEnvelope(envelope);
+    assert.match(text, new RegExp(`^verification_self_report: ${verification}$`, "m"));
+    assert.equal(stripReportEnvelope(text).envelope?.selfReport?.verification, verification);
+    assert.equal(envelope.status, "completed");
+  }
+});
+
+test("envelope parsing preserves JSON, integer, CRLF and whitespace bodies byte for byte", () => {
+  for (const report of ["{\"answer\":42}", "42", "", " \r\n\t", "\r\n  # Conclusion\r\n\r\n  body  \r\n", "Pi Sigma is part of this report.\nTranscript: literal-body-text"]) {
+    const envelope = buildResultEnvelope({ kind: "result", selfReport: { delivery: "partial", verification: "not_run" }, report, actions: [] });
+    const text = formatReportEnvelope(envelope);
+    assert.equal(stripReportEnvelope(text).report, report);
+    assert.equal(stripReportEnvelope(text).envelope?.rawReport, report);
+    const card = buildCard(RESULT_CUSTOM_TYPE, {}, text)!;
+    assert.deepEqual(card.bodyLines, report.split(/\r?\n/));
+  }
 });

@@ -4,6 +4,7 @@ tools:
   - grep
   - find
   - ls
+  - self_report
 model: opencode-go/glm-5.3-flash:max
 modelFallbacks:
   - parent

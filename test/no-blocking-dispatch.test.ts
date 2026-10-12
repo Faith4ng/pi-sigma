@@ -26,12 +26,16 @@ import type {
  *
  * Delivery is push-only (`pushTerminalResult`, a background `void` promise that
  * is never on a tool's return path) plus a non-blocking `harvest()` for the pull
- * side. Two guards below: a source inventory of `runtime/main.ts`, so the
- * blocking path cannot be rewired by accident, and a behavioural proof that
- * `harvest()` returns while a child is still running without touching it.
+ * side. The blocking `TaskManager.submit()` / `TaskManager.collect()` pair was
+ * retired entirely (tests use the `submitAndWait()` helper in
+ * `test/manager-submit.ts`), so two guards below pin the shape: a source
+ * inventory of `runtime/main.ts`/`runtime/task-manager.ts` proving the blocking
+ * API cannot be rewired by accident, and a behavioural proof that `harvest()`
+ * returns while a child is still running without touching it.
  */
 
 const MAIN_TS = readFileSync(new URL("../runtime/main.ts", import.meta.url), "utf8");
+const TASK_MANAGER_TS = readFileSync(new URL("../runtime/task-manager.ts", import.meta.url), "utf8");
 
 /** Occurrences of `needle` in `haystack`. */
 function count(haystack: string, needle: string): number {
@@ -61,7 +65,22 @@ test("main.ts has no blocking pull path and no wait parameter left", () => {
   assert.equal(
     count(MAIN_TS, ".collect("),
     0,
-    "TaskManager.collect() is the blocking primitive; no tool may call it (harvest() is the non-blocking read)",
+    "TaskManager.collect() was retired; no tool may reach for a blocking pull (harvest() is the non-blocking read)",
+  );
+  assert.equal(
+    count(MAIN_TS, ".submit("),
+    0,
+    "TaskManager.submit() was retired; the only dispatch path is the fire-and-forget spawn()",
+  );
+  assert.equal(
+    count(TASK_MANAGER_TS, "async submit("),
+    0,
+    "TaskManager must not regain a production submit(): it had no production caller and kept a test-only wrapper alive",
+  );
+  assert.equal(
+    count(TASK_MANAGER_TS, "async collect("),
+    0,
+    "TaskManager must not regain a production collect(): the blocking collect() had no production caller",
   );
   // `params.wait` / `params.waitFor` may only survive inside the detector's
   // JSDoc, which explains why reading them directly is a typecheck error.
@@ -84,6 +103,11 @@ test("main.ts has no blocking pull path and no wait parameter left", () => {
   // The stale-name detectors are the sanctioned exception; keep them honest.
   assert.ok(MAIN_TS.includes("function removedFlag("), "removedFlag() detector is gone");
   assert.ok(MAIN_TS.includes("function legacyWaitFor("), "legacyWaitFor() detector is gone");
+});
+
+test("TaskManager exposes neither retired blocking dispatch nor blocking collect", () => {
+  assert.equal("submit" in TaskManager.prototype, false);
+  assert.equal("collect" in TaskManager.prototype, false);
 });
 
 test("TaskManager.harvest is not an async function at all", () => {

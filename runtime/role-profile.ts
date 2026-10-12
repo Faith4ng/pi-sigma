@@ -27,10 +27,12 @@
  * `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.
  *
  * Failure policy (deliberate asymmetry):
- *  - file **missing** → fall back to the built-in tables (`ROLE_TOOLS` /
- *    `ROLE_INSTRUCTIONS` in `runtime/types.ts` / `child-prompt.ts`), i.e.
- *    today's behaviour, plus a one-time stderr note in the timer-guard
- *    `reportSuppressed` style (report, never throw, never repeat);
+ *  - file **missing** → fall back to the generated tables (`ROLE_TOOLS` /
+ *    `ROLE_INSTRUCTIONS`, re-exported from `runtime/generated/role-fallbacks.ts`
+ *    and produced from these same Markdown files by
+ *    `scripts/generate-role-fallbacks.ts`), i.e. today's behaviour, plus a
+ *    one-time stderr note in the timer-guard `reportSuppressed` style (report,
+ *    never throw, never repeat);
  *  - file **present but broken** (unclosed frontmatter, unknown key, empty
  *    list, unknown tool, empty body) → throw with the role name and the
  *    reason. The caller (TaskManager, at attempt construction) terminalizes
@@ -76,12 +78,27 @@ export interface RoleProfile {
 export const ROLE_PROFILE_DIR = join(import.meta.dirname, "agents");
 
 /**
- * Every tool name a profile may declare. Derived from the built-in tables so
- * the universe and the fallback can never drift apart: a profile may subset or
- * reorder the known child tools, but it cannot introduce a name the runtime
- * has never vetted (that is a code change, not a wording change).
+ * Every tool name a profile may declare — a **code-owned** whitelist.
+ *
+ * Deliberately NOT derived from `ROLE_TOOLS`: since those fallback tables are
+ * generated from `runtime/agents/*.md`, deriving the universe from them would
+ * let a Markdown edit add a brand-new tool (say `bash`) to its own allowlist.
+ * A profile may subset or reorder these names, never extend them; widening the
+ * boundary stays a code change.
  */
-const KNOWN_TOOLS: ReadonlySet<string> = new Set(Object.values(ROLE_TOOLS).flat());
+export const KNOWN_CHILD_TOOLS: readonly string[] = [
+  "read",
+  "grep",
+  "find",
+  "ls",
+  "web_search",
+  "web_fetch",
+  "edit",
+  "write",
+  "run",
+  "self_report",
+];
+const KNOWN_TOOLS: ReadonlySet<string> = new Set(KNOWN_CHILD_TOOLS);
 
 /** The built-in fallback profile for a role (the pre-H3 behaviour: the same instruction text, minus the discipline clauses the assembly now injects separately). */
 export function builtinRoleProfile(role: SigmaRole): RoleProfile {

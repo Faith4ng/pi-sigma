@@ -1,3 +1,6 @@
+import { ROLE_TOOLS_FALLBACK } from "./generated/role-fallbacks.ts";
+import type { ChildSelfReport } from "./self-report.ts";
+
 export const SIGMA_VERSION = 1 as const;
 export const MAX_ACTIVE_CHILDREN = 3 as const;
 export const MAX_ATTEMPTS = 3 as const;
@@ -44,18 +47,18 @@ export const ROLES = ["explorer", "librarian", "fixer"] as const;
 export type SigmaRole = (typeof ROLES)[number];
 
 /**
- * The single source of truth for the child tool boundary. The pane runner uses
- * it to build Pi's native `--tools` allowlist; the child guard uses the same
- * value to reject a tool that somehow appears through another registration
- * path.
+ * The fallback child tool boundary, used only when a role profile file is
+ * missing. The pane runner uses it to build Pi's native `--tools` allowlist;
+ * the child guard uses the same value to reject a tool that somehow appears
+ * through another registration path.
+ *
+ * The hand-maintained source is `runtime/agents/<role>.md`; this table is
+ * generated from those files by `scripts/generate-role-fallbacks.ts`
+ * (`npm run generate:roles`). The universe of *allowed* tool names is a
+ * separate, code-owned whitelist (`KNOWN_CHILD_TOOLS` in `role-profile.ts`),
+ * so a Markdown edit can narrow or reshape a role but never widen the boundary.
  */
-export const ROLE_TOOLS: Record<SigmaRole, readonly string[]> = {
-  explorer: ["read", "grep", "find", "ls"],
-  librarian: ["read", "grep", "find", "ls", "web_search", "web_fetch"],
-  // `run` is the verification tool (D19): a fixer that cannot execute cannot
-  // honor "prove it works". Registered only for this role, twice-guarded.
-  fixer: ["read", "grep", "find", "ls", "edit", "write", "run"],
-};
+export const ROLE_TOOLS: Record<SigmaRole, readonly string[]> = ROLE_TOOLS_FALLBACK;
 
 export const TASK_STATUSES = [
   "queued",
@@ -88,6 +91,8 @@ export const CHILD_FAILURE_KINDS = [
 export type ChildFailureKind = (typeof CHILD_FAILURE_KINDS)[number];
 
 export interface AttemptRecord {
+  /** Optional child declaration for this attempt, never independent verification. */
+  selfReport?: ChildSelfReport;
   attemptId: string;
   sessionId: string;
   sessionPath?: string;
@@ -119,6 +124,7 @@ export interface FollowUpRecord {
   message: string;
   attemptId: string;
   requestId?: string;
+  /** When the follow-up was observed in child transcript; not confirmation the model processed or understood it. */
   ackedAt?: string;
   warning?: string;
   error?: string;
@@ -127,6 +133,7 @@ export interface FollowUpRecord {
 export interface ChildFollowUpResult {
   requestId: string;
   queued: boolean;
+  /** When the follow-up was observed in child transcript; not confirmation the model processed or understood it. */
   ackedAt?: string;
   warning?: string;
   error?: string;
@@ -357,6 +364,7 @@ export interface SpawnResult {
 }
 
 export interface CollectItem {
+  selfReport?: ChildSelfReport;
   taskId: string;
   status: TaskStatus;
   role: SigmaRole;
@@ -365,20 +373,11 @@ export interface CollectItem {
   error?: string;
 }
 
-export interface CollectResult {
-  items: CollectItem[];
-  /** Task ids that were still active when collection timed out or was aborted. */
-  unfinished: string[];
-  board: TaskBoard;
-  timedOut: boolean;
-  aborted: boolean;
-}
-
 /**
- * The non-blocking shape of the same read (`TaskManager.harvest`). Deliberately
- * has no `timedOut` / `aborted`: nothing is waited for, so neither flag has a
- * truthful value, and rendering one would tell the model a story about a wait
- * that never happened.
+ * The non-blocking shape of the parent-side read (`TaskManager.harvest`).
+ * Deliberately has no `timedOut` / `aborted`: nothing is waited for, so neither
+ * flag has a truthful value, and rendering one would tell the model a story
+ * about a wait that never happened.
  */
 export interface HarvestResult {
   items: CollectItem[];
@@ -387,18 +386,22 @@ export interface HarvestResult {
   board: TaskBoard;
 }
 
+/** Resume recommendations only; explicit resume still requires permissions, a preserved session and revive budget. */
 export interface ReuseConfig {
+  /** Recommendation cap per role; 0 hides recommendations without disabling explicit resume. */
   maxSessionsPerRole: number;
+  /** Recommendation recency window; older sessions are not barred from explicit resume. */
   windowMinutes: number;
 }
 
-/** Built-in reuse geometry. The live value comes from the settings file. */
+/** Built-in resume recommendation geometry. The live value comes from the settings file. */
 export const DEFAULT_REUSE_CONFIG: ReuseConfig = {
   maxSessionsPerRole: 2,
   windowMinutes: 120,
 };
 
 export interface TaskStatusView {
+  selfReport?: ChildSelfReport;
   taskId: string;
   status: TaskStatus;
   role: SigmaRole;
@@ -429,7 +432,7 @@ export interface TaskStatusView {
   unackedFollowUps: number;
   reviveCount: number;
   revivedFrom?: RevivedFrom;
-  /** Whether this terminal task is currently eligible for revive/continuation reuse. */
+  /** Resume recommendation, not admission: false does not bar explicit resume; permissions, preserved session and revive budget still apply. */
   reusable?: boolean;
   reconciled: boolean;
   reconciledAt?: string;
@@ -478,6 +481,7 @@ export interface TaskBoard {
     followUps: number;
     unackedFollowUps: number;
     reviveCount: number;
+    /** Resume recommendation only; pool membership does not gate explicit resume. */
     reusable: boolean;
   }>;
 }
@@ -593,6 +597,9 @@ export interface ChildRunResult {
   promptAccepted?: boolean;
   error?: string;
   securityWarnings?: string[];
+  /** Fresh declaration paired with this settled report; absent means unknown,
+   * never independent verification or a lifecycle transition. */
+  selfReport?: ChildSelfReport;
   startedAt: string;
   finishedAt: string;
 }

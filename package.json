@@ -8,7 +8,8 @@
     ]
   },
   "scripts": {
-    "test": "bash scripts/typecheck.sh && node --import ./test/preload.ts --test --test-concurrency=1 test/*.test.ts",
+    "generate:roles": "node scripts/generate-role-fallbacks.ts",
+    "test": "npm run generate:roles && bash scripts/typecheck.sh && node --import ./test/preload.ts --test --test-concurrency=1 test/*.test.ts",
     "probe:herdr": "node scripts/probe-herdr.ts",
     "probe:pane": "node scripts/probe-pane-runner.ts",
     "probe:stalled": "node scripts/probe-stalled.ts",
@@ -24,7 +25,7 @@
     "install": "pi install .",
     "verify:install": "bash scripts/check-install.sh",
     "verify:test-temp-clean": "node scripts/verify-test-temp-clean.ts",
-    "typecheck": "bash scripts/typecheck.sh",
+    "typecheck": "npm run generate:roles && bash scripts/typecheck.sh",
     "link-pi-types": "bash scripts/link-pi-types.sh",
     "verify:pane:resume": "node scripts/verify-pane-resume.ts",
     "verify:pane:manager": "node scripts/verify-pane-manager.ts"

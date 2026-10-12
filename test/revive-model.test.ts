@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { tempDir, test } from "./temp-dir.ts";
 import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
 import { TaskManager, looksLikeProviderQuotaError } from "../runtime/task-manager.ts";
+import { submitAndWait } from "./manager-submit.ts";
 import type {
   ChildRunOptions,
   ChildRunResult,
@@ -182,7 +183,7 @@ test("revive with a model override updates the task record, persists it, and the
     succeedAfterFirst: true,
   });
   try {
-    const failed = await harness.manager.submit(
+    const failed = await submitAndWait(harness.manager, 
       spawnRequest(harness, "Revive model override", DEAD_MODEL),
       new AbortController().signal,
     );
@@ -224,7 +225,7 @@ test("revive with a model override updates the task record, persists it, and the
 test("revive without a model keeps the model recorded on the task (regression guard)", async () => {
   const harness = createHarness({ failureError: "child exited with code 1", succeedAfterFirst: true });
   try {
-    const failed = await harness.manager.submit(
+    const failed = await submitAndWait(harness.manager, 
       spawnRequest(harness, "Revive without model", DEAD_MODEL),
       new AbortController().signal,
     );
@@ -243,7 +244,7 @@ test("revive without a model keeps the model recorded on the task (regression gu
 test("revive with a blank model is the same as passing nothing", async () => {
   const harness = createHarness({ failureError: "child exited with code 1", succeedAfterFirst: true });
   try {
-    const failed = await harness.manager.submit(
+    const failed = await submitAndWait(harness.manager, 
       spawnRequest(harness, "Blank model override", DEAD_MODEL),
       new AbortController().signal,
     );
@@ -261,7 +262,7 @@ test("revive with a blank model is the same as passing nothing", async () => {
 test("revive with the model it already has changes nothing and costs no extra persist", async () => {
   const harness = createHarness({ failureError: "child exited with code 1" });
   try {
-    const first = await harness.manager.submit(
+    const first = await submitAndWait(harness.manager, 
       spawnRequest(harness, "Idempotent model override", DEAD_MODEL),
       new AbortController().signal,
     );
@@ -294,7 +295,7 @@ test("revive with the model it already has changes nothing and costs no extra pe
 test("a later revive inherits the overridden model and the duplicate fingerprint ignores model", async () => {
   const harness = createHarness({ failureError: "429 Monthly usage limit reached for this account", succeedAfterFirst: true });
   try {
-    const failed = await harness.manager.submit(
+    const failed = await submitAndWait(harness.manager, 
       spawnRequest(harness, "Override sticks", DEAD_MODEL),
       new AbortController().signal,
     );
@@ -332,7 +333,7 @@ test("a quota-shaped failure gets the model-override hint in its terminal report
   });
   const plainHarness = createHarness({ failureError: "child exited with code 1: TypeError: x is not a function" });
   try {
-    const quota = await quotaHarness.manager.submit(
+    const quota = await submitAndWait(quotaHarness.manager, 
       spawnRequest(quotaHarness, "Quota report hint", DEAD_MODEL),
       new AbortController().signal,
     );
@@ -340,7 +341,7 @@ test("a quota-shaped failure gets the model-override hint in its terminal report
     assert.match(quota.report, /looks like a provider or quota rejection/);
     assert.match(quota.report, /pass `model` \(provider\/model or model id\) together with subagent \+ resume/);
 
-    const plain = await plainHarness.manager.submit(
+    const plain = await submitAndWait(plainHarness.manager, 
       spawnRequest(plainHarness, "Ordinary report hint", DEAD_MODEL),
       new AbortController().signal,
     );
@@ -396,7 +397,7 @@ const FALLBACK_PLAN: ModelPlan = {
 test("a submitted modelPlan lands on the task record and each attempt records its model", async () => {
   const harness = createHarness({ failureError: "child failed" });
   try {
-    const failed = await harness.manager.submit(
+    const failed = await submitAndWait(harness.manager, 
       { ...spawnRequest(harness, "Submit with plan", DEAD_MODEL), modelPlan: FALLBACK_PLAN },
       new AbortController().signal,
     );
@@ -410,7 +411,7 @@ test("a submitted modelPlan lands on the task record and each attempt records it
     assert.deepEqual(harness.runnerModels, [DEAD_MODEL]);
 
     // A task submitted without a plan stays plan-less: undefined = "no chain".
-    const plain = await harness.manager.submit(
+    const plain = await submitAndWait(harness.manager, 
       spawnRequest(harness, "Submit without plan", DEAD_MODEL),
       new AbortController().signal,
     );
@@ -423,7 +424,7 @@ test("a submitted modelPlan lands on the task record and each attempt records it
 test("a revive model override re-anchors the plan: requested leads, remaining tiers follow (Q3)", async () => {
   const harness = createHarness({ failureError: "child failed", succeedAfterFirst: true });
   try {
-    const failed = await harness.manager.submit(
+    const failed = await submitAndWait(harness.manager, 
       { ...spawnRequest(harness, "Override re-anchors plan", DEAD_MODEL), modelPlan: FALLBACK_PLAN },
       new AbortController().signal,
     );
@@ -451,7 +452,7 @@ test("a revive model override re-anchors the plan: requested leads, remaining ti
 test("an override naming the next declared tier collapses the duplicate (Q3 dedup)", async () => {
   const harness = createHarness({ failureError: "child failed", succeedAfterFirst: true });
   try {
-    const failed = await harness.manager.submit(
+    const failed = await submitAndWait(harness.manager, 
       { ...spawnRequest(harness, "Override equals next tier", DEAD_MODEL), modelPlan: FALLBACK_PLAN },
       new AbortController().signal,
     );
@@ -478,7 +479,7 @@ test("a revived attempt never auto-advances on a provider failure (C5)", async (
     reviveFailureKind: "missing_report",
   });
   try {
-    const failed = await harness.manager.submit(
+    const failed = await submitAndWait(harness.manager, 
       { ...spawnRequest(harness, "Revive never auto-advances", DEAD_MODEL), modelPlan: FALLBACK_PLAN },
       new AbortController().signal,
     );
@@ -506,7 +507,7 @@ test("a revived attempt never auto-advances on a provider failure (C5)", async (
 test("a revive without a model override keeps the plan untouched", async () => {
   const harness = createHarness({ failureError: "child failed", succeedAfterFirst: true });
   try {
-    const failed = await harness.manager.submit(
+    const failed = await submitAndWait(harness.manager, 
       { ...spawnRequest(harness, "No-override revive keeps plan", DEAD_MODEL), modelPlan: FALLBACK_PLAN },
       new AbortController().signal,
     );

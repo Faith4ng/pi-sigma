@@ -19,6 +19,7 @@ import {
   toolInFlightAnchorMs,
   transcriptActivityMs,
 } from "../runtime/task-manager.ts";
+import { submitAndWait } from "./manager-submit.ts";
 import { TASK_STATUSES } from "../runtime/types.ts";
 import { generationEvidence, GENERATION_PHASE, PANE_LIVENESS_PHASE, TOOL_PHASE } from "../runtime/pane-runner.ts";
 import type {
@@ -856,7 +857,7 @@ test("a resumed round is timed by its own activity, not by the gap between round
   writeFileSync(join(harness.sessionDir, "resumed-child.jsonl"), "{}\n", "utf8");
 
   try {
-    const first = await harness.manager.submit(
+    const first = await submitAndWait(harness.manager, 
       request(harness, "resume gap must not count"),
       new AbortController().signal,
     );

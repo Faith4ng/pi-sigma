@@ -24,6 +24,7 @@ import { tempDir, test } from "./temp-dir.ts";
 import { removeTaskScratchRoot, resolveAccessRoot } from "../runtime/path-policy.ts";
 import { writeChildSessionHeader } from "../runtime/pane-runner.ts";
 import { TaskManager } from "../runtime/task-manager.ts";
+import { submitAndWait } from "./manager-submit.ts";
 import { isRowVisibleInCurrentScope } from "../runtime/live-policy.ts";
 import { SigmaSessionPicker } from "../runtime/picker.ts";
 import type { SessionRow } from "../runtime/session-index.ts";
@@ -154,7 +155,7 @@ test("a fixer's session cwd is its workspaceRoot, not the parent cwd", async () 
   const t = createTriangle();
   try {
     assertThreeDistinctTrees(t);
-    await t.manager.submit(
+    await submitAndWait(t.manager, 
       { role: "fixer", task: "Edit README.md in place", workspaceRoot: t.workspace, authorizedPaths: [] },
       new AbortController().signal,
     );
@@ -175,7 +176,7 @@ test("the transcript header pi will read back as the child's ctx.cwd is the work
   const t = createTriangle();
   try {
     assertThreeDistinctTrees(t);
-    await t.manager.submit(
+    await submitAndWait(t.manager, 
       { role: "fixer", task: "Edit README.md in place", workspaceRoot: t.workspace, authorizedPaths: [] },
       new AbortController().signal,
     );
@@ -211,7 +212,7 @@ test("a relative workspaceRoot is normalized before it reaches the runner", asyn
     assertThreeDistinctTrees(t);
     const nested = join(t.parentCwd, "nested-ws");
     mkdirSync(nested, { recursive: true });
-    await t.manager.submit(
+    await submitAndWait(t.manager, 
       { role: "fixer", task: "Work in a subdirectory", workspaceRoot: "nested-ws", authorizedPaths: [] },
       new AbortController().signal,
     );
@@ -231,7 +232,7 @@ test("a child without an explicit workspaceRoot still runs in the parent cwd", a
   const t = createTriangle();
   try {
     assertThreeDistinctTrees(t);
-    await t.manager.submit(
+    await submitAndWait(t.manager, 
       { role: "explorer", task: "Inspect the parent workspace", authorizedPaths: [] },
       new AbortController().signal,
     );

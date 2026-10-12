@@ -32,6 +32,7 @@
  */
 
 import { cardPreviewLineCount as configCardPreviewLineCount } from "./config.ts";
+import { parseSelfReport, UNKNOWN_SELF_REPORT, type ChildSelfReport } from "./self-report.ts";
 
 /** The two custom types pushed by `runtime/main.ts`. */
 export const RESULT_CUSTOM_TYPE = "sigma_result";
@@ -49,6 +50,7 @@ export interface ReportEnvelope {
   role?: string;
   title?: string;
   status?: string;
+  selfReport?: ChildSelfReport;
   summary: string;
   rawReport: string;
   elapsedSeconds?: number;
@@ -74,6 +76,7 @@ export interface ReportCardDetails {
   taskId?: string;
   role?: string;
   status?: string;
+  selfReport?: ChildSelfReport;
   stalled?: boolean;
   idleSeconds?: number;
   thresholdSeconds?: number;
@@ -97,7 +100,7 @@ export interface ReportCard {
   kind: CardKind;
   /** Colour of the one-line header. */
   tone: CardTone;
-  /** `✓ fixer · d41d8cd9 · completed (4m03s)` — always exactly one line. */
+  /** `✓ fixer · d41d8cd9 · run completed (4m03s)` — always exactly one line. */
   header: string;
   /** First-line digest of the report (or, for a stall, of the observation). */
   summary: string;
@@ -242,7 +245,8 @@ export function stripReportEnvelope(text: string): { envelope?: Partial<ReportEn
     if (separator < 0) continue;
     values[line.slice(0, separator).trim()] = line.slice(separator + 1).trim();
   }
-  const report = text.slice(end + REPORT_ENVELOPE_END.length).replace(/^\s*\n?/, "");
+  // Remove only the envelope separator, never the report's own whitespace.
+  const report = text.slice(end + REPORT_ENVELOPE_END.length).replace(/^(?:\r?\n){1,2}/, "");
   const numeric = (key: string): number | undefined => {
     const value = Number(values[key]);
     return Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined;
@@ -255,6 +259,10 @@ export function stripReportEnvelope(text: string): { envelope?: Partial<ReportEn
       role: values.role,
       title: values.title,
       status: values.status,
+      selfReport: parseSelfReport({
+        delivery: values.delivery_self_report,
+        verification: values.verification_self_report,
+      }),
       summary: values.summary ?? "",
       rawReport: report,
       elapsedSeconds: numeric("elapsed_seconds"),
@@ -272,11 +280,12 @@ export function stripReportEnvelope(text: string): { envelope?: Partial<ReportEn
 }
 
 export function buildReportEnvelope(input: Omit<ReportEnvelope, "version">): ReportEnvelope {
-  return { version: 1, ...input };
+  return { version: 1, ...input, selfReport: parseSelfReport(input.selfReport) };
 }
 
 /** Stable, compact text form shared by push, harvest and status delivery. */
 export function formatReportEnvelope(envelope: ReportEnvelope): string {
+  const selfReport = parseSelfReport(envelope.selfReport) ?? UNKNOWN_SELF_REPORT;
   const fields = [
     `version: ${envelope.version}`,
     `kind: ${envelope.kind}`,
@@ -284,6 +293,10 @@ export function formatReportEnvelope(envelope: ReportEnvelope): string {
     `role: ${envelope.role ?? "child"}`,
     `title: ${envelope.title ?? "untitled"}`,
     `status: ${envelope.status ?? "unknown"}`,
+    "status_scope: run status only; not delivery or verification",
+    `delivery_self_report: ${selfReport.delivery}`,
+    `verification_self_report: ${selfReport.verification}`,
+    "self_report_scope: child declaration; not independently verified",
     `summary: ${envelope.summary || "(no report)"}`,
     `elapsed_seconds: ${envelope.elapsedSeconds ?? ""}`,
     `model: ${envelope.model ?? "<pi default>"}`,
@@ -325,6 +338,7 @@ export interface ResultEnvelopeFacts {
   role?: string;
   title?: string;
   status?: string;
+  selfReport?: ChildSelfReport;
   report: string | undefined;
   /** Substitute shown in `rawReport` when `report` is missing; summary stays empty. */
   missingReport?: string;
@@ -349,6 +363,7 @@ export function buildResultEnvelope(facts: ResultEnvelopeFacts): ReportEnvelope 
     role: facts.role,
     title: facts.title,
     status: facts.status,
+    selfReport: parseSelfReport(facts.selfReport),
     summary: summarizeLine(firstReportLine(facts.report)),
     rawReport: facts.report ?? facts.missingReport ?? "(no report)",
     elapsedSeconds: facts.elapsedSeconds,
@@ -378,6 +393,7 @@ export function reportCardDetailsFromEnvelope(
     role: envelope.role,
     title: envelope.title,
     status: envelope.status,
+    selfReport: parseSelfReport(envelope.selfReport),
     sessionPath: envelope.transcriptPath,
     reportPath: envelope.reportPath,
     parentSessionPath: extra.parentSessionPath,
@@ -431,6 +447,7 @@ export function cardDetails(details: unknown): ReportCardDetails {
     taskId: asText(raw.taskId),
     role: asText(raw.role),
     status: asText(raw.status),
+    selfReport: parseSelfReport(raw.selfReport),
     stalled: typeof raw.stalled === "boolean" ? raw.stalled : undefined,
     idleSeconds: asCount(raw.idleSeconds),
     thresholdSeconds: asCount(raw.thresholdSeconds),
@@ -594,16 +611,25 @@ export function buildResultCard(details: ReportCardDetails, text: string): Repor
   const effective = overlayDetails(parsed.envelope ?? {}, details);
   const bodyText = parsed.envelope ? parsed.report : text;
   const all = splitLines(bodyText);
-  const { path: transcriptFromContent, rest } = extractTranscript(all.filter((line) => !isPushHead(line)));
+  // A structured envelope already separates metadata from the raw body. Only
+  // legacy push text needs its synthetic headline/transcript lines extracted.
+  const { path: transcriptFromContent, rest } = parsed.envelope
+    ? { path: undefined, rest: all }
+    : extractTranscript(all.filter((line) => !isPushHead(line)));
   const status = effective.status ?? "settled";
   const header = [
     `${statusIcon(status)} ${effective.role ?? "child"}`,
     effective.taskId ? effective.taskId.slice(0, TASK_ID_DISPLAY_LENGTH) : "unknown",
-    `${status}${elapsedPart(effective.elapsedSeconds)}`,
+    `${status === "completed" ? "run completed" : status}${elapsedPart(effective.elapsedSeconds)}`,
     effective.title ? summarizeLine(effective.title, 48) : "",
   ].filter(Boolean).join(" · ");
 
-  const metaLines: string[] = [];
+  const selfReport = parseSelfReport(effective.selfReport) ?? UNKNOWN_SELF_REPORT;
+  const metaLines: string[] = [
+    `Run status: ${status} (not delivery or verification)`,
+    `Delivery (child self-report): ${selfReport.delivery}`,
+    `Verification (child self-report; not independently verified): ${selfReport.verification}`,
+  ];
   if (effective.title) metaLines.push(`task: ${summarizeLine(effective.title, 160)}`);
   if (effective.elapsedSeconds !== undefined) metaLines.push(`wall time: ${formatElapsedSeconds(effective.elapsedSeconds)}`);
   if (effective.model) metaLines.push(`model: ${effective.model}`);

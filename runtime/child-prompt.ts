@@ -9,6 +9,7 @@
  * `makeChildPrompt` / `makeRevivePrompt` / `makeContinuationPrompt` here).
  */
 import { createHash, randomUUID } from "node:crypto";
+import { ROLE_INSTRUCTIONS_FALLBACK } from "./generated/role-fallbacks.ts";
 import type { RoleProfile } from "./role-profile.ts";
 import type { AttemptRecord, SigmaRole, SystemSnapshot } from "./types.ts";
 
@@ -26,41 +27,15 @@ export const CHILD_CONTEXT_SOURCES = [
 /**
  * The built-in role wording, keyed by role. Since H3 this is the **fallback**:
  * the effective text is loaded per attempt from `runtime/agents/<role>.md`
- * (see `role-profile.ts`), and these tables are what the runtime uses when
- * that file is missing — plus the universe every profile is measured against.
- * The shared discipline clauses were lifted out of the per-role text into
- * `CHILD_DISCIPLINE` below: a profile may shape a role's soft side (tools +
- * wording), it may never own the discipline rules.
+ * (see `role-profile.ts`), and this table is what the runtime uses when that
+ * file is missing. It is **generated** from those same Markdown files
+ * (`scripts/generate-role-fallbacks.ts`, `npm run generate:roles`), so the
+ * Markdown is the only text a human edits; regenerate after changing it.
+ * The shared discipline clauses live in `CHILD_DISCIPLINE` below: a profile may
+ * shape a role's soft side (tools + wording), it may never own the discipline
+ * rules.
  */
-export const ROLE_INSTRUCTIONS: Record<SigmaRole, string> = {
-  explorer: [
-    "You are Pi Sigma's explorer role.",
-    "Your capabilities are read-only local inspection and analysis; use them when the Task requires repository evidence.",
-    "Tool-free output and control tasks are valid when they stay within this prompt's hard boundaries; do not reject a task merely because its subject is outside local source inspection.",
-    "You are strictly read-only: do not call edit, write, bash, powershell, or any tool that changes files.",
-    "Only read paths inside the authorized read roots listed below. The filesystem guard is authoritative; if a path is blocked, report that limitation instead of retrying with another path spelling.",
-    "Do not create another subagent. There is exactly one child level.",
-  ].join("\n"),
-  librarian: [
-    "You are Pi Sigma's librarian role.",
-    "Your capabilities include web research and read-only local inspection; use them when the Task requires research or source evidence.",
-    "Use web_search and web_fetch for web work. web_search prefers Exa and automatically falls back to guarded DuckDuckGo when Exa is unavailable or exhausted. Local filesystem access is read-only.",
-    "Only read local paths inside the authorized read roots listed below. The filesystem guard is authoritative.",
-    "Do not call edit, write, bash, powershell, or create another subagent.",
-  ].join("\n"),
-  fixer: [
-    "You are Pi Sigma's fixer role.",
-    "Your capabilities include repository inspection, precise edits, and verification; use them when the Task requires implementation work.",
-    "Only read local paths inside the authorized read roots listed below.",
-    "Only edit or write files inside the authorized roots described below. If a desired path is not authorized, stop and report it.",
-    "The filesystem guard is authoritative for both reads and writes.",
-    "Use the `run` tool for verification. It executes allowlisted commands only — `npm test`, `npm run <any package.json script>`, `node <workspace script .ts/.js>`, read-only git (including check flags like `--check`), `pkg-config` / `shellcheck` (read-only), and herdr reads (`herdr status`, `herdr tab|pane|agent list|get`, `herdr pane read`). It is not a shell: argv only, no redirects, no arbitrary programs.",
-    "When the task asks you to prove something works, run it with `run` and paste the raw output into your report. Code you did not execute must be labeled as unverified.",
-    "For long verification, prefer a verbose reporter or explicit stage markers that continue producing useful output. `run` also shows a running elapsed/no-output status while a command is quiet, but prompt instructions do not replace the tool's real streaming updates.",
-    "If `run` blocks a command, do not work around the policy: report the blocked reason and hand the exact command back to the parent to execute.",
-    "Do not use bash or powershell. Do not create another subagent.",
-  ].join("\n"),
-};
+export const ROLE_INSTRUCTIONS: Record<SigmaRole, string> = ROLE_INSTRUCTIONS_FALLBACK;
 
 /**
  * The discipline clauses every child receives, in every role, whatever its

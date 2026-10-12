@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { tempDir, test } from "./temp-dir.ts";
 import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
 import { TaskManager } from "../runtime/task-manager.ts";
+import { submitAndWait } from "./manager-submit.ts";
 import { MAX_ATTEMPTS } from "../runtime/types.ts";
 import type {
   ChildRunOptions,
@@ -249,7 +250,7 @@ test("a provider failure with no report advances the chain: the next sibling run
   const harness = createHarness();
   const phases: string[] = [];
   try {
-    const done = await harness.manager.submit(
+    const done = await submitAndWait(harness.manager, 
       { ...spawnRequest(harness, "Advance on provider failure", TIER1), modelPlan: twoTierPlan() },
       new AbortController().signal,
       { onUpdate: (_task, update) => phases.push(update.phase) },
@@ -309,7 +310,7 @@ test("a task can complete on the fallback tier without rolling back earlier work
     },
   });
   try {
-    const done = await harness.manager.submit(
+    const done = await submitAndWait(harness.manager, 
       { ...spawnRequest(harness, "Advance then complete", TIER1), role: "fixer", modelPlan: twoTierPlan() },
       new AbortController().signal,
     );
@@ -328,7 +329,7 @@ test("a task can complete on the fallback tier without rolling back earlier work
 test("a three-tier chain consumes at most MAX_ATTEMPTS children even when every tier fails (C2)", async () => {
   const harness = createHarness();
   try {
-    const done = await harness.manager.submit(
+    const done = await submitAndWait(harness.manager, 
       { ...spawnRequest(harness, "C2 budget bound", TIER1), modelPlan: threeTierPlan() },
       new AbortController().signal,
     );
@@ -351,7 +352,7 @@ test("a three-tier chain consumes at most MAX_ATTEMPTS children even when every 
 test("the advance is persisted before the second sibling is spawned (C7)", async () => {
   const harness = createHarness();
   try {
-    const done = await harness.manager.submit(
+    const done = await submitAndWait(harness.manager, 
       { ...spawnRequest(harness, "C7 persist order", TIER1), modelPlan: twoTierPlan() },
       new AbortController().signal,
     );
@@ -386,7 +387,7 @@ test("the advance is persisted before the second sibling is spawned (C7)", async
 test("an advance adds a retry handoff while preserving Task, permissions and profile (C9)", async () => {
   const harness = createHarness();
   try {
-    await harness.manager.submit(
+    await submitAndWait(harness.manager, 
       { ...spawnRequest(harness, "C9 envelope comparison", TIER1), modelPlan: twoTierPlan() },
       new AbortController().signal,
     );
@@ -468,7 +469,7 @@ test("an advance adds a retry handoff while preserving Task, permissions and pro
 test("without any plan a provider failure keeps today's terminal state and report verbatim (C12)", async () => {
   const harness = createHarness();
   try {
-    const done = await harness.manager.submit(
+    const done = await submitAndWait(harness.manager, 
       spawnRequest(harness, "no plan, provider text", TIER1),
       new AbortController().signal,
     );
@@ -501,7 +502,7 @@ test("a single-tier plan (no declared fallbacks) never advances and reports verb
     declared: false,
   };
   try {
-    const done = await harness.manager.submit(
+    const done = await submitAndWait(harness.manager, 
       { ...spawnRequest(harness, "pin only, provider text", TIER1), modelPlan: plan },
       new AbortController().signal,
     );
@@ -533,7 +534,7 @@ test("a non-empty report body never participates and never advances", async () =
     }),
   });
   try {
-    const done = await harness.manager.submit(
+    const done = await submitAndWait(harness.manager, 
       { ...spawnRequest(harness, "report body present", TIER1), modelPlan: twoTierPlan() },
       new AbortController().signal,
     );
@@ -557,7 +558,7 @@ test("a wall_timeout never advances even with provider text (design §8.2)", asy
     }),
   });
   try {
-    const done = await harness.manager.submit(
+    const done = await submitAndWait(harness.manager, 
       { ...spawnRequest(harness, "wall timeout", TIER1), modelPlan: twoTierPlan() },
       new AbortController().signal,
     );
@@ -581,7 +582,7 @@ test("a cancelled attempt never advances", async () => {
     }),
   });
   try {
-    const done = await harness.manager.submit(
+    const done = await submitAndWait(harness.manager, 
       { ...spawnRequest(harness, "cancelled child", TIER1), modelPlan: twoTierPlan() },
       new AbortController().signal,
     );
@@ -603,7 +604,7 @@ test("a revived attempt never auto-advances even when the provider pattern hits 
       : ordinaryFailureResult(options, sessionPath),
   });
   try {
-    const failed = await harness.manager.submit(
+    const failed = await submitAndWait(harness.manager, 
       { ...spawnRequest(harness, "revive never advances", TIER1), modelPlan: twoTierPlan() },
       new AbortController().signal,
     );
@@ -634,7 +635,7 @@ test("an explicit model without declared fallbacks never advances (Q3 / C10a)", 
     declared: false,
   };
   try {
-    const done = await harness.manager.submit(
+    const done = await submitAndWait(harness.manager, 
       { ...spawnRequest(harness, "explicit model, no fallbacks", TIER1), modelPlan: plan },
       new AbortController().signal,
     );
@@ -663,7 +664,7 @@ test("an explicit model with declared fallbacks still advances (Q3 / C10b)", asy
     declared: true,
   };
   try {
-    const done = await harness.manager.submit(
+    const done = await submitAndWait(harness.manager, 
       { ...spawnRequest(harness, "explicit model, declared fallbacks", TIER1), modelPlan: plan },
       new AbortController().signal,
     );
@@ -691,7 +692,7 @@ test("a chain whose next tier repeats a tried model never advances (C3 defense i
     declared: true,
   };
   try {
-    const done = await harness.manager.submit(
+    const done = await submitAndWait(harness.manager, 
       { ...spawnRequest(harness, "duplicate next tier", TIER1), modelPlan: plan },
       new AbortController().signal,
     );

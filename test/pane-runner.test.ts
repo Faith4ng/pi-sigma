@@ -965,6 +965,7 @@ test("no child role loads session-lineage again", async () => {
     );
     assert.equal(loaded.some((path) => path.includes("access-guard")), true);
     assert.equal(loaded.some((path) => path.endsWith("generation-bridge.ts")), true, `${role} needs thinking-only heartbeats`);
+    assert.equal(loaded.some((path) => path.endsWith(join("child", "self-report.ts"))), true, `${role} needs the optional self_report tool loaded`);
     assert.equal(loaded.every((path) => existsSync(path)), true, "existsSync filtering remains the final allowlist gate");
   }
 });
@@ -980,6 +981,55 @@ test("children still load herdr's state reporter, which is what lights the lamp"
   assert.equal(loaded.includes(reporter), true);
   assert.equal(loaded.some((path) => path.includes("access-guard")), true);
   assert.equal(loaded.some((path) => path.includes("session-lineage")), false);
+});
+
+// P1b: loading the `self_report` tool for a child must not *grant* it. The tool
+// is `defaultActive: false`, so it is usable only when the role profile's
+// `--tools` list names it; a narrowed profile and a view-only reopened tab
+// (`VIEW_ONLY_TOOLS`) therefore keep exactly the permissions they had. This is
+// static/fixture coverage only — no herdr, no pi, no running child.
+test("the self_report tool is loaded for every role but never self-activates", async () => {
+  const { childExtensions } = await import("../runtime/pane-runner.ts");
+  const src = join(import.meta.dirname, "..", "runtime");
+  const agentDir = join(process.env.HOME ?? "/tmp", ".pi", "agent");
+  for (const role of ["explorer", "librarian", "fixer"] as const) {
+    const loaded = childExtensions(role, agentDir, src);
+    assert.equal(
+      loaded.some((path) => path.endsWith(join("child", "self-report.ts"))),
+      true,
+      `${role} must load the optional self_report tool`,
+    );
+  }
+  // Loading the extension is not a grant: the tool ships inactive. Pinned from
+  // the tool source (the concurrent protocol/tool task owns the module) so this
+  // suite does not gain a runtime import edge on it.
+  const toolSrc = readFileSync(join(src, "child", "self-report.ts"), "utf8");
+  assert.match(toolSrc, /defaultActive:\s*false/, "self_report must not self-activate; --tools must name it");
+  // The view-only reopened tab stays read-only: the fixed allowlist is pinned,
+  // and it does not mention self_report.
+  const runnerSrc = readFileSync(join(src, "pane-runner.ts"), "utf8");
+  assert.match(runnerSrc, /const VIEW_ONLY_TOOLS = \["read", "grep", "find", "ls"\];/);
+  assert.doesNotMatch(toolSrc, /defaultActive:\s*true/, "a self-activating tool would widen every profile");
+});
+
+// P1b: the declaration must be read from the *same* settled snapshot/epoch that
+// produced the accepted report, and attached only when a report was accepted.
+// Static pin of the runner wiring, so a later refactor cannot split the two
+// reads or carry a stale declaration across rounds.
+test("the runner derives selfReport from the accepted report's own epoch slice", () => {
+  const runnerSrc = readFileSync(join(import.meta.dirname, "..", "runtime", "pane-runner.ts"), "utf8");
+  const start = runnerSrc.indexOf("const settledTranscript =");
+  const end = runnerSrc.indexOf("while (report === null && !cancelled)");
+  assert.notEqual(start, -1, "settledTranscript() must exist");
+  assert.notEqual(end, -1, "the supervision loop must exist");
+  const reader = runnerSrc.slice(start, end);
+  // One epoch slice feeds both the report verdict and the declaration read.
+  assert.match(reader, /const epoch = interruptedAt === null \? entries : entries\.slice\(interruptedEntryCount\);/);
+  assert.match(reader, /const report = lastSettledReport\(epoch\);/);
+  assert.match(reader, /if \(report !== null\) selfReport = extractSelfReport\(epoch\);/);
+  // The terminal result only ever carries this epoch's declaration, and omits
+  // the key entirely when there is none (old result shape unchanged).
+  assert.match(runnerSrc, /\.\.\.\(report !== null && selfReport !== undefined \? \{ selfReport \} : \{\}\),/);
 });
 
 // ────────────────────────────────────────────────────────────── H5 pins ──────

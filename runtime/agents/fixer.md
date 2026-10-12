@@ -7,6 +7,7 @@ tools:
   - edit
   - write
   - run
+  - self_report
 model: openai-codex/gpt-5.6-sol:high
 modelFallbacks:
   - parent

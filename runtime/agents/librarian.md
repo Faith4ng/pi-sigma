@@ -6,6 +6,7 @@ tools:
   - ls
   - web_search
   - web_fetch
+  - self_report
 model: opencode-go/glm-5.3-flash:max
 modelFallbacks:
   - parent

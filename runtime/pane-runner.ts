@@ -42,6 +42,8 @@ import { decodeBlockedSignal, withWaitingMark } from "./blocked-policy.ts";
 // keeps a parent/reload mixed state (new parent, old child) from being guessed
 // at twice. See `runtime/child/generation-bridge.ts`.
 import { generationTokenToolTicks } from "./child/generation-bridge.ts";
+import { extractSelfReport } from "./self-report-transcript.ts";
+import type { ChildSelfReport } from "./self-report.ts";
 import { reportSuppressed } from "./timer-guard.ts";
 import {
   ROLE_TOOLS,
@@ -346,6 +348,10 @@ export function subagentDispatchBlocker(): string | undefined {
 export interface TranscriptEntry {
   type?: string;
   timestamp?: string;
+  /** pi's per-entry id; lets the self-report extractor walk the session tree. */
+  id?: string;
+  /** pi's parent link for the active branch (the id this entry extends). */
+  parentId?: string | null;
   message?: any;
 }
 
@@ -589,6 +595,12 @@ export function childExtensions(role: ChildRunOptions["role"], agentDir: string,
     // the content-free heartbeat bridge; existsSync below keeps the allowlist
     // tolerant of partial/older installations exactly like its siblings.
     join(sourceDir, "child", "generation-bridge.ts"),
+    // P1b: the optional `self_report` declaration tool. Loaded for every role,
+    // exactly like the other cross-role extensions, but `defaultActive: false`
+    // means it is only usable when the role profile's `--tools` list names it —
+    // so a narrowed profile (or a view-only tab) does not gain the tool. It is
+    // report-only: content+details, no I/O, no status change.
+    join(sourceDir, "child", "self-report.ts"),
   ];
   if (role === "fixer") {
     list.push(join(sourceDir, "child", "fixer-guard.ts"));
@@ -1942,6 +1954,7 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   );
 
   let report: string | null = null;
+  let selfReport: ChildSelfReport | undefined;
   let exitCode = 1;
   let cancelled = false;
   let failureKind: ChildRunResult["failureKind"];
@@ -1963,7 +1976,16 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
     // who sent ESC. Only physically later entries may settle it;
     // `lastSettledReport` independently rejects pi's empty aborted body, tool
     // calls, trailing tool results/errors, and unanswered follow-ups.
-    return lastSettledReport(interruptedAt === null ? entries : entries.slice(interruptedEntryCount));
+    const epoch = interruptedAt === null ? entries : entries.slice(interruptedEntryCount);
+    const report = lastSettledReport(epoch);
+    // P1b: read the optional declaration from the *same* snapshot and the *same*
+    // epoch slice that produced the accepted report, so the two can never come
+    // from different reads/rounds/branches. Only an accepted report carries
+    // metadata; otherwise the field stays `undefined`. The extractor is
+    // branch-local and adjacency-only, so a fresh attempt, a follow-up turn, an
+    // ESC, or a sibling branch cannot inherit an older declaration.
+    if (report !== null) selfReport = extractSelfReport(epoch);
+    return report;
   };
 
   while (report === null && !cancelled) {
@@ -2156,6 +2178,11 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
     sessionId: options.sessionId,
     sessionPath,
     report: report ?? "",
+    // Only a report this run accepted can carry this epoch's declaration; a
+    // missing/invalid/foreign declaration is deliberately absent (unknown) and
+    // the key is omitted entirely, so a declaration-free result keeps exactly
+    // the old shape.
+    ...(report !== null && selfReport !== undefined ? { selfReport } : {}),
     exitCode,
     cancelled,
     infraFailure: failureKind === "premature_exit",
