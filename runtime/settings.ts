@@ -11,14 +11,14 @@
  * Backward compatibility: the document is a superset of the previous
  * `{ version: 1, roles }` role-override file. Loaders read `version` and `roles`
  * and ignore unknown top-level keys, so an old reader keeps working against the
- * expanded file and no migration step is required — opening `/pi-sigma` and
- * saving simply materializes the new groups next to `roles`.
+ * expanded file. `roleDefaultsVersion` independently records the one-time
+ * import of retired Markdown model pins into `roles`.
  *
  * The defaults here are the single source of truth: every numeric literal is a
  * product default, written out with a pointer to the constant it was chosen
  * from so an intentional divergence stays visible instead of silent.
  */
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
@@ -118,6 +118,15 @@ export type SettingsLanguage = "zh" | "en";
 
 export interface PiSigmaSettings {
   version: 1;
+  /**
+   * Independent marker for the one-time role-default migration. The document
+   * `version` stays 1: this flag only records that the legacy `model:` pins from
+   * `runtime/agents/*.md` have been imported into `roles`. A document without it
+   * is migrated per axis on load; once it is 1, clearing a role default sticks.
+   * Optional so a settings object built before this field still type-checks;
+   * every normalized document always carries 1.
+   */
+  roleDefaultsVersion?: number;
   /** Language of the settings panel itself; defaults to Chinese. */
   language: SettingsLanguage;
   roles: RoleOverrides;
@@ -132,6 +141,10 @@ export interface PiSigmaSettings {
 
 export const DEFAULT_SETTINGS: PiSigmaSettings = {
   version: 1,
+  // The shipped role defaults are `{}` and the migration marker is already 1:
+  // the legacy pins are imported once by `loadSettings`, never used as a merge
+  // base, so a user who clears a role default cannot have it resurrected.
+  roleDefaultsVersion: 1,
   language: "zh",
   roles: {},
   limits: {
@@ -200,7 +213,7 @@ function deepMerge<T>(base: T, override: unknown): T {
   for (const key of Object.keys(override)) {
     const baseValue = (base as Record<string, unknown>)[key];
     const overrideValue = override[key];
-    if (isPlainObject(baseValue) && isPlainObject(overrideValue)) {
+    if (isPlainObject(baseValue)) {
       result[key] = deepMerge(baseValue, overrideValue);
     } else if (overrideValue !== undefined) {
       result[key] = overrideValue;
@@ -248,7 +261,7 @@ function normalizeRoles(
     }
     const override: RoleOverride = {};
     if (Object.prototype.hasOwnProperty.call(value, "model")) {
-      const model = value.model;
+      const model = typeof value.model === "string" ? value.model.trim() : value.model;
       const split = typeof model === "string" ? splitThinkingSuffix(model) : undefined;
       if (typeof model !== "string" || !splitModelRef(split?.base) || split?.thinking) {
         warnings.push({
@@ -256,7 +269,7 @@ function normalizeRoles(
           message: `${path} model for role "${role}" must be a suffix-free, fully qualified "provider/model" reference; ignoring that model override.`,
         });
       } else {
-        override.model = model;
+        override.model = model.trim();
       }
     }
     if (Object.prototype.hasOwnProperty.call(value, "thinking")) {
@@ -275,13 +288,95 @@ function normalizeRoles(
   return roles;
 }
 
+/**
+ * The single role-override validator, exported for the session layer: a
+ * per-session override has the same shape as a persisted default and must be
+ * rejected by the same rules, so it reuses `normalizeRoles` instead of growing
+ * a second copy.
+ */
+export function normalizeRoleOverrides(
+  parsed: unknown,
+  warnings: SettingsWarning[] = [],
+  path: string = settingsPath(),
+): RoleOverrides {
+  return normalizeRoles(parsed, warnings, path);
+}
+
 export interface LoadedSettings {
   settings: PiSigmaSettings;
   warnings: SettingsWarning[];
 }
 
+/**
+ * The legacy `model:` pins exactly as they stood in `runtime/agents/<role>.md`
+ * when the role model moved into settings. Split into per-axis values so a
+ * migration can import only the axes the user has not chosen. Deliberately
+ * fixed here: the shipped files no longer pin a model, and this table is a
+ * one-time import, never a daily fallback source.
+ */
+const LEGACY_ROLE_DEFAULTS: RoleOverrides = {
+  explorer: { model: "opencode-go/glm-5.3-flash", thinking: "max" },
+  librarian: { model: "opencode-go/glm-5.3-flash", thinking: "max" },
+  fixer: { model: "openai-codex/gpt-5.6-sol", thinking: "high" },
+};
+
+/** Per-axis merge: a user axis wins, an uncovered axis takes the legacy pin. */
+function seedLegacyRoleDefaults(roles: RoleOverrides): RoleOverrides {
+  const seeded: RoleOverrides = {};
+  for (const role of ROLES) {
+    const user = roles[role] ?? {};
+    const legacy = LEGACY_ROLE_DEFAULTS[role] ?? {};
+    const model = user.model ?? legacy.model;
+    const thinking = user.thinking ?? legacy.thinking;
+    if (model === undefined && thinking === undefined) continue;
+    seeded[role] = {
+      ...(model !== undefined ? { model } : {}),
+      ...(thinking !== undefined ? { thinking } : {}),
+    };
+  }
+  return seeded;
+}
+
+/** Only migrated axes and the marker change on disk; all other data stays raw. */
+function roleMigrationDocument(
+  parsed: Record<string, unknown>,
+  roles: RoleOverrides,
+): Record<string, unknown> {
+  const rawRoles = isPlainObject(parsed.roles) ? parsed.roles : {};
+  const migratedRoles = { ...rawRoles };
+  for (const role of ROLES) {
+    migratedRoles[role] = {
+      ...(isPlainObject(rawRoles[role]) ? rawRoles[role] : {}),
+      ...roles[role],
+    };
+  }
+  return { ...parsed, roles: migratedRoles, roleDefaultsVersion: 1 };
+}
+
+function migrationFailureWarning(filePath: string, error: unknown): SettingsWarning {
+  return {
+    message:
+      `Pi Sigma settings ${filePath} could not be rewritten while migrating role defaults `
+      + `(${error instanceof Error ? error.message : String(error)}); the migrated defaults apply for this session, `
+      + `but the file was not updated, so the next load will migrate again.`,
+  };
+}
+
 export function loadSettings(filePath: string = settingsPath()): LoadedSettings {
-  if (!existsSync(filePath)) return { settings: defaultSettings(), warnings: [] };
+  if (!existsSync(filePath)) {
+    // A brand-new install: seed the shipped role defaults and persist the
+    // migration marker, so clearing a default later cannot resurrect it.
+    const warnings: SettingsWarning[] = [];
+    const settings = defaultSettings();
+    settings.roles = seedLegacyRoleDefaults(settings.roles);
+    settings.roleDefaultsVersion = 1;
+    try {
+      writeTextAtomically(filePath, `${JSON.stringify(settings, null, 2)}\n`);
+    } catch (error) {
+      warnings.push(migrationFailureWarning(filePath, error));
+    }
+    return { settings, warnings };
+  }
 
   let parsed: unknown;
   try {
@@ -306,7 +401,32 @@ export function loadSettings(filePath: string = settingsPath()): LoadedSettings 
   }
 
   const warnings: SettingsWarning[] = [];
-  return { settings: clampSettings(deepMerge(defaultSettings(), parsed), warnings, filePath), warnings };
+  const clamped = clampSettings(deepMerge(defaultSettings(), parsed), warnings, filePath);
+  if (Object.prototype.hasOwnProperty.call(parsed, "roleDefaultsVersion")) {
+    if (parsed.roleDefaultsVersion !== 1) {
+      warnings.push({
+        message: `Pi Sigma settings ${filePath} has unsupported roleDefaultsVersion ${JSON.stringify(parsed.roleDefaultsVersion)}; role defaults were not migrated and the file was not changed.`,
+      });
+    }
+    return { settings: clamped, warnings };
+  }
+
+  // A legal document from before the role-default marker: merge the legacy pins
+  // per axis (a valid user value wins), preserve unknown fields, and persist the
+  // result with the marker. A write failure keeps the effective settings and
+  // reports itself instead of pretending the migration succeeded.
+  const seeded: PiSigmaSettings = {
+    ...clamped,
+    roles: seedLegacyRoleDefaults(clamped.roles),
+    roleDefaultsVersion: 1,
+  };
+  try {
+    const document = roleMigrationDocument(parsed, seeded.roles);
+    writeTextAtomically(filePath, `${JSON.stringify(document, null, 2)}\n`);
+  } catch (error) {
+    warnings.push(migrationFailureWarning(filePath, error));
+  }
+  return { settings: seeded, warnings };
 }
 
 /**
@@ -321,6 +441,9 @@ export function clampSettings(
 ): PiSigmaSettings {
   return {
     version: 1,
+    // Normalized state uses the current schema. This is not proof of a disk
+    // migration: loadSettings checks the raw marker and reports write failures.
+    roleDefaultsVersion: 1,
     language: enumAt(merged.language, ["zh", "en"] as const, "zh"),
     roles: normalizeRoles(merged.roles, warnings, path),
     limits: {
@@ -368,14 +491,15 @@ export function clampSettings(
 
 export function saveSettings(settings: PiSigmaSettings, filePath: string = settingsPath()): boolean {
   try {
-    const directory = getAgentDir();
-    if (!existsSync(directory)) mkdirSync(directory, { recursive: true, mode: 0o700 });
     // The whole document, so the file doubles as the reference for what can be
     // tuned and what each value currently is. A distributed extension should
     // need nothing but this file and the panel that edits it.
-    writeTextAtomically(filePath, `${JSON.stringify(settings, null, 2)}\n`);
+    // A save always carries the migration marker: once the user has saved, a
+    // role default they cleared must not be re-seeded from the legacy pins.
+    const document: PiSigmaSettings = { ...settings, roleDefaultsVersion: 1 };
+    writeTextAtomically(filePath, `${JSON.stringify(document, null, 2)}\n`);
     // A save is authoritative: refresh the in-memory copy the runtime reads.
-    cachedSettings = settings;
+    cachedSettings = document;
     return true;
   } catch {
     return false;

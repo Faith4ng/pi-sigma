@@ -57,13 +57,16 @@ function useAgentDir(context: TestContext): string {
   return dir;
 }
 
-test("missing settings file backs the defaults without creating the file", (context) => {
+test("missing settings file seeds role defaults once and persists the marker", (context) => {
   const dir = useAgentDir(context);
   const loaded = loadSettings();
-  assert.deepEqual(loaded.settings, DEFAULT_SETTINGS);
+  assert.deepEqual({ ...loaded.settings, roles: {} }, DEFAULT_SETTINGS);
+  assert.ok(Object.keys(loaded.settings.roles).length > 0);
+  assert.equal(loaded.settings.roleDefaultsVersion, 1);
   assert.deepEqual(loaded.warnings, []);
   assert.equal(settingsPath(), join(dir, "pi-sigma.json"));
-  assert.throws(() => readFileSync(join(dir, "pi-sigma.json"), "utf8"));
+  assert.deepEqual(JSON.parse(readFileSync(settingsPath(), "utf8")), loaded.settings);
+  assert.deepEqual(loadSettings().settings, loaded.settings);
 });
 
 test("a full document round-trips through save and load", (context) => {
@@ -96,6 +99,7 @@ test("broken fields clamp back to defaults while valid siblings survive", (conte
   mkdirSync(join(path, ".."), { recursive: true });
   writeFileSync(path, JSON.stringify({
     version: 1,
+    roleDefaultsVersion: 1,
     limits: { maxActiveChildren: 999, maxAttempts: "nope", modelFallbacks: 7 },
     panes: { finishedPaneTtlMs: -5 },
     display: { cardLines: 500 },
@@ -355,6 +359,7 @@ test("role overrides are validated field by field, with valid siblings surviving
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, JSON.stringify({
     version: 1,
+    roleDefaultsVersion: 1,
     roles: {
       wizard: { model: "a/b" },
       explorer: { model: "bare-id", thinking: "high" },
@@ -382,7 +387,7 @@ test("a non-object roles value warns instead of throwing", (context) => {
   useAgentDir(context);
   const path = settingsPath();
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, JSON.stringify({ version: 1, roles: [] }), "utf8");
+  writeFileSync(path, JSON.stringify({ version: 1, roleDefaultsVersion: 1, roles: [] }), "utf8");
   invalidateSettingsCache();
   const loaded = loadSettings();
   assert.deepEqual(loaded.settings.roles, {}, "array roles degrade to no overrides");
@@ -391,7 +396,7 @@ test("a non-object roles value warns instead of throwing", (context) => {
 test("saving is an atomic, owner-only write that leaves no temporary behind", (context) => {
   useAgentDir(context);
   const path = settingsPath();
-  assert.equal(existsSync(path), false, "loading must not create the file");
+  assert.equal(existsSync(path), false, "fixture starts without a file");
   assert.equal(saveSettings(loadSettings().settings), true);
   assert.equal(statSync(path).mode & 0o777, 0o600);
   assert.deepEqual(
