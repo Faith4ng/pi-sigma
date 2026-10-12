@@ -357,9 +357,63 @@ function searchPatternCouldSelectSensitive(value: string): string | undefined {
   return undefined;
 }
 
+/**
+ * Wording shared by the three recursive-search refusals.
+ *
+ * These verdicts are predictions about a *pattern*, not findings: the guard
+ * runs before the tool touches the disk and never reads the tree it is asked
+ * about. `assertNotSensitivePath` is the other kind of refusal — a concrete
+ * resolved path is forbidden — and keeps its own `protected sensitive path
+ * (...)` wording, so a reader can tell "this path is banned" apart from "this
+ * query cannot be proven to stay clear of banned paths". The suggestions name
+ * concrete tool arguments; none of them widen a permission.
+ */
+function recursiveSearchRefusal(
+  field: "glob" | "pattern",
+  category: string,
+  detail: string,
+  rejected?: string,
+  sensitiveLabel?: string,
+): WorkspacePolicyError {
+  const argument = field === "glob"
+    ? 'grep\'s "glob" file filter'
+    : 'find\'s "pattern" name filter';
+  const parts = [
+    `recursive search refused: ${category}`,
+    `the narrowing argument is ${argument}`,
+  ];
+  if (rejected !== undefined) parts.push(`rejected ${field} "${quoteForSearchMessage(rejected)}"`);
+  if (sensitiveLabel !== undefined) parts.push(`predicted protected name class (${sensitiveLabel})`);
+  parts.push(detail);
+  parts.push("this is a static pattern pre-check, not a discovery: no protected file was found or read");
+  parts.push(`instead: ${searchRefusalSuggestions(field).join("; ")}`);
+  return new WorkspacePolicyError(parts.join("; "));
+}
+
+/** Keep one rejected pattern from producing unbounded message text. */
+function quoteForSearchMessage(value: string): string {
+  const compact = value.replace(/\s+/g, " ").trim();
+  const limit = 120;
+  return compact.length <= limit ? compact : `${compact.slice(0, limit)}…(${compact.length} chars)`;
+}
+
+function searchRefusalSuggestions(field: "glob" | "pattern"): string[] {
+  return field === "glob"
+    ? [
+        'pass glob with an explicit file type, e.g. "*.ts"',
+        "or grep one specific authorized file, which needs no glob",
+        'a leading "**" or a catch-all glob would be refused the same way',
+      ]
+    : [
+        'pass an exact filename pattern, e.g. "AGENTS.md" or "CLAUDE.md" (one per find)',
+        "or target a narrower authorized directory instead of a recursive pattern",
+        'a leading "**" or a catch-all pattern would be refused the same way',
+      ];
+}
+
 function assertNarrowRecursiveSearch(toolName: string, input: Record<string, unknown>, resolved: string): void {
   if (!RECURSIVE_READ_TOOLS.has(toolName)) return;
-  const field = toolName === "grep" ? "glob" : "pattern";
+  const field: "glob" | "pattern" = toolName === "grep" ? "glob" : "pattern";
   const supplied = typeof input[field] === "string" ? input[field] as string : undefined;
   let directory = false;
   try {
@@ -368,15 +422,30 @@ function assertNarrowRecursiveSearch(toolName: string, input: Record<string, unk
     // A missing target cannot currently traverse a tree; tool execution may report it.
   }
   if (toolName === "grep" && directory && supplied === undefined) {
-    throw new WorkspacePolicyError('recursive search without a narrowing glob would read protected files; pass glob (e.g. "*.ts") or search a specific file');
+    throw recursiveSearchRefusal(
+      field,
+      "missing narrowing glob",
+      "grep over a directory has no file filter, so the guard cannot prove the traversal avoids protected files",
+    );
   }
   if (supplied !== undefined && isCatchAllSearchPattern(supplied)) {
-    throw new WorkspacePolicyError(`recursive search catch-all ${field} would read protected files; pass a narrowing ${field} (e.g. "*.ts") or search a specific file`);
+    throw recursiveSearchRefusal(
+      field,
+      "catch-all search pattern",
+      `${field} matches every name and therefore cannot exclude protected files`,
+      supplied,
+    );
   }
   if (supplied !== undefined) {
     const matched = searchPatternCouldSelectSensitive(supplied);
     if (matched) {
-      throw new WorkspacePolicyError(`recursive search ${field} can select protected sensitive paths (${matched}); pass a narrowing ${field} that excludes protected files`);
+      throw recursiveSearchRefusal(
+        field,
+        "pattern may select sensitive path",
+        `${field} is statically predicted to be able to select protected sensitive names`,
+        supplied,
+        matched,
+      );
     }
   }
 }

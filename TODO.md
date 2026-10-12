@@ -197,7 +197,7 @@ git show $D^:doc/pi-agent-constraints-hardening-report.md  # 硬约束固化报�
 ## 7. 改进路线（非沙箱，按优先级）
 
 沙箱不在本轮路线内（§3.1 只同步边界，不实现、不探测）。以下写清**目标 / 边界 / 完成标准**；
-其中 P1a 实现与测试代码已落盘、待用户要求验证；P1b/P1c 待实施，P2 是待用户拍板的去留项，P3 是体验项。
+其中 P1a 实现与测试代码已落盘、待用户要求验证；P1c 实现与测试代码已落盘、待用户要求验证；P1b 待实施，P2 是待用户拍板的去留项，P3 是体验项。
 
 ### 7.1 P1a 待验证：fallback / 自动重试的工作交接
 - `runtime/task-manager.ts` → `runtime/child-prompt.ts`：仅自动 sibling 重试注入上一 attempt ID、失败类别，
@@ -214,11 +214,28 @@ git show $D^:doc/pi-agent-constraints-hardening-report.md  # 硬约束固化报�
 - **边界**：先确定轻量表达，**避免重写 `TaskStatus` 状态机**；具体协议待设计。
 - **完成标准**：报告/状态能分别读出交付与验证两轴，且"自报完成"不会被当成"已验证通过"。
 
-### 7.3 P1c 待实施：权限守卫诊断 / 正常源码查询误拒
+### 7.3 P1c 待验证：权限守卫诊断 / 正常源码查询误拒
 - **目标**：区分"路径被禁止"与"搜索模式不安全 / 无法证明"，给出具体可用的窄查询建议（例如该用哪个 `glob` / 目录）。
 - **边界**：**不放松敏感路径边界**。本轮 `**/{AGENTS,CLAUDE}.md` 被拒、但精确文件名可用，是**案例**；
   未经独立验证不得据此定为"安全误报"。
-- **完成标准**：拒绝报文能指出属于哪一类拒绝，并在可行时给出一个具体可用的替代查询。
+- **实现（`runtime/child/access-guard.ts`，范围仅此一处）**：`assertNarrowRecursiveSearch` 的三条拒绝共用新的
+  `recursiveSearchRefusal()` 消息构造器，按类分类并给出建议；判定顺序、guard 算法、敏感路径/symlink/scratch/工具边界全部不变。
+  - **实际路径禁令**（`assertNotSensitivePath`）保持既有 `protected sensitive path (<class>)` 形态，**不带**模式预判语，
+    与模式拒绝在文本上可区分。
+  - 三类模式拒绝各自带类别：`missing narrowing glob`（目录 grep 无 glob）、`catch-all search pattern`（`isCatchAllSearchPattern`）、
+    `pattern may select sensitive path`（`searchPatternCouldSelectSensitive`）；后两类回显被拒模式，经 `quoteForSearchMessage()` 截断
+    （>120 字符加 `…(<n> chars)`），避免超长无界文本。
+  - 消息明确指出 `glob` 是 grep 的文件过滤参数、`pattern` 是 find 的名字过滤参数；建议按工具给出可用窄查询——
+    grep 用 `"*.ts"` 或改 grep 单个已授权文件；find 用精确文件名（如 `AGENTS.md`、`CLAUDE.md`，各查一次）或更窄的目录。
+    建议**不含**"加权限"、不诱导重新加 `**` 前缀（后者会再次触发同一拒绝）。
+  - 三类消息均声明这是**静态模式预检，不是发现**：没有找到也没有读取任何受保护文件。
+  - **不放松 glob 过滤、不实现搜索代理、不运行真实用户文件搜索**；无新依赖/配置/role/工具参数/持久化字段/通用策略框架。
+- **测试（`test/child-access-guard.test.ts`，只编写未运行）**：扩展原有三条安全负例（仍断言 block 与类别，未删）；新增
+  `**/{AGENTS,CLAUDE}.md` 案例、精确文件名 `AGENTS.md`/`CLAUDE.md` 仍 allow 的对照、
+  真实敏感路径拒绝（`protected sensitive path`）与模式拒绝（`recursive search refused` + 该预检声明）的互斥断言、
+  超长 catch-all 模式回显有界。断言只钉类别/参数名/关键词与互斥关系，**不逐字锁整段文案**。fixture 全在测试临时目录。
+- **完成标准**：拒绝报文能指出属于哪一类拒绝，并在可行时给出一个具体可用的替代查询。（实现已落盘；**未运行验证**，
+  不得据此宣称"安全误报已修复"或任何行为已验收。）
 
 ### 7.4 P2 待决项（分别写明去留问题，待用户拍板）
 - **角色 md / 内置副本单源**：去留未定——缺文件时是 fail，还是生成副本？

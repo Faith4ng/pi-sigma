@@ -563,7 +563,16 @@ test("directory grep without a narrowing glob is blocked with an actionable fix"
   try {
     const blocked = guardToolPath("grep", { path: ".", pattern: "needle" }, f.workspace, [f.workspace], "read");
     assert.equal(blocked?.block, true);
-    assert.match(blocked!.reason, /pass glob \(e\.g\. "\*\.ts"\) or search a specific file/);
+    // The refusal names its category and the missing tool argument.
+    assert.match(blocked!.reason, /recursive search refused: missing narrowing glob/);
+    assert.match(blocked!.reason, /narrowing argument is grep's "glob" file filter/);
+    // ...and is explicitly framed as a prediction, not a discovery.
+    assert.match(blocked!.reason, /static pattern pre-check, not a discovery/);
+    assert.match(blocked!.reason, /no protected file was found or read/);
+    // The concrete argument that clears it, via the existing suggestion path.
+    assert.match(blocked!.reason, /pass glob with an explicit file type/);
+    assert.match(blocked!.reason, /"\*\.ts"/);
+    assert.match(blocked!.reason, /grep one specific authorized file/);
   } finally {
     cleanup(f);
   }
@@ -575,7 +584,14 @@ test("catch-all grep globs and find patterns are blocked", () => {
     for (const [tool, field, value] of [["grep", "glob", "**/*"], ["find", "pattern", "*.*"]] as const) {
       const blocked = guardToolPath(tool, { path: ".", [field]: value }, f.workspace, [f.workspace], "read");
       assert.equal(blocked?.block, true);
-      assert.match(blocked!.reason, /recursive search catch-all/);
+      assert.match(blocked!.reason, /recursive search refused: catch-all search pattern/);
+      // The argument is identified as glob vs pattern, per tool.
+      const expectedArgument = tool === "grep" ? /grep's "glob" file filter/ : /find's "pattern" name filter/;
+      assert.match(blocked!.reason, expectedArgument);
+      assert.match(blocked!.reason, new RegExp(`rejected ${field} `));
+      assert.match(blocked!.reason, /static pattern pre-check, not a discovery/);
+      // The suggestion must send the reader to a real narrow query, not a wider one.
+      assert.match(blocked!.reason, /leading "\*\*"/);
     }
   } finally {
     cleanup(f);
@@ -588,8 +604,90 @@ test("sensitive grep globs and find patterns are blocked", () => {
     for (const [tool, field, value] of [["grep", "glob", "*.log"], ["grep", "glob", ".env*"], ["find", "pattern", "secrets*"]] as const) {
       const blocked = guardToolPath(tool, { path: ".", [field]: value }, f.workspace, [f.workspace], "read");
       assert.equal(blocked?.block, true);
-      assert.match(blocked!.reason, /can select protected sensitive paths/);
+      assert.match(blocked!.reason, /recursive search refused: pattern may select sensitive path/);
+      const expectedArgument = tool === "grep" ? /grep's "glob" file filter/ : /find's "pattern" name filter/;
+      assert.match(blocked!.reason, expectedArgument);
+      assert.match(blocked!.reason, new RegExp(`rejected ${field} "${value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`));
+      assert.match(blocked!.reason, /predicted protected name class/);
+      // No claim that a sensitive file was found or read.
+      assert.match(blocked!.reason, /static pattern pre-check, not a discovery/);
+      assert.match(blocked!.reason, /no protected file was found or read/);
     }
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("a sensitive brace set like **/{AGENTS,CLAUDE}.md is refused as a pattern pre-check, not a finding", () => {
+  const f = createFixture();
+  try {
+    const blocked = guardToolPath("find", { path: ".", pattern: "**/{AGENTS,CLAUDE}.md" }, f.workspace, [f.workspace], "read");
+    assert.equal(blocked?.block, true);
+    // The brace expansion witnesses a possible .env match; the message must say
+    // it is a static prediction rather than a discovered sensitive file.
+    assert.match(blocked!.reason, /recursive search refused: pattern may select sensitive path/);
+    assert.match(blocked!.reason, /find's "pattern" name filter/);
+    assert.match(blocked!.reason, /rejected pattern "\*\*\/{AGENTS,CLAUDE}\.md"/);
+    assert.match(blocked!.reason, /\(\.env\)/);
+    assert.match(blocked!.reason, /static pattern pre-check, not a discovery/);
+    assert.match(blocked!.reason, /no protected file was found or read/);
+    // The suggested recovery is an exact filename, and there is no instruction
+    // to enlarge permissions or re-add a `**` prefix.
+    assert.match(blocked!.reason, /exact filename pattern/);
+    assert.match(blocked!.reason, /AGENTS\.md/);
+    assert.match(blocked!.reason, /CLAUDE\.md/);
+    assert.doesNotMatch(blocked!.reason, /add .*authorizedPaths/i);
+    assert.doesNotMatch(blocked!.reason, /permission/i);
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("the exact filenames the brace pattern pointed at are allowed as narrow queries", () => {
+  const f = createFixture();
+  try {
+    // Same directory, same intent, expressed as two concrete names.
+    assert.equal(guardToolPath("find", { path: ".", pattern: "AGENTS.md" }, f.workspace, [f.workspace], "read"), undefined);
+    assert.equal(guardToolPath("find", { path: ".", pattern: "CLAUDE.md" }, f.workspace, [f.workspace], "read"), undefined);
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("a pattern refusal is distinguishable from a concrete sensitive-path refusal", () => {
+  const f = createFixture();
+  try {
+    // A concrete path is banned outright: `assertNotSensitivePath` owns it.
+    const pathBlocked = guardToolPath("read", { path: ".env" }, f.workspace, [f.workspace], "read");
+    assert.equal(pathBlocked?.block, true);
+    assert.match(pathBlocked!.reason, /protected sensitive path \(\.env\)/);
+    assert.doesNotMatch(pathBlocked!.reason, /static pattern pre-check/);
+    assert.doesNotMatch(pathBlocked!.reason, /recursive search refused/);
+
+    // A search pattern that cannot be proven clear is a *prediction*: it says
+    // so instead of claiming a sensitive file was discovered.
+    const patternBlocked = guardToolPath("find", { path: ".", pattern: "*.log" }, f.workspace, [f.workspace], "read");
+    assert.equal(patternBlocked?.block, true);
+    assert.match(patternBlocked!.reason, /recursive search refused/);
+    assert.match(patternBlocked!.reason, /no protected file was found or read/);
+    assert.doesNotMatch(patternBlocked!.reason, /protected sensitive path \(/);
+  } finally {
+    cleanup(f);
+  }
+});
+
+test("a rejected search pattern is echoed in bounded form, never as unbounded text", () => {
+  const f = createFixture();
+  try {
+    // A very long glob that is still a catch-all (only wildcards/punctuation)
+    // would otherwise be copied into the refusal verbatim.
+    const longCatchAll = `**/${"*".repeat(2000)}`;
+    const blocked = guardToolPath("grep", { path: ".", pattern: "needle", glob: longCatchAll }, f.workspace, [f.workspace], "read");
+    assert.equal(blocked?.block, true);
+    assert.match(blocked!.reason, /recursive search refused: catch-all search pattern/);
+    assert.match(blocked!.reason, /rejected glob ".{1,121}…\(\d+ chars\)"/);
+    // Bounded strictly below the raw pattern length.
+    assert.ok(blocked!.reason.length < longCatchAll.length, "the refusal must not echo the whole pattern");
   } finally {
     cleanup(f);
   }
