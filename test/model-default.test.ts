@@ -52,7 +52,8 @@ test("a suffixed unavailable pin names the base in its notice", () => {
   assert.equal(resolved.model, PARENT);
   assert.equal(resolved.source, "parent");
   assert.match(resolved.notice ?? "", /provider "opencode-go" model "nope-model" is not available/);
-  assert.match(resolved.notice ?? "", /Fix the \"model:\" line/);
+  assert.match(resolved.notice ?? "", /Change the current-session override or persistent default via \/pi-sigma/);
+  assert.doesNotMatch(resolved.notice ?? "", /role profile pins|runtime\/agents\/|"model:" line/);
 });
 
 test("an invalid thinking suffix stays part of the probed model id", () => {
@@ -126,12 +127,14 @@ test("an unavailable pin is dropped to the parent model with a notice that says 
   assert.match(resolved.notice ?? "", /opencode-go\/gone-model/);
   assert.match(resolved.notice ?? "", /no resolved credentials|not available/);
   assert.match(resolved.notice ?? "", /inherits the parent model qwen-token-plan-cn\/qwen3.8-flash/);
-  assert.match(resolved.notice ?? "", /runtime\/agents\/<role>\.md/, "the notice must point at the file to edit");
+  assert.match(resolved.notice ?? "", /configured role model is opencode-go\/gone-model/);
+  assert.match(resolved.notice ?? "", /current-session override or persistent default via \/pi-sigma/, "the notice must point at the unified settings entry");
+  assert.match(resolved.notice ?? "", /pass `model` explicitly/);
 });
 
 test("a malformed pin fails the same way instead of reaching the child as a bad --model", () => {
-  // parseRoleProfile rejects this, so reaching the resolver means an older or
-  // hand-fed profile: degrade rather than launch a child pi will only 401 on.
+  // Role override normalization rejects this, but a direct caller can still
+  // supply it: degrade rather than launch a child pi will only 401 on.
   const resolved = resolveChildModel({ pinned: "omen-alpha", parent: PARENT, isAvailable });
   assert.equal(resolved.model, PARENT);
   assert.match(resolved.notice ?? "", /fully qualified/);

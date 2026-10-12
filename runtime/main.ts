@@ -12,6 +12,7 @@ import { vetModelReference } from "./model-default.ts";
 import { resolveRolePin } from "./role-override.ts";
 import { loadRoleProfile, profileFallbackNotice } from "./role-profile.ts";
 import { registerRoleSettingsCommand } from "./role-settings.ts";
+import { readSessionRoleOverrides } from "./session-role-settings.ts";
 import {
   RESULT_CUSTOM_TYPE,
   STALLED_CUSTOM_TYPE,
@@ -261,27 +262,39 @@ async function resolveSpawnContext(ctx: ExtensionContext, params: SpawnParams, s
     ? resolveAuthorizedRoots(ctx.cwd, workspaceRoot, params.authorizedPaths ?? [])
     : undefined;
   const parentModel = ctx.model ? `${(ctx.model as any).provider}/${(ctx.model as any).id}` : undefined;
-  // Read both configuration tiers here as well as the profile in the manager:
-  // explicit `model` argument > /pi-sigma override > profile `model:` > parent.
-  // The model has to be decided before the task record is built, and neither
-  // source is cached, so an edit plus the next spawn is enough to apply it.
+  // Read every tier here, high to low: explicit `model` argument > this
+  // session's temporary override > the persistent defaults > parent. The
+  // temporary snapshot is a pi session entry, not the settings file, so it
+  // needs no reload and never leaks across sessions/fork. The model has to be
+  // decided before the task record is built, so a value plus the next spawn is
+  // enough to apply it.
   const profile = loadRoleProfile(params.role);
-  // The role overrides live in the settings document; read it through the same
-  // loader the panel uses, so there is one validator for one file.
+  // The persistent role overrides live in the settings document; read it
+  // through the same loader the panel uses, so there is one validator for one
+  // file. The session snapshot is read from the current session's entries.
   const roleConfig = loadSettings();
-  const rolePin = resolveRolePin({
-    profilePin: profile.model,
-    override: roleConfig.settings.roles[params.role],
+  const sessionRoles = readSessionRoleOverrides(ctx.sessionManager);
+  // Explicit requests bypass unused role tiers (including their probes and
+  // degradation notices), but settings migration warnings remain applicable.
+  const rolePin = params.model?.trim() ? undefined : resolveRolePin({
+    defaults: roleConfig.settings.roles[params.role],
+    session: sessionRoles[params.role],
     vet: (ref) => vetModelReference(ref, (provider, modelId) => isModelAvailable(ctx, provider, modelId)),
     parent: parentModel,
   });
+  // Plain parent inheritance is NOT a configured pin: keep the chain's parent
+  // source, probe policy and ordering. A thinking-only override still needs a
+  // pin to attach its effort to the parent model.
+  const configuredPin = rolePin?.modelSource === "parent" && rolePin.thinkingSource === "model"
+    ? undefined
+    : rolePin?.pin;
   // Step 1 of the fallback chain (design §6): resolve the whole plan at
   // dispatch and hand it to the manager for the record. The runtime advance
   // (reading `plan.index`) is Step 2 and deliberately absent here.
   const budget = modelFallbackBudget();
   const resolution = resolveModelPlan({
     requested: params.model,
-    pinned: rolePin.pin,
+    pinned: configuredPin,
     fallbacks: profile.modelFallbacks,
     parent: parentModel,
     maxFallbacks: budget.cap,
@@ -299,7 +312,7 @@ async function resolveSpawnContext(ctx: ExtensionContext, params: SpawnParams, s
     ...roleConfig.warnings
       .filter((warning) => warning.role === undefined || warning.role === params.role)
       .map((warning) => warning.message),
-    rolePin.notice,
+    rolePin?.notice,
     resolution.notice,
     profileFallbackNotice(params.role, profile, model),
     budget.notice,
@@ -663,7 +676,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       "Use subagent_message for corrections to an active child instead of cancelling and redispatching it.",
       "Use subagent with resume only for a failed, cancelled, orphaned, or completed task whose preserved child session should continue; the same role must be passed.",
       "A resumed task keeps the model it was created with; when the failure was a provider or quota rejection, pass `model` together with resume to move the preserved session onto a working model.",
-      "Children start on the model pinned as `provider/id[:thinking]` in `runtime/agents/<role>.md` unless you pass `model`; the optional thinking suffix is forwarded to pi. Only pi's seven known levels are recognized as suffixes, so a model id genuinely ending in one of those colon-suffixes collides. If a pin cannot be honoured the dispatch result says so and the child inherited the parent model instead. The dispatch result also says so when the profile file itself could not be read (a moved or re-linked runtime install), because then the role's tool scope and instructions revert to built-in defaults too.",
+      "For new tasks, explicit `model` wins; otherwise model and thinking resolve independently from this parent session's temporary role settings, then persistent role defaults, then the parent model/model default. Configure roles with /pi-sigma. Temporary settings apply to subsequent new tasks, not existing tasks or their retries; resume keeps its retained model unless `model` is explicit. An unusable configured model falls back with a notice. Role profiles still supply tools, instructions and model fallbacks; unreadable profiles also produce a notice.",
     ],
     executionMode: "parallel",
     parameters: Type.Object({
@@ -671,7 +684,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       task: Type.String({ description: "The complete task for the child" }),
       title: Type.Optional(Type.String({ description: "Deterministic display title; otherwise derived from task" })),
       timeoutSeconds: Type.Optional(Type.Number({ description: "Child wall-clock timeout, default 1800 seconds — the only timeout backstop" })),
-      model: Type.Optional(Type.String({ description: "Optional provider/model[:thinking] or model id override, forwarded verbatim. Applies to a fresh spawn (otherwise the role profile's provider/id[:thinking] pin is used, and the parent session model only when no pin is configured or a pin cannot be honoured) and to resume (defaults to the model the task was created with): on resume it replaces the model pinned on the retained task, so a session killed by a dead provider or exhausted quota can be carried on a working model." })),
+      model: Type.Optional(Type.String({ description: "Optional provider/model[:thinking] or model id override, forwarded verbatim. For a new task it wins over session role overrides, persistent role defaults and parent/model defaults. On resume only this explicit value replaces the retained task model; role settings are not reapplied, so an interrupted session can be moved onto a working model." })),
       workspaceRoot: Type.Optional(Type.String({ description: "Child read/write root. Fixer must pass this explicitly (a value that resolves to `$HOME` or the filesystem root `/` is rejected). Other roles default to the parent cwd. Not applicable on resume: the preserved task keeps its original workspace, and a value passed with `resume` is ignored (reported in the result)." })),
       authorizedPaths: Type.Optional(Type.Array(Type.String(), { description: "Additional local read roots, or fixer write roots, requiring visible authorization" })),
       allowDuplicate: Type.Optional(Type.Boolean({ description: "Explicitly bypass duplicate suppression for an intentional clean rerun" })),

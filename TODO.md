@@ -11,8 +11,9 @@
   pi 不复制代码，所以**改 `runtime/` 立刻就是"新孩子"的代码，而已加载的父会话还是旧模块**。
 - 因此：**父侧改动必须 `/reload` 才对新派发的孩子生效**（子侧每次 spawn 重新加载，改完即生效）。
   不要把新旧模块混用当成无害：角色档案每次重读，旧父进程的代码白名单可能拒绝新工具（例如 `self_report`）；新增工具后先 reload 再派发。
-- 同源的坑：仓库改名/搬迁后，已加载的父会话仍从旧目录读 `runtime/agents/<role>.md`，读不到就没有 `model:` pin，
-  孩子**静默**跑父模型（告警只在派发结果里）。搬迁之后先 reload，别信"跑起来没报错"。
+- 同源的坑：仓库改名/搬迁后，已加载的父会话仍从旧目录读 `runtime/agents/<role>.md`，读不到就回退到内建 fallback，
+  丢失该档案的 `modelFallbacks` 配置（`tools`/instructions 用内建那份，告警只在派发结果里）。
+  **注意迁移后缺档案不再丢角色默认模型**：模型单源在 `settings.roles`，不随档案文件走。搬迁之后先 reload，别信"跑起来没报错"。
 
 ### 1.2 数字一律现算
 - 未推送量：`git rev-list --count origin/main..HEAD`——不要拿 `origin/main..HEAD` 当"未备份"（那是"分支领先主干"）。
@@ -149,11 +150,16 @@
   失败不等于零修改；不自动回滚、不假定文件归属、不把前次报告当指令或验证结论，首次派发与手动续跑不加此块。
 - **交付/验证只接收结构化自报**：可选 `self_report` 的两个枚举不改变 `TaskStatus` 或最终正文格式。
   只读取当前报告对应的新鲜工具配对；无声明/非法/过期为 unknown，绝不从正文、stdout 或 exitCode 猜测；自报 passed 不等于独立验证。
-- **角色单源**：`runtime/agents/*.md` 人工维护，`npm run generate:roles` 生成 fallback；`KNOWN_CHILD_TOOLS` 仍是独立代码白名单。
+- **角色单源**：`runtime/agents/*.md` 人工维护 `tools`/正文（以及 `modelFallbacks`），`npm run generate:roles` 生成 fallback；`KNOWN_CHILD_TOOLS` 仍是独立代码白名单。**角色的 model/thinking 默认不在档案里**，唯一持久源是 `settings.roles`（`~/.pi/agent/pi-sigma.json`）；档案里的 `model:` 行已退役，仅保留兼容语法解析，不参与模型选择。
+  旧 `model:` pin 只做**一次性逐轴迁移**（用户已有值优先，标记 `roleDefaultsVersion=1`），清除后不会旧值复活；
+  文件级损坏或未知版本不自动覆盖；合法旧文档的非法模型轴告警后按旧默认补入。迁移写失败须告警，不声称已保存。
 - **兼容与审计保留**：旧参数/旧台账迁移、task 与 attempt 报告副本继续保留；本轮不设置淘汰期，不删文件。
 - **续跑池只推荐**：容量/窗口不限制显式 resume，原权限、保留会话及 revive 预算仍生效；follow-up 的 `ackedAt` 只表示 transcript 可见，不表示模型已处理。
-- **模型优先级**：显式 `model` 参数 > `/pi-sigma` 覆盖（`~/.pi/agent/pi-sigma.json`，存盘即生效、不需 reload）>
-  档案 `model:` > 父会话。覆盖项没过 spawn 前校验时大声丢弃并回落到档案 pin；配置坏掉 = "无覆盖" + 一条告警。
+- **模型优先级（每轴独立）**：显式 `model` 参数 > 当前父会话临时值 > 持久默认 `settings.roles` >
+  父会话模型 / 模型默认值。**没有档案 pin 这一层**。仅新任务受此影响：不改已建任务的 retry/在跑的孩子；
+  `resume` 沿用原任务模型，除非显式 `model`。某层模型没过 spawn 前校验就大声丢弃并逐层回落；坏配置 =
+  "该层无值" + 一条加载告警。临时值属本父会话（reload/同 session resume 保留，新建/fork 不继承），
+  首条 user/assistant 消息前仅在内存、随首条消息 flush。
 - **tab 台账规则**：`mine`/`owned-live` 永不 prune；存在性只看全局 `tab list`（带 `--workspace` 的会把"本工作区没有"
   误当"herdr 没有"，从而删掉别人工作区活 tab 的登记）；抛错或空清单都算"未知"→ 一个 claim 都不删；
   teardown 只 closeTab 不 `/quit`（别截断 pi 的优雅退出）；**不注册任何进程信号 handler**；close 报 not-found 视为成功。
@@ -197,8 +203,13 @@ git show $D^:doc/pi-agent-constraints-hardening-report.md  # 硬约束固化报�
 
 ## 7. 待用户要求的验证
 
-本轮约定的实施项已落盘；**未执行 tests / typecheck / lint / 构建 / 真机 probes**，仅执行过已授权的角色 fallback 生成。以下都须用户明确要求后才运行，不把测试代码或静态阅读当成通过证据。
-既有 runner/报告 artifact 对首尾空白仍有规范化；本轮正文逐字保持用例限于内存/envelope，不宣称持久化恢复后的全链路字节一致。
+本轮（角色默认单源 + `/pi-sigma` 角色 tab + 会话临时覆盖）已实现并完成静态整合，相关测试代码已补写。
+**尚未执行本轮 tests / typecheck / lint / 构建 / 真机 probes**，也未跑真实 TUI / reload / session 恢复验收。
+角色页已按紧凑行数预算收敛；实际显示与交互仍待用户要求验收，不把静态阅读或测试代码当成通过证据。
+
+既有 runner/报告 artifact 对首尾空白仍有规范化；此前正文逐字保持用例限于内存/envelope，不宣称持久化恢复后的全链路字节一致。
+历史上曾有一轮已授权的 `npm test` 在修复旧 Pi 类型 symlink 后通过 typecheck 与 696 单测（0 fail 0 skip，约 93s）——
+那是**本轮角色改动之前的基线**，**不是**本次角色 TUI 改动的验证，不得当作本轮通过。
 
 | 待验证范围 | 验收重点 |
 |---|---|
@@ -206,8 +217,12 @@ git show $D^:doc/pi-agent-constraints-hardening-report.md  # 硬约束固化报�
 | 自动 retry / fallback 交接 | 半写入后不自动回滚、不编造归属；报告片段有界且标为未验证；权限/预算不变、follow-up 不跨 attempt 重放 |
 | 可选 `self_report` | 三角色均可用但可省略；当前 branch/attempt、user/ESC/后续工具及非法声明的新鲜性；unknown ≠ not_run；自报与 run status、独立验证分开；save/load 与三出口一致 |
 | 守卫诊断 | 区分实际敏感路径与静态模式拒绝；窄查询建议可用且回显有界；原文件/工具/symlink/scratch 边界不放松。`**/{AGENTS,CLAUDE}.md` 被拒不自行定为安全误报 |
-| 角色生成与旧 API 退役 | 生成表与 md 一致、未知工具仍拒绝、缺文件模型语义不变；spawn/awaitTerminal/harvest 保留取消、duplicate、retry/revive 语义 |
+| 角色生成与旧 API 退役 | 生成表与 md 一致、未知工具仍拒绝；缺文件仍丢 `tools`/instructions/`modelFallbacks`，但**不再丢角色默认模型**（单源在 `settings.roles`）；spawn/awaitTerminal/harvest 保留取消、duplicate、retry/revive 语义 |
 | 推荐与交互 | `/live` 只稳定前置权威等待者，不把 stalled 当 blocked；显式目标/单任务不变；池外仍可显式 resume；插话记录可见不冒充模型已处理 |
 | 异步交付回归 | ESC 后续跑、collect/push 竞态、父 reload 与报告恢复、旧参数/旧 ledger、task/attempt 审计副本保留 |
+| 角色默认单源与迁移 | `settings.roles` 是唯一持久模型源；旧 `model:` 一次性逐轴迁移（用户已有值优先，`roleDefaultsVersion=1`），清除后不复活；坏配置不自动覆盖、写失败有 warning；档案 `model:` 退役但 `tools`/正文/`modelFallbacks` 仍维护 |
+| 每轴优先级与降级 | 显式 model > 会话每轴 > 默认每轴 > 父模型/模型默认；无 profile pin 层；invalid 层派发时告警降级；只影响新任务，不改已建任务 retry/在跑孩子；resume 除非显式 model 否则沿用原模型 |
+| 会话临时覆盖生命周期 | 存于当前父 session custom entries，按 `ownerSessionId` 隔离；reload/同 session resume 保留、新建/fork 不继承、branch 导航不撤销；首条 user/assistant 前仅内存、随首条消息 flush，空会话退出无可恢复文件 |
+| 角色 tab 交互 | 选角色 → 选范围（当前会话/默认配置）→ 独立改 model/thinking；显示范围/生效/每轴来源；provider 与模型分开、可搜索、可清除临时值；默认被 session 遮盖有提示；非角色 tab 不变 |
 
 **本轮不做**：§2 的环境依赖问题、§3 暂缓功能、沙箱实现/安装/探测；也不增加自动角色路由、嵌套、模型竞赛、复杂调度、新 dashboard 或通用 stalled/blocked 框架。

@@ -1,16 +1,17 @@
 /**
- * Child model resolution — the single place that decides which model a child
- * session starts on.
+ * Child model selection helpers. `role-override.ts` composes the independent
+ * session/default model and thinking axes before callers pass a resolved pin
+ * here; Markdown profiles no longer configure the initial model.
  *
- * Precedence (highest first):
+ * Precedence at this boundary (highest first):
  *
  *   1. `requested` — an explicit `model` on the tool call. Forwarded **verbatim,
  *      unvalidated**, exactly as before this module existed. An override must
  *      always be able to name a model the parent registry does not list yet (a
  *      freshly added provider, a custom id, a `resume` carrying a session onto a
  *      working model), so gating it here would break the P1 revive contract.
- *   2. `pinned` — the role profile's `model:` frontmatter (`role-profile.ts`),
- *      i.e. "this role's default", optionally with `:<thinking>` appended.
+ *   2. `pinned` — the already-resolved session/default configuration pin,
+ *      optionally with `:<thinking>` appended.
  *      Its base model is validated against the parent's registry: existence
  *      **and** resolved auth both have to hold. A pin that cannot be honoured is
  *      dropped in favour of the parent model, loudly (see `notice`).
@@ -28,12 +29,13 @@
  * caller is expected to surface to the parent model, not swallow to stderr.
  */
 
+/** `"profile"` is a historical compatibility label for a resolved configuration pin, not a Markdown model setting. */
 export type ModelSource = "requested" | "profile" | "parent" | "none";
 
 export interface ChildModelInput {
   /** Explicit `model` argument from the tool call. */
   requested?: string;
-  /** Role profile `model:` pin, parsed as `provider/id` or `provider/id:<thinking>`. */
+  /** Resolved session/default configuration pin as `provider/id` or `provider/id:<thinking>`. */
   pinned?: string;
   /** Parent session model as `provider/id`. */
   parent?: string;
@@ -52,7 +54,7 @@ export interface ChildModelResolution {
   /** Which tier produced `model`. */
   source: ModelSource;
   /**
-   * Set only when a profile pin was dropped. Phrased for the parent model: it
+   * Set only when a configured role pin was dropped. Phrased for the parent model: it
    * explains what the child is actually running on and how to change it.
    */
   notice?: string;
@@ -155,15 +157,15 @@ export function vetModelReference(
 export function pinDroppedNotice(pinned: string, reason: string, parent: string | undefined): string {
   const fallback = parent ? ` the child inherits the parent model ${parent}` : " the child uses pi's own default";
   return (
-    `Pi Sigma role profile pins ${pinned}, but the pin was dropped: ${reason};`
-    + `${fallback}. Fix the "model:" line in runtime/agents/<role>.md, or pass \`model\` explicitly.`
+    `Pi Sigma configured role model is ${pinned}, but the pin was dropped: ${reason};`
+    + `${fallback}. Change the current-session override or persistent default via /pi-sigma, or pass \`model\` explicitly.`
   );
 }
 
 /**
  * Decide the child's model. Pure: the registry probe is injected.
  *
- * Thin wrapper over the no-declared-fallbacks case of `resolveModelPlan`
+ * Equivalent to the no-declared-fallbacks case of `resolveModelPlan`
  * (`runtime/model-chain.ts`): the two share `vetModelReference` and
  * `pinDroppedNotice`, so the tier-1 judgement and its notice wording exist in
  * exactly one place each.

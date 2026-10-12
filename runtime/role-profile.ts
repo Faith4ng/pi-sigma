@@ -10,7 +10,6 @@
  *   tools:
  *     - read
  *     - grep
- *   model: opencode-go/deepseek-v4-flash:high
  *   ---
  *
  *   You are Pi Sigma's <role> role.
@@ -18,13 +17,15 @@
  *   discipline clauses are NOT part of any profile — `CHILD_DISCIPLINE` in
  *   `child-prompt.ts` injects them from code after the body, every attempt)
  *
- * `model` is optional and declares the role's **default** child model. It is a
- * pin, not a guarantee: `model-default.ts` validates it against the parent
- * registry at every dispatch and falls back to the parent session model when it
- * cannot be honoured. An explicit `model` on the tool call always wins over it.
- * The value must be fully qualified (`provider/id[:thinking]`) because model
- * ids are not unique across providers here. The optional suffix is one of
- * `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.
+ * A profile declares the role's **tool boundary and wording** and, optionally,
+ * its `modelFallbacks:` chain. The role's default model is **no longer** a
+ * profile setting: it lives in `settings.roles` (the persisted default, seeded
+ * once from the old `model:` pins during migration) and is resolved per axis by
+ * `role-override.ts`. A `model:` line is still *parsed* for compatibility so a
+ * hand-edited file does not fail outright, but it is retired and never
+ * participates in resolution — `loadRoleProfileFrom` records it only so
+ * `profileFallbackNotice` can say it is being ignored. `modelFallbacks:` keeps
+ * its old meaning and validation.
  *
  * Failure policy (deliberate asymmetry):
  *  - file **missing** → fall back to the generated tables (`ROLE_TOOLS` /
@@ -57,9 +58,10 @@ export interface RoleProfile {
   /** Role instruction body; replaces the built-in `ROLE_INSTRUCTIONS` entry. */
   instructions: string;
   /**
-   * Optional default child model (`provider/id[:thinking]`) for this role.
-   * Absent on the built-in fallback profile: a missing file must reproduce the pre-H3
-   * behaviour exactly, which is "inherit the parent session model".
+   * Retired compatibility field: the old `model:` frontmatter line, parsed so a
+   * hand-edited file is not rejected as an unknown key. **Never consumed** by
+   * model resolution (the persisted default in `settings.roles` owns that);
+   * `profileFallbackNotice` reports that the line is being ignored.
    */
   model?: string;
   /**
@@ -135,11 +137,12 @@ export function parseRoleProfile(
     throw new Error(`${origin}: frontmatter for role "${role}" is never closed with a second "---" line`);
   }
 
-  // Three keys are supported: `tools` (required), `model` (optional) and
-  //   `modelFallbacks` (optional, invariants: `TODO.md` §4.2).
+  // Two keys are supported: `tools` (required) and `modelFallbacks` (optional,
+  //   invariants: `TODO.md` §4.2). A retired `model:` key is still accepted and
+  //   parsed, so a hand-edited file does not fail as an unknown key, but it no
+  //   longer feeds model resolution (that is `settings.roles` now).
   //   tools: read, grep            (inline, comma-separated)
   //   tools:                       (block list, one `- name` per line)
-  //   model: opencode-go/deepseek-v4-flash:high
   //   modelFallbacks: parent, opencode-go/deepseek-v4-flash
   const tools: string[] = [];
   const modelFallbacks: string[] = [];
@@ -161,13 +164,14 @@ export function parseRoleProfile(
       }
       const trimmed = value.trim();
       if (!trimmed) {
-        throw new Error(`${origin}: "model" for role "${role}" is empty (omit the key to inherit the parent session model)`);
+        throw new Error(`${origin}: retired "model" for role "${role}" is empty; remove the line and configure the default via /pi-sigma`);
       }
       if (!splitModelRef(trimmed)) {
         throw new Error(
-          `${origin}: "model" for role "${role}" must be a fully qualified "provider/model[:thinking]" reference (for example, "opencode-go/deepseek-v4-flash:high"), got ${JSON.stringify(trimmed)}`,
+          `${origin}: retired "model" for role "${role}" must be a fully qualified "provider/model[:thinking]" reference, got ${JSON.stringify(trimmed)}; move the default to /pi-sigma`,
         );
       }
+      // Retired: recorded only so the caller can report it as ignored.
       model = trimmed;
       index += 1;
       continue;
@@ -190,7 +194,7 @@ export function parseRoleProfile(
       continue;
     }
     if (key !== "tools") {
-      throw new Error(`${origin}: unknown frontmatter key "${key}" for role "${role}" (supported keys: tools, model, modelFallbacks)`);
+      throw new Error(`${origin}: unknown frontmatter key "${key}" for role "${role}" (supported keys: tools, modelFallbacks)`);
     }
     if (sawTools) {
       throw new Error(`${origin}: duplicate "tools" key for role "${role}"`);
@@ -226,7 +230,7 @@ export function parseRoleProfile(
     }
     if (modelFallbacks.length > MAX_MODEL_FALLBACKS) {
       throw new Error(
-        `${origin}: "modelFallbacks" list for role "${role}" has ${modelFallbacks.length} entries; at most ${MAX_MODEL_FALLBACKS} fallback tiers are supported (3 tiers total including "model:")`,
+        `${origin}: "modelFallbacks" list for role "${role}" has ${modelFallbacks.length} entries; at most ${MAX_MODEL_FALLBACKS} fallback tiers are supported (3 tiers total including the initial model)`,
       );
     }
     for (const entry of modelFallbacks) {
@@ -235,11 +239,8 @@ export function parseRoleProfile(
           `${origin}: "modelFallbacks" entry for role "${role}" must be "parent" or a fully qualified "provider/model[:thinking]" reference (for example, "opencode-go/deepseek-v4-flash:high"), got ${JSON.stringify(entry)}`,
         );
       }
-      if (model && entry === model) {
-        throw new Error(
-          `${origin}: "modelFallbacks" entry ${JSON.stringify(entry)} for role "${role}" is the same as the "model:" pin; a fallback tier equal to tier 1 is meaningless (remove the entry)`,
-        );
-      }
+      // A retired `model:` line no longer participates in resolution, so it can
+      // never collide with a fallback tier.
     }
   }
 
@@ -307,18 +308,23 @@ export function loadRoleProfile(role: SigmaRole): RoleProfile {
 }
 
 /**
- * Report a role profile that could not be read at all.
+ * Report a role profile that could not be read, or one that still carries the
+ * retired `model:` line.
  *
- * A missing file is a *configuration loss*, not a configuration choice: the
- * role's pinned model, tool allowlist, and instruction body all silently revert
- * to the built-in defaults. `resolveChildModel` cannot report this itself — from
- * its side, an absent pin is indistinguishable from a role that deliberately
- * declares no pin — so the caller must ask here. The one-time stderr note is not
- * enough: in a TUI pane that line is invisible to both the parent model and the
- * user, and the symptom is only "the child ran a bit oddly".
+ * Two independent degradations reach the parent model through this one channel:
  *
- * Returns `undefined` when the shipped profile was read (with or without a
- * `model:` line), so a role that legitimately declares no pin stays quiet.
+ *  - a missing file is a *configuration loss*: the role's tool allowlist,
+ *    instruction body and `modelFallbacks:` chain all silently revert to the
+ *    built-in defaults. The model is **not** part of that loss any more — it is
+ *    resolved per axis from `settings.roles`, so a missing profile no longer
+ *    drops the role's default model;
+ *  - a file that still declares `model:` is carrying a retired setting. The
+ *    line is parsed for compatibility but never participates in resolution, and
+ *    it would otherwise be ignored in silence, so it is reported by name.
+ *
+ * Returns `undefined` when the shipped profile was read and declares no retired
+ * `model:` line, so an ordinary role stays quiet. The `runsOn` parameter keeps
+ * its position so the existing call site needs no rewiring.
  */
 export function profileFallbackNotice(
   role: SigmaRole,
@@ -326,13 +332,25 @@ export function profileFallbackNotice(
   runsOn: string | undefined,
   dir: string = ROLE_PROFILE_DIR,
 ): string | undefined {
-  if (profile.source === "file") return undefined;
-  const path = join(dir, `${role}.md`);
-  return (
-    `Pi Sigma could not read the role profile ${path}, so this child did NOT get the role's pinned model, `
-    + `tool allowlist, or instructions from it: it runs on ${runsOn ?? "pi's own default"} and built-in `
-    + `defaults instead. A moved or re-linked runtime install is the usual cause (profiles are always read `
-    + `next to the loaded runtime module). Restore the file and /reload, or pass \`model\` and an explicit `
-    + `tool scope.`
-  );
+  if (profile.source !== "file") {
+    const path = join(dir, `${role}.md`);
+    return (
+      `Pi Sigma could not read the role profile ${path}, so this child did NOT get the role's tool allowlist, `
+      + `instructions, or modelFallbacks configuration from it: it uses the built-in tool scope and instructions`
+      + ` instead and runs on ${runsOn ?? "pi's own default"}. The role's default model is unaffected: it lives in`
+      + ` settings.roles and was not lost with the file. A moved or re-linked runtime install is the usual cause`
+      + ` (profiles are always read next to the loaded runtime module). Restore the file and /reload, or pass an`
+      + ` explicit tool scope.`
+    );
+  }
+  if (profile.model !== undefined) {
+    const path = join(dir, `${role}.md`);
+    return (
+      `Pi Sigma read a retired "model:" line (${profile.model}) from ${path}, but role models now live in the`
+      + ` persisted settings defaults. The line is ignored and does not participate in resolution; the child's`
+      + ` model resolves from explicit dispatch, session overrides, settings.roles, then the parent/model default.`
+      + ` Move this default to /pi-sigma and remove the "model:" line from ${role}.md.`
+    );
+  }
+  return undefined;
 }

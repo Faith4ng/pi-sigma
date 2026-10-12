@@ -6,11 +6,18 @@
  * `SelectList` navigation, an inline `Input` for free-form values, and a
  * filterable `SelectList` for model references.
  *
- * The panel is deliberately generic: it renders whatever `SIGMA_SETTING_FIELDS`
- * declares and writes through `withPath`, so adding a setting is a catalog
- * entry, not a new branch. Every mutation is funneled through `clampSettings`
- * before it is persisted, which is why the UI cannot save an out-of-range value
- * even if a control is wrong.
+ * Every non-role tab is deliberately generic: it renders whatever
+ * `SIGMA_SETTING_FIELDS` declares and writes through `withPath`, so adding a
+ * setting is a catalog entry, not a new branch. Every mutation is funneled
+ * through `clampSettings` before it is persisted, which is why the UI cannot
+ * save an out-of-range value even if a control is wrong.
+ *
+ * The Roles tab is the one deliberate exception: it is a layered view
+ * (role → scope → model/thinking) over a session temp tier and the persisted
+ * default tier, because six flat rows plus a profile pin read as one
+ * undifferentiated blob. It stays catalog-compatible — the six role rows remain
+ * in `SIGMA_SETTING_FIELDS` for the pure tests — but it does not render through
+ * the generic list.
  *
  * Every user-facing string is bilingual, and the panel's own language is itself
  * a setting (`language`, default `zh`) edited on its own tab — the same
@@ -23,15 +30,26 @@ import {
   matchesKey,
   SelectList,
   truncateToWidth,
+  visibleWidth,
   type Component,
+  type Focusable,
   type SelectItem,
   type SelectListTruncatePrimaryContext,
 } from "@earendil-works/pi-tui";
-import { THINKING_EFFORT_LEVELS, type ThinkingEffort } from "./model-default.ts";
+import {
+  THINKING_EFFORT_LEVELS,
+  splitModelRef,
+  splitThinkingSuffix,
+  type ThinkingEffort,
+} from "./model-default.ts";
+import { composeRolePin } from "./role-override.ts";
 import {
   DEFAULT_SETTINGS,
   clampSettings,
+  withRoleAxis,
   type PiSigmaSettings,
+  type RoleOverride,
+  type RoleOverrides,
   type SettingsLanguage,
 } from "./settings.ts";
 import { ROLES, type SigmaRole } from "./types.ts";
@@ -118,8 +136,8 @@ export const SIGMA_SETTING_FIELDS: readonly SigmaSettingField[] = [
       group: "roles",
       label: { zh: `${role} · 模型`, en: `${role} · model` },
       description: {
-        zh: "覆盖角色档案里的模型 pin；未设置时依次回退到档案 pin，再回退到父会话模型。",
-        en: "Override the role profile's model pin; the child falls back to the profile then the parent when unset.",
+        zh: "角色默认模型；未设置时沿用父会话模型。当前会话临时覆盖优先。",
+        en: "Default role model; unset inherits the parent model. Session overrides take precedence.",
       },
       control: { type: "model", role },
     },
@@ -128,8 +146,8 @@ export const SIGMA_SETTING_FIELDS: readonly SigmaSettingField[] = [
       group: "roles",
       label: { zh: `${role} · 思考档位`, en: `${role} · thinking` },
       description: {
-        zh: "思考档位覆盖；未设置时继承档案后缀，再继承模型默认值。",
-        en: "Thinking effort override; unset inherits the profile suffix, then the model default.",
+        zh: "角色默认思考档位；未设置时沿用模型默认值。当前会话临时覆盖优先。",
+        en: "Default thinking effort; unset uses the model default. Session overrides take precedence.",
       },
       control: {
         type: "enum",
@@ -389,6 +407,42 @@ export function groupLabel(group: GroupId, language: SettingsLanguage): string {
   return pick(GROUP_LABELS[group], language);
 }
 
+/**
+ * The Roles tab's own vocabulary. Kept separate from the generic catalog so
+ * the layered role view owns its wording (role → scope → model/thinking).
+ */
+interface RoleUiCopy {
+  role: string;
+  scope: string;
+  model: string;
+  thinking: string;
+  clearSession: string;
+  defaultTier: string;
+  sessionTier: string;
+  effectiveTier: string;
+  sourceLabel: string;
+  sourceSession: string;
+  sourceDefault: string;
+  sourceParent: string;
+  sourceModel: string;
+  sourceNone: string;
+  scopeSession: string;
+  scopeDefault: string;
+  scopeSessionHint: string;
+  scopeDefaultHint: string;
+  shadowWarning: string;
+  thinkingInert: string;
+  nothingToClear: string;
+  sessionSaveFailed: string;
+  modelDispatchNote: string;
+  inheritDefault: string;
+  inheritParent: string;
+  modelDefault: string;
+  clearHint: string;
+  clearNote: string;
+  clearNone: string;
+}
+
 /** Chrome strings, kept out of the field catalog. */
 interface UiCopy {
   title: string;
@@ -398,56 +452,116 @@ interface UiCopy {
   value: string;
   presets: string;
   pickerHint: string;
+  choiceHint: string;
   promptHint: string;
   inherit: string;
   none: string;
   piDefault: string;
-  effective: string;
-  profile: string;
   noMatch: string;
   clamped: (label: string, value: string) => string;
   rejected: (label: string, raw: string) => string;
   saveFailed: string;
+  role: RoleUiCopy;
 }
 
 const UI_COPY: Record<SettingsLanguage, UiCopy> = {
   zh: {
     title: "Pi Sigma 设置",
     config: (path) => `配置：${path}`,
-    hint: "←/→ 切换标签 · ↑/↓ 移动 · Enter 编辑 · Esc/q 关闭",
+    hint: "Tab/←/→ 切换标签 · ↑/↓ 移动 · Enter/Space 编辑 · Esc/q 关闭",
     filter: "筛选",
     value: "值",
     presets: "预设",
     pickerHint: "输入以筛选 · ↑/↓ 移动 · Enter 应用 · Esc 返回",
+    choiceHint: "↑/↓ 移动 · Enter/Space 应用 · Esc 返回",
     promptHint: "Enter 应用 · Esc 取消",
     inherit: "(继承)",
     none: "(无)",
     piDefault: "(pi 默认)",
-    effective: "生效",
-    profile: "档案",
     noMatch: "无匹配项",
     clamped: (label, value) => `${label}：已收敛到 ${value}`,
     rejected: (label, raw) => `${label}：「${raw}」不是可用的值`,
     saveFailed: "无法保存设置，保留原有取值。",
+    role: {
+      role: "角色",
+      scope: "编辑范围",
+      model: "模型",
+      thinking: "思考档位",
+      clearSession: "清除本角色临时覆盖",
+      defaultTier: "默认配置",
+      sessionTier: "临时覆盖",
+      effectiveTier: "最终生效",
+      sourceLabel: "来源",
+      sourceSession: "临时覆盖",
+      sourceDefault: "默认配置",
+      sourceParent: "父模型",
+      sourceModel: "模型默认",
+      sourceNone: "无",
+      scopeSession: "当前会话",
+      scopeDefault: "默认配置",
+      scopeSessionHint: "仅后续新任务；reload/恢复保留；新会话不继承。",
+      scopeDefaultHint: "默认配置用于后续新任务；本会话临时覆盖仍优先。",
+      shadowWarning: "临时覆盖优先；保存默认不保证当前生效。",
+      thinkingInert: "没有模型可挂载；思考档位暂不生效。",
+      nothingToClear: "当前角色没有临时覆盖。",
+      sessionSaveFailed: "会话临时覆盖未能确认保存；当前值可能已改变，已重新读取。全局配置未改动。",
+      modelDispatchNote: "派发仍校验模型/凭据；resume 保留原模型，除非显式指定。",
+      inheritDefault: "(沿用默认)",
+      inheritParent: "(父模型)",
+      modelDefault: "(模型默认)",
+      clearHint: "按 Enter 清除",
+      clearNote: "仅清除此角色临时覆盖；默认和其他角色不变。",
+      clearNone: "无",
+    },
   },
   en: {
     title: "Pi Sigma Settings",
     config: (path) => `Config: ${path}`,
-    hint: "←/→ tab · ↑/↓ move · Enter edit · Esc/q close",
+    hint: "Tab/←/→ tab · ↑/↓ move · Enter/Space edit · Esc/q close",
     filter: "Filter",
     value: "Value",
     presets: "Presets",
     pickerHint: "Type to filter · ↑/↓ move · Enter apply · Esc back",
+    choiceHint: "↑/↓ move · Enter/Space apply · Esc back",
     promptHint: "Enter apply · Esc cancel",
     inherit: "(inherit)",
     none: "(none)",
     piDefault: "(pi default)",
-    effective: "effective",
-    profile: "profile",
     noMatch: "no match",
     clamped: (label, value) => `${label}: clamped to ${value}`,
     rejected: (label, raw) => `${label}: \u201c${raw}\u201d is not a value I can use`,
     saveFailed: "Pi Sigma settings could not be saved; keeping the previous values.",
+    role: {
+      role: "Role",
+      scope: "Scope",
+      model: "Model",
+      thinking: "Thinking",
+      clearSession: "Clear this role's session overrides",
+      defaultTier: "Default",
+      sessionTier: "Session override",
+      effectiveTier: "Effective",
+      sourceLabel: "source",
+      sourceSession: "session",
+      sourceDefault: "default",
+      sourceParent: "parent",
+      sourceModel: "model default",
+      sourceNone: "none",
+      scopeSession: "Current session",
+      scopeDefault: "Default config",
+      scopeSessionHint: "New tasks only; survives reload/resume; not inherited by new sessions.",
+      scopeDefaultHint: "New-task defaults; session overrides still take precedence.",
+      shadowWarning: "Session overrides win; saving defaults may not change effective values.",
+      thinkingInert: "No model: configured thinking is inert.",
+      nothingToClear: "This role has no session override.",
+      sessionSaveFailed: "Session overrides could not be confirmed saved; live values may have changed and were re-read. Global config was not changed.",
+      modelDispatchNote: "Dispatch vets model/auth; resume keeps its model unless explicitly changed.",
+      inheritDefault: "(inherit default)",
+      inheritParent: "(parent model)",
+      modelDefault: "(model default)",
+      clearHint: "press Enter to clear",
+      clearNote: "Clear only this role's session overrides; defaults and other roles stay.",
+      clearNone: "none",
+    },
   },
 };
 
@@ -574,7 +688,19 @@ export interface SigmaUiCallbacks {
   theme: Theme;
   configPath: string;
   modelCandidates(): readonly string[];
-  roleProfilePin(role: SigmaRole): string | undefined;
+  /**
+   * Session-scoped role overrides — the *temporary* tier. Read on every render
+   * and after every write, including failure: appendEntry can change live
+   * memory before persistence fails, so failure does not imply rollback.
+   */
+  getSessionRoles(): RoleOverrides;
+  /**
+   * Persist the session-scoped overrides; `false` means persistence failed,
+   * not necessarily that live state is unchanged. Never announce success.
+   */
+  commitSessionRoles(roles: RoleOverrides): boolean;
+  /** The parent session model as `provider/id`; the "parent" source for a child. */
+  parentModel(): string | undefined;
   requestRender(): void;
   close(): void;
 }
@@ -616,15 +742,22 @@ function listLayout(theme: Theme) {
 interface Prompt {
   field: SigmaSettingField;
   input: Input;
-  picker: SelectList | undefined;
+}
+
+type RoleScope = "session" | "default";
+type RoleField = "role" | "scope" | "model" | "thinking" | "clear";
+interface RolePicker {
+  field: Exclude<RoleField, "clear">;
+  list: SelectList;
+  input?: Input;
 }
 
 /** Below this width the value moves onto the label, like the open-tui panel. */
 const COMPACT_WIDTH = 64;
 
 /**
- * Visible rows in a settings tab. Fixed, so the panel does not change height as
- * you move between tabs — a jumpy frame is needless work for the eye. A tab with
+ * Visible rows in a generic settings tab. Fixed, so the non-role tabs do not
+ * change height as you move between them. The role summary is separate. A tab with
  * fewer fields pads with blanks; a longer one scrolls, and the position is
  * reported on the hint line rather than in an extra row `SelectList` would
  * otherwise append (that extra row is what made the height vary).
@@ -640,12 +773,23 @@ const VISIBLE_ROWS = 5;
  * Left/right moves the *axis*, up/down moves within a tab — there is no
  * separate group screen.
  */
-export class SigmaSettingsUi implements Component {
+export class SigmaSettingsUi implements Component, Focusable {
   private settings: PiSigmaSettings;
   private tab = 0;
   private prompt: Prompt | undefined;
   private list: SelectList;
   private compact = false;
+  private role: SigmaRole = ROLES[0]!;
+  private scope: RoleScope = "session";
+  private rolePicker: RolePicker | undefined;
+  private hasFocus = false;
+
+  get focused(): boolean { return this.hasFocus; }
+  set focused(value: boolean) {
+    this.hasFocus = value;
+    if (this.prompt) this.prompt.input.focused = value;
+    if (this.rolePicker?.input) this.rolePicker.input.focused = value;
+  }
   /** Selection memory per tab, so switching tabs and back restores the row. */
   private readonly cursor = new Map<string, number>();
   private readonly callbacks: SigmaUiCallbacks;
@@ -659,7 +803,8 @@ export class SigmaSettingsUi implements Component {
   invalidate(): void {
     this.list.invalidate();
     this.prompt?.input.invalidate();
-    this.prompt?.picker?.invalidate();
+    this.rolePicker?.input?.invalidate();
+    this.rolePicker?.list.invalidate();
   }
 
   private get language(): SettingsLanguage {
@@ -671,6 +816,12 @@ export class SigmaSettingsUi implements Component {
   }
 
   handleInput(data: string): void {
+    if (this.rolePicker) {
+      this.handleRolePickerInput(data);
+      this.invalidate();
+      this.callbacks.requestRender();
+      return;
+    }
     if (this.prompt) {
       this.handlePromptInput(data);
       this.invalidate();
@@ -706,8 +857,13 @@ export class SigmaSettingsUi implements Component {
   }
 
   render(width: number): string[] {
+    width = Math.max(0, Math.floor(width));
+    if (width === 0) return [""];
     const compact = width <= COMPACT_WIDTH;
-    if (compact !== this.compact) this.compact = compact;
+    if (compact !== this.compact || this.activeGroup === "roles") {
+      this.compact = compact;
+      this.list = this.buildList();
+    }
     const theme = this.callbacks.theme;
     const border = (text: string) => theme.fg("border", text);
     const accent = (text: string) => theme.bold(theme.fg("accent", text));
@@ -719,21 +875,30 @@ export class SigmaSettingsUi implements Component {
       muted(copy.config(this.callbacks.configPath)),
       "",
     ];
-    if (this.prompt) {
+    if (this.rolePicker) {
+      const picker = this.rolePicker;
+      lines.push(accent(`${this.role} · ${this.scopeLabel()} · ${this.roleFieldLabel(picker.field)}`));
+      if (picker.input) {
+        lines.push(`${copy.filter}: ${picker.input.render(Math.max(1, width - visibleWidth(copy.filter) - 2))[0] ?? ""}`);
+      }
+      lines.push(...picker.list.render(width));
+      if (picker.field === "model") {
+        const selected = picker.list.getSelectedItem();
+        if (selected?.value) {
+          const parts = this.modelParts(selected.value);
+          lines.push(`${copy.role.model}: ${parts.model}`, `provider: ${parts.provider}`);
+        }
+      }
+      lines.push("", muted(picker.input ? copy.pickerHint : copy.choiceHint));
+    } else if (this.prompt) {
       const field = this.prompt.field;
       lines.push(accent(`${pick(field.label, this.language)} · ${formatFieldValue(field, this.settings, this.language)}`));
       lines.push(muted(pick(field.description, this.language)));
       lines.push("");
-      if (this.prompt.picker) {
-        lines.push(`${copy.filter}: ${this.prompt.input.render(Math.max(1, width - copy.filter.length - 3))[0] ?? ""}`);
-        lines.push(...this.prompt.picker.render(width));
-        lines.push("", muted(copy.pickerHint));
-      } else {
-        lines.push(`${copy.value}: ${this.prompt.input.render(Math.max(1, width - copy.value.length - 3))[0] ?? ""}`);
-        const presets = this.prompt.field.control.type === "number" ? this.prompt.field.control.presets : undefined;
-        if (presets?.length) lines.push(muted(`${copy.presets}: ${presets.join(" · ")}`));
-        lines.push("", muted(copy.promptHint));
-      }
+      lines.push(`${copy.value}: ${this.prompt.input.render(Math.max(1, width - visibleWidth(copy.value) - 2))[0] ?? ""}`);
+      const presets = this.prompt.field.control.type === "number" ? this.prompt.field.control.presets : undefined;
+      if (presets?.length) lines.push(muted(`${copy.presets}: ${presets.join(" · ")}`));
+      lines.push("", muted(copy.promptHint));
     } else {
       // Fixed height. SelectList scrolls the window to keep the selected row
       // visible, so its output must not be sliced — doing that showed the wrong
@@ -744,7 +909,15 @@ export class SigmaSettingsUi implements Component {
       const rows = rendered.length > VISIBLE_ROWS ? rendered.slice(0, VISIBLE_ROWS) : rendered.slice();
       while (rows.length < VISIBLE_ROWS) rows.push("");
       lines.push(...rows);
-      lines.push("", muted(this.hintWithPosition(copy.hint)));
+      if (this.activeGroup === "roles") lines.push("", ...this.roleSummary(width));
+      if (this.activeGroup === "roles" && width < COMPACT_WIDTH) {
+        // Keep all advertised keys visible at 40 columns, without wrapping
+        // the summary or changing any navigation behavior.
+        lines.push("", ...[
+          this.language === "zh" ? "Tab/←/→ 标签 · ↑/↓ 字段" : "Tab/←/→ tabs · ↑/↓ fields",
+          this.language === "zh" ? "Enter/Space 编辑 · Esc/q 关闭" : "Enter/Space edit · Esc/q close",
+        ].map(muted));
+      } else lines.push("", muted(this.hintWithPosition(copy.hint)));
     }
     lines.push(border("─".repeat(Math.max(1, width))));
     return lines.map((line) => truncateToWidth(line, width));
@@ -755,7 +928,7 @@ export class SigmaSettingsUi implements Component {
    * row budget. Reported here instead of inside the list so it costs no height.
    */
   private hintWithPosition(hint: string): string {
-    const total = fieldsForGroup(this.activeGroup).length;
+    const total = this.activeGroup === "roles" ? VISIBLE_ROWS : fieldsForGroup(this.activeGroup).length;
     if (total <= VISIBLE_ROWS) return hint;
     const position = Math.min(this.cursor.get(this.activeGroup) ?? 0, total - 1) + 1;
     return `${hint} · (${position}/${total})`;
@@ -778,13 +951,13 @@ export class SigmaSettingsUi implements Component {
 
   private buildList(): SelectList {
     const group = this.activeGroup;
-    const items: SelectItem[] = fieldsForGroup(group).map((field) => ({
+    const items: SelectItem[] = group === "roles" ? this.roleItems() : fieldsForGroup(group).map((field) => ({
       value: field.key,
       // Compact width loses the description column, so the value moves up.
       label: this.compact
         ? `${pick(field.label, this.language)}: ${formatFieldValue(field, this.settings, this.language)}`
         : pick(field.label, this.language),
-      description: this.compact ? undefined : this.formatRight(field),
+      description: this.compact ? undefined : formatFieldValue(field, this.settings, this.language),
     }));
     // Sized to the fixed row budget so SelectList's own windowing keeps the
     // selected row visible. When a tab overflows it appends one `(n/m)` row,
@@ -801,20 +974,6 @@ export class SigmaSettingsUi implements Component {
     return list;
   }
 
-  /**
-   * Right column. Non-model fields show their value; role models show the
-   * resolved chain instead, because the value is already the label's subject
-   * and repeating it would push the useful part off the line.
-   */
-  private formatRight(field: SigmaSettingField): string {
-    const copy = this.copy;
-    if (field.control.type !== "model") return formatFieldValue(field, this.settings, this.language);
-    const pin = this.callbacks.roleProfilePin(field.control.role);
-    const override = readPath(this.settings, field.key);
-    const effective = typeof override === "string" ? override : pin;
-    return `${copy.effective}: ${effective ?? copy.piDefault} · ${copy.profile}: ${pin ?? copy.none}`;
-  }
-
   /** Cycle tabs; `offset` is ±1 from left/right or Tab/Shift+Tab. */
   private switchTab(offset: number): void {
     this.tab = (this.tab + offset + SIGMA_GROUPS.length) % SIGMA_GROUPS.length;
@@ -822,6 +981,10 @@ export class SigmaSettingsUi implements Component {
   }
 
   private editSelected(key: string): void {
+    if (this.activeGroup === "roles") {
+      this.editRole(key as RoleField);
+      return;
+    }
     const field = fieldsForGroup(this.activeGroup).find((candidate) => candidate.key === key);
     if (field) this.edit(field);
   }
@@ -834,81 +997,214 @@ export class SigmaSettingsUi implements Component {
         : nextEnumValue(control.options, readPath(this.settings, field.key)));
       return;
     }
-    if (control.type === "model") {
-      const input = new Input({ placeholder: this.copy.filter });
-      input.focused = true;
-      this.prompt = { field, input, picker: this.buildModelPicker(field, input, "") };
-      return;
-    }
     const input = new Input({ placeholder: control.type === "text" ? (control.placeholder ?? "") : "" });
-    input.focused = true;
+    input.focused = this.focused;
     const current = readPath(this.settings, field.key);
     // Type the current value rather than setValue(): Input.setValue leaves the
     // cursor at column 0, so the first keystroke would prepend ("7" onto "3" = "73").
     if (current !== undefined) for (const char of String(current)) input.handleInput(char);
-    this.prompt = { field, input, picker: undefined };
+    this.prompt = { field, input };
   }
 
-  /**
-   * Model rows, filtered case-insensitively on any substring of the row.
-   *
-   * SelectList's own `setFilter` only matches a label *prefix* case-sensitively,
-   * so `sol` would never find `openai-codex/gpt-5.6-sol` — the model half of a
-   * `provider/model` id is exactly what a user remembers. Filtering the item
-   * list here instead keeps the picker useful.
-   */
-  private modelItems(role: SigmaRole, filter: string): SelectItem[] {
-    const pin = this.callbacks.roleProfilePin(role);
-    const rows: SelectItem[] = [
-      { value: INHERIT, label: this.copy.inherit, description: pin ? `${this.copy.profile}: ${pin}` : this.copy.piDefault },
-      ...this.callbacks.modelCandidates().map((model) => ({ value: model, label: model })),
+  private scopeLabel(): string {
+    return this.scope === "session" ? this.copy.role.scopeSession : this.copy.role.scopeDefault;
+  }
+
+  private roleFieldLabel(field: RoleField): string {
+    return field === "clear" ? this.copy.role.clearSession : this.copy.role[field];
+  }
+
+  private inheritLabel(axis: "model" | "thinking", scope = this.scope): string {
+    const copy = this.copy.role;
+    return scope === "session" ? copy.inheritDefault : axis === "model" ? copy.inheritParent : copy.modelDefault;
+  }
+
+  private editingOverride(): RoleOverride | undefined {
+    return this.scope === "session" ? this.callbacks.getSessionRoles()[this.role] : this.settings.roles[this.role];
+  }
+
+  private modelParts(ref: string | undefined): { model: string; provider: string } {
+    const base = ref ? splitThinkingSuffix(ref).base : undefined;
+    const split = splitModelRef(base);
+    return { model: split?.modelId ?? base ?? this.copy.none, provider: split?.provider ?? this.copy.none };
+  }
+
+  private roleItems(): SelectItem[] {
+    const value = this.editingOverride();
+    const session = this.callbacks.getSessionRoles()[this.role];
+    const entries: [RoleField, string][] = [
+      ["role", this.role],
+      ["scope", this.scopeLabel()],
+      ["model", value?.model ? this.modelParts(value.model).model : this.inheritLabel("model")],
+      ["thinking", value?.thinking ?? this.inheritLabel("thinking")],
+      ["clear", session?.model !== undefined || session?.thinking !== undefined ? this.copy.role.clearHint : this.copy.role.clearNone],
     ];
-    const needle = filter.trim().toLowerCase();
-    if (!needle) return rows;
-    return rows.filter((row) => `${row.label} ${row.description ?? ""}`.toLowerCase().includes(needle));
+    // Values stay with their field even when SelectList hides descriptions.
+    return entries.map(([field, value]) => ({ value: field, label: `${this.roleFieldLabel(field)}: ${value}` }));
   }
 
-  private buildModelPicker(field: SigmaSettingField, input: Input, filter: string): SelectList {
-    const control = field.control;
-    const role = control.type === "model" ? control.role : "explorer";
-    const items = this.modelItems(role, filter);
-    const picker = new SelectList(items, 12, listTheme(this.callbacks.theme, this.copy), listLayout(this.callbacks.theme));
-    // Only the unfiltered list can honour the stored value; a filtered one starts at the top.
-    if (!filter.trim()) {
-      const index = items.findIndex((item) => item.value === readPath(this.settings, field.key));
-      if (index >= 0) picker.setSelectedIndex(index);
+  private roleSummary(width: number): string[] {
+    const copy = this.copy.role;
+    const theme = this.callbacks.theme;
+    const defaults = this.settings.roles[this.role];
+    const session = this.callbacks.getSessionRoles()[this.role];
+    const composed = composeRolePin(defaults, session, this.callbacks.parentModel());
+    const effective = composed.pin ? splitThinkingSuffix(composed.pin) : undefined;
+    const lines: string[] = [];
+    const tier = (label: string, model: string | undefined, thinking: string, unset: string) => {
+      const parts = this.modelParts(model);
+      lines.push(`${theme.fg("accent", label)}: ${model ? parts.model : unset}`);
+      const thinkingText = ` · ${copy.thinking}: ${thinking}`;
+      const providerText = `  provider: ${model ? parts.provider : "—"}`;
+      // Reserve the thinking axis before clipping a long provider. Model ids
+      // remain on their own line; the model picker retains its full detail view.
+      lines.push(truncateToWidth(providerText, Math.max(0, width - visibleWidth(thinkingText))) + thinkingText);
+    };
+    tier(copy.defaultTier, defaults?.model, defaults?.thinking ?? copy.modelDefault, copy.inheritParent);
+    tier(copy.sessionTier, session?.model, session?.thinking ?? copy.inheritDefault, copy.inheritDefault);
+    tier(copy.effectiveTier, effective?.base,
+      effective?.thinking ?? session?.thinking ?? defaults?.thinking ?? copy.modelDefault, this.copy.piDefault);
+    const sources = {
+      session: copy.sourceSession, default: copy.sourceDefault, parent: copy.sourceParent,
+      model: copy.sourceModel, none: copy.sourceNone,
+    };
+    lines.push(`${copy.sourceLabel}: ${copy.model} ← ${sources[composed.modelSource]} · ${copy.thinking} ← ${sources[composed.thinkingSource]}`);
+    if (session?.model !== undefined || session?.thinking !== undefined) {
+      lines.push(theme.fg("warning", copy.shadowWarning));
     }
-    return picker;
+    if (composed.thinkingInert) lines.push(theme.fg("warning", copy.thinkingInert));
+    // One contextual hint, not every lifecycle/dispatch paragraph on each frame.
+    // With both warnings the entire main role panel is 23 lines at 80 columns.
+    const field = this.cursor.get("roles") ?? 0;
+    const note = field === 2 ? copy.modelDispatchNote
+      : field === 3 ? `${copy.thinking}: ${this.copy.inherit} → ${this.inheritLabel("thinking")}`
+      : field === 4 ? copy.clearNote
+      : this.scope === "session" ? copy.scopeSessionHint : copy.scopeDefaultHint;
+    lines.push(theme.fg("dim", note));
+    return lines.map((line) => truncateToWidth(line, width));
+  }
+
+  private editRole(field: RoleField): void {
+    if (field === "clear") {
+      const roles = this.callbacks.getSessionRoles();
+      if (!roles[this.role]) {
+        this.callbacks.notify?.(this.copy.role.nothingToClear, "info");
+        return;
+      }
+      const next = { ...roles };
+      delete next[this.role];
+      this.saveSessionRoles(next);
+      return;
+    }
+    const input = field === "model" ? new Input({ placeholder: this.copy.filter }) : undefined;
+    if (input) input.focused = this.focused;
+    this.rolePicker = { field, input, list: this.buildRolePicker(field, "") };
+  }
+
+  private buildRolePicker(field: Exclude<RoleField, "clear">, filter: string): SelectList {
+    let items: SelectItem[];
+    let current: string | undefined;
+    if (field === "role") {
+      items = ROLES.map((role) => ({ value: role, label: role }));
+      current = this.role;
+    } else if (field === "scope") {
+      items = [
+        { value: "session", label: this.copy.role.scopeSession },
+        { value: "default", label: this.copy.role.scopeDefault },
+      ];
+      current = this.scope;
+    } else if (field === "thinking") {
+      items = [
+        { value: INHERIT, label: this.inheritLabel("thinking") },
+        ...THINKING_EFFORT_LEVELS.map((value) => ({ value, label: value })),
+      ];
+      current = this.editingOverride()?.thinking ?? INHERIT;
+    } else {
+      current = this.editingOverride()?.model ?? INHERIT;
+      const candidates = [...new Set([...(current ? [current] : []), ...this.callbacks.modelCandidates()])];
+      items = [
+        { value: INHERIT, label: this.inheritLabel("model") },
+        ...candidates.map((value) => {
+          const parts = this.modelParts(value);
+          // Distinct columns; the selected-item detail also shows the provider
+          // at widths where SelectList hides its description column.
+          return { value, label: parts.model, description: `provider: ${parts.provider}` };
+        }),
+      ];
+      // SelectList.setFilter is prefix-only; match either half case-insensitively.
+      const needle = filter.trim().toLowerCase();
+      if (needle) items = items.filter((item) => `${item.value} ${item.label}`.toLowerCase().includes(needle));
+    }
+    const list = new SelectList(items, 10, listTheme(this.callbacks.theme, this.copy), listLayout(this.callbacks.theme));
+    if (!filter.trim()) {
+      const index = items.findIndex((item) => item.value === current);
+      if (index >= 0) list.setSelectedIndex(index);
+    }
+    return list;
+  }
+
+  private handleRolePickerInput(data: string): void {
+    const picker = this.rolePicker!;
+    if (matchesKey(data, "escape")) {
+      if (picker.input) picker.input.focused = false;
+      this.rolePicker = undefined;
+      return;
+    }
+    if (matchesKey(data, "enter") || data === "\r" || (!picker.input && (matchesKey(data, "space") || data === " "))) {
+      const selected = picker.list.getSelectedItem();
+      if (!selected) return; // No match must never save or choose an old row.
+      if (picker.field === "role") this.role = selected.value as SigmaRole;
+      else if (picker.field === "scope") this.scope = selected.value as RoleScope;
+      else this.commitRoleAxis(picker.field, selected.value);
+      if (picker.input) picker.input.focused = false;
+      this.rolePicker = undefined;
+      this.list = this.buildList();
+      return;
+    }
+    if (!picker.input || matchesKey(data, "up") || matchesKey(data, "down")) {
+      picker.list.handleInput(data);
+      return;
+    }
+    const previous = picker.input.getValue();
+    picker.input.handleInput(data);
+    if (previous !== picker.input.getValue()) picker.list = this.buildRolePicker(picker.field, picker.input.getValue());
+  }
+
+  private commitRoleAxis(axis: "model" | "thinking", raw: string): void {
+    // Use the same immutable axis writer for both tiers; only the persistence
+    // callback changes. Session edits must not call getSettings/global commit.
+    const roles = this.scope === "session" ? this.callbacks.getSessionRoles() : this.settings.roles;
+    const base = { ...this.settings, roles };
+    const next = axis === "model"
+      ? withRoleAxis(base, this.role, axis, raw || undefined)
+      : withRoleAxis(base, this.role, axis, raw ? raw as ThinkingEffort : undefined);
+    if (this.scope === "session") this.saveSessionRoles(next.roles);
+    else {
+      const ok = this.callbacks.commit(next, `roles.${this.role}.${axis}`);
+      this.settings = ok ? next : this.callbacks.getSettings();
+      if (!ok) this.callbacks.notify?.(this.copy.saveFailed, "warning");
+    }
+  }
+
+  private saveSessionRoles(roles: RoleOverrides): void {
+    const ok = this.callbacks.commitSessionRoles(roles);
+    // Rebuild from live state even on false: appendEntry can mutate memory
+    // before a disk error. There is deliberately no success toast here.
+    this.list = this.buildList();
+    if (!ok) this.callbacks.notify?.(this.copy.role.sessionSaveFailed, "warning");
   }
 
   private handlePromptInput(data: string): void {
     const prompt = this.prompt;
     if (!prompt) return;
     if (matchesKey(data, "escape")) {
+      prompt.input.focused = false;
       this.prompt = undefined;
       return;
     }
-    // While the model filter is open every printable key belongs to it, or a
-    // model id containing "q" could never be filtered.
-    const commitKey = matchesKey(data, "enter") || data === "\r";
-    if (prompt.picker) {
-      if (commitKey) {
-        const selected = prompt.picker.getSelectedItem();
-        if (selected) this.commitField(prompt.field, selected.value);
-        this.prompt = undefined;
-        return;
-      }
-      if (matchesKey(data, "up") || matchesKey(data, "down")) {
-        prompt.picker.handleInput?.(data);
-        return;
-      }
-      prompt.input.handleInput(data);
-      // Rebuild rather than setFilter: see modelItems for why.
-      prompt.picker = this.buildModelPicker(prompt.field, prompt.input, prompt.input.getValue());
-      return;
-    }
-    if (commitKey) {
+    if (matchesKey(data, "enter") || data === "\r") {
       this.commitField(prompt.field, prompt.input.getValue());
+      prompt.input.focused = false;
       this.prompt = undefined;
       return;
     }

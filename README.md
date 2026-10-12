@@ -56,7 +56,7 @@ npm test                    # typecheck + 全部单测，不调模型
 | `/tasks` | Job Board：活跃/排队/未对账、follow-up、revive 次数、续跑推荐 | |
 | `/live` | 把 herdr 焦点切到孩子的真实 tab；tab 已回收则按 session 重开只读 `↺` tab；都不适用才回落只读 overlay | 多任务 chooser 稳定前置等待真人的 `⏸` 孩子，不隐藏其他任务；`↑/↓` 选、Enter/1-9 跳 tab、`t` 看 transcript、`r` 刷新、Esc 关 |
 | `/board` | 会话 board（本扩展的 session picker）：父子森林 + 搜索 + 折叠 + 改名 + 删组；`/resume` 也走它，但 pin 是 `/board` 专有 | 键位见下表 |
-| `/pi-sigma` | 按角色交互设置孩子的模型与 thinking effort | 写入 `~/.pi/agent/pi-sigma.json`；绝不改 `runtime/agents/*.md` |
+| `/pi-sigma` | 角色 tab：选角色 → 选编辑范围（当前会话 / 默认配置）→ 独立编辑 model / thinking | 「默认配置」写入 `~/.pi/agent/pi-sigma.json` 的 `roles`（唯一持久源）；「当前会话」写入本父会话的 pi session entry；两者都不改 `runtime/agents/*.md`。非角色 tab 仍是通用设置 |
 
 原生 `/session`（pi builtin，打印 tokens / 费用统计）**不再被接管**：pi 先分发 builtin 命令、再看扩展命令，
 扩展抢不到这个名字（早先的 `/session` 劫持只能靠改 `InteractiveMode.prototype` 做到，代价是丢掉 pi 唯一的
@@ -97,7 +97,7 @@ npm test                    # typecheck + 全部单测，不调模型
   而 `Ctrl+D` 后的确认态只认 `Enter` / `Esc`，其他键一律不响应。
 - 面板底栏那两行提示是这套键位的**运行时镜像**（`render()` 里的 muted 行），两边不一致时以实现为准。
 
-`resume` 有上限（3 次），且**沿用原任务的权限根**：resume **不需要传 `workspaceRoot`**（传了会被忽略，返回文案会明说），也不弹授权框、不重新解析 workspace——它继续用被保留任务的 workspace 与原权限根。`model` 可覆盖，用于"原 provider 挂了/配额耗尽"时换模型继续。
+`resume` 有上限（3 次），且**沿用原任务的权限根**：resume **不需要传 `workspaceRoot`**（传了会被忽略，返回文案会明说），也不弹授权框、不重新解析 workspace——它继续用被保留任务的 workspace 与原权限根。resume **默认沿用任务创建时的模型**（不重新应用角色默认/会话临时值），只有显式传 `model` 才换，用于"原 provider 挂了/配额耗尽"时换模型继续。
 
 `RESUME RECOMMENDED` 只是推荐：`reuseSessionsPerRole` / `reuseWindowMinutes` 控制推荐数量与新近窗口；0 可隐藏推荐，
 不禁止对池外或较旧会话显式 `resume`。原有权限、保留会话与 revive 预算要求仍适用。
@@ -112,7 +112,7 @@ npm test                    # typecheck + 全部单测，不调模型
 
 角色档案在 [`runtime/agents/`](./runtime/agents/)（`explorer.md` / `librarian.md` / `fixer.md`），
 frontmatter 的 `tools` 是**唯一真相源**——它同时决定 `--tools` 和 `PI_SIGMA_ALLOWED_TOOLS`，两处同源由测试钉住。
-档案正文与 `tools` 也是**唯一人工维护源**：缺文件时的 fallback 表由
+档案正文与 `tools` 仍是**唯一人工维护源**；`modelFallbacks:` 也继续在档案中声明，但不纳入生成表。缺文件时的工具/正文 fallback 表由
 `npm run generate:roles`（`scripts/generate-role-fallbacks.ts`）生成到 `runtime/generated/role-fallbacks.ts`，
 `npm test` / `npm run typecheck` 会自动先跑这一步；改完档案记得重新生成。
 
@@ -124,7 +124,7 @@ frontmatter 的 `tools` 是**唯一真相源**——它同时决定 `--tools` �
 
 `self_report` 只返回两项声明，不读写文件、不执行命令、不联网、不终结任务。只有角色工具表显式列出时才激活；
 调用可选，不能违反 Task 的禁工具要求，也不要求给 JSON/纯数字等正文加标题或尾注。
-缺档案时的生成 fallback 不含模型 pin，仍继承父模型；档案存在但损坏则拒绝，不静默降级。
+缺档案时的生成 fallback 不含模型 pin；档案存在但损坏则拒绝，不静默降级。迁移后**缺 profile 不再丢角色默认模型**（模型单源在 `settings.roles`），但仍拿不到档案的 `tools`/instructions（改用内建）与 `modelFallbacks`。
 
 档案里出现未知工具名会**拒绝派发**，不会静默放宽边界。工具名集合是**代码白名单**
 （`KNOWN_CHILD_TOOLS`，`runtime/role-profile.ts`）——**profile 加不了 `bash`**，也不靠生成的 fallback 表自扩权，
@@ -160,59 +160,67 @@ socket，而沙箱 HOME 会让它去 `<scratch>/run-home/.config/herdr/herdr.soc
 孩子的 herdr 能力仍由 argv 白名单决定（只读 verb；`herdr tab close` 已从孩子白名单里移除：裸 CLI 关 tab 会绕过
 `runtime/herdr.ts` 的 claim 围栏，而孩子本来也不拥有 teardown）。
 
-#### 孩子的默认模型：`model:` 钉住
+#### 孩子的默认模型：持久默认在 `settings.roles`
 
-frontmatter 还可以写一个可选的 `model:`，表示**这个角色的默认模型**（当前 `explorer`/`librarian` 钉在
-`opencode-go/glm-5.3-flash:max`，`fixer` 钉在 `openai-codex/gpt-5.6-sol:high`——只读任务用轻模型、改代码用强模型）。派发时的优先级：
+角色的**默认配置**（`roles.<role>.model` / `.thinking`）持久保存在 `<agentDir>/pi-sigma.json`，
+用 `/pi-sigma` 的角色 tab 编辑：选角色 → 选「默认配置」范围 → 分别编辑 model 与 thinking。
+`runtime/agents/*.md` 里的 `model:` 行**已退役**：为兼容手改档案保留语法解析，但**不参与模型选择**，
+只在派发结果里报一条「该行已被忽略」的提示。显式 `model`（含可选 thinking 后缀）整体优先；未显式指定时，角色的 **model 与 thinking 两条轴独立解析**：
 
+```text
+显式 model 参数  >  当前父会话临时值（每轴）  >  默认配置 settings.roles（每轴）  >  父会话模型 / 模型默认值
 ```
-显式 model 参数  >  /pi-sigma override  >  角色档案 model:  >  继承父会话模型
-```
 
-与 `model` 参数不同，档案里的 pin **会在派发前查表校验**（`runtime/model-default.ts`）：模型不存在
-或凭据没解析成功，就回退到父会话模型，并在派发结果里**明说回退了**——不静默降级。
-之所以必须事前查：`pi` 拿到不认识的模型 id 只在首个请求上 401，**进程退出码仍是 0**，事后无从判定。
+- 只影响**新任务**：不改已建任务的 retry，也不改正在运行的孩子。
+- `resume` **沿用任务创建时的模型**，除非显式传 `model`；临时值与默认配置都不会在 resume 时重新应用。
+- 配置的模型在派发前查表校验：不可用就大声丢弃该层并逐层回落（会话值坏 → 默认值，再 → 父会话模型），
+  在派发结果里说明原因与实际落点。**没有档案 pin 这一层**。坏掉/非法的配置在加载时收敛或忽略并给一条告警，绝不静默采用。
+- 「模型默认值」指所选模型自身的 thinking 后缀/默认；完全没有模型可挂载的 thinking 配置会被标为 inert，而不是静默丢弃。
 
 两条约束：
 
-- 值必须写全 `provider/id`。本机的 `qwen3.8-flash` 在 `qwen-token-plan-cn` 和 `opencode-go` 下**同时存在**，
-  裸 id 有歧义，校验会直接拒绝。
-- 每次派发都重读档案、无缓存：**改这一行 + 下次派发即生效，不用 `/reload`**（新增 `model:` 这个键本身
-  属于代码改动，需要 `/reload`）。
+- 值必须写全 `provider/id`（不带 thinking 后缀）。本机的 `qwen3.8-flash` 在 `qwen-token-plan-cn` 和 `opencode-go` 下
+  **同时存在**，裸 id 有歧义，校验会直接拒绝。
+- 每次派发都重新读取配置文件与当前会话快照、无缓存：**改完 + 下次派发即生效，不用 `/reload`**。
 
-#### `/pi-sigma` 角色覆盖
+#### `/pi-sigma` 面板：范围选择与临时覆盖
 
-`/pi-sigma` 把用户级覆盖写到 `~/.pi/agent/pi-sigma.json`，不会改动仓库里的 `runtime/agents/*.md`：
+角色 tab 是分层的：先选角色，再选编辑范围——**当前会话**或**默认配置**——然后在所选范围内分别编辑 model 与 thinking。
 
 ```json
 {
   "version": 1,
+  "roleDefaultsVersion": 1,
   "roles": {
     "explorer": { "model": "opencode-go/glm-5.3-flash", "thinking": "max" }
   }
 }
 ```
 
-完整优先级是 `显式 model 参数 > /pi-sigma override > 角色档案 model: > 继承父会话`。`model` 保存不带
-thinking 后缀的 `provider/id`，`thinking` 单独保存为七档之一；两条轴可以各自继承，也可以独立覆盖。
-每次派发都重新读取此文件。覆盖模型不可用时，只丢弃这次覆盖并回退到角色档案 pin（而不是直接跳到父会话），
-同时在派发结果中明确说明丢弃原因与实际回退目标。
+- **默认配置**（范围「默认配置」）写进上面这个文件的 `roles`，是**唯一的持久来源**，对随后所有新任务生效。
+- **当前会话**（范围「当前会话」）写入**本父会话的 pi session entry**，不是配置文件。它只影响本父会话之后新派发的任务：
+  - `/reload` 以及退出后重新打开同一 session **均保留**；**新建会话与 fork 不继承**（每条记录带属主标识，只认当前会话那条）；
+  - 会话内的 branch 导航**不会撤销**它；明确清除后也不会回退到更旧的值。
+  - 边界：文件会话在**首条 user/assistant 消息之前**只存在于内存，临时值随首条消息 flush；没有任何消息就退出时，本就没有可恢复的会话文件，自然也无从恢复。
+- TUI 逐角色显示**当前编辑范围、最终生效配置与每条轴的来源**（会话 / 默认 / 父模型 / 模型默认）；模型候选按 provider 与 model 分开、可搜索，可清除当前角色的临时值；当默认配置正被本会话临时值遮盖时会明确提示。
+- 键位：`Tab/←/→` 切主标签，`↑/↓` 选字段，`Enter/Space` 打开角色、范围或值选择；模型页直接输入搜索，`Enter` 保存，`Esc` 返回。
+- **非角色 tab 不改**：其余设置仍是通用面板。
 
 #### 运行期降级链：`modelFallbacks:`
 
-pin 只在**派发前**查表校验；provider 当场挂或配额耗尽发生在运行期，pin 拦不住。现状是 `pi` 会因为
+配置提供的 tier 1 在**派发前**查表校验（显式 `model` 仍按原约定透传）；provider 当场挂或配额耗尽发生在运行期，预检查拦不住。现状是 `pi` 会因为
 `Error: fetch failed` 重试 3 次后放弃、**进程退出码仍是 0**，孩子最终以 `missing_report` 终态化——
 本机 24h 内撞了两次。所以档案还可以写一个可选的 `modelFallbacks:`
 列表（最多 2 条，与 `tools:` 一样支持块列表与内联两种写法）。三个角色当前都是：
 
 ```yaml
-model: openai-codex/gpt-5.6-sol:high   # 这是 fixer 的 pin；explorer/librarian 是 opencode-go/glm-5.3-flash:max
 modelFallbacks:
   - parent          # 符号：父会话当前模型，派发期解析成具体 provider/id
 ```
 
-- **顺位总数硬上限 3**（`model:` 一条 + 最多 2 条 fallback）；`limits.modelFallbacks`（0|1|2）只能**收紧**不能放宽。
-- 派发期就把整条链解析完：每个显式条目过与 pin 同一套查表校验，`parent` 不查表（父会话正在用它），
+- **顺位总数硬上限 3**（tier 1 一条 + 最多 2 条 fallback）；`limits.modelFallbacks`（0|1|2）只能**收紧**不能放宽。
+- tier 1 的来源已从档案 `model:` 改为上面的优先级链；**fallback 链的声明与运行期推进策略本身不变**。
+- 派发期就把整条链解析完：每个显式条目过与 tier 1 同一套查表校验，`parent` 不查表（父会话正在用它），
   不可用的条目不占位但会在派发结果里**逐条明说被丢弃**；结果里会打印 `Model chain: tier 1/N; fallbacks: …`。
 - **运行期只在很窄的条件下推进**：该 attempt **没有产出任何报告**、失败类别是 `missing_report|premature_exit|process_error`、
   失败文本里有以 `Error:` 开头的 provider 特征行（quota / auth / transport）。孩子的报告正文**永不参与判定**
@@ -283,8 +291,9 @@ assistant `stopReason:"aborted"`；tool 写 `toolResult.details.status:"aborted"
 
 ## 配置
 
-配置只有**一个来源**：`<agentDir>/pi-sigma.json`（默认 `~/.pi/agent/pi-sigma.json`）。
+配置的持久来源只有**一个文件**：`<agentDir>/pi-sigma.json`（默认 `~/.pi/agent/pi-sigma.json`）。
 用 `/pi-sigma` 打开面板改，或直接编辑该文件；两处等价，面板只是把它变成 `←/→` 切标签的界面。
+唯一例外是角色 tab 的「当前会话」范围：那是一个**临时覆盖**，写进本父会话的 pi session entry，不落在本文件（见上文）。
 
 环境变量**不参与配置**：本扩展要能作为一个包分发出去，而 shell profile 不是扩展契约的一部分。
 （仅少数运行时管道仍走环境变量：父子进程 IPC、沙盒边界、herdr 宿主探测。它们是实现细节，不是可调项。）
@@ -292,8 +301,9 @@ assistant `stopReason:"aborted"`；tool 写 `toolResult.details.status:"aborted"
 ```jsonc
 {
   "version": 1,
+  "roleDefaultsVersion": 1,     // 已完成旧角色默认迁移；清空 roles 不会重新导入
   "language": "zh",              // 面板语言：zh | en
-  "roles": {                     // 每个角色的模型/思考档位覆盖
+  "roles": {                     // 角色默认配置（唯一持久源）；本会话临时例外存 session entry，不写此文件
     "fixer": { "model": "d1api/deepseek-v4.1-flash", "thinking": "high" }
   },
   "limits": {
@@ -336,7 +346,7 @@ assistant `stopReason:"aborted"`；tool 写 `toolResult.details.status:"aborted"
 }
 ```
 
-保存即生效，**无需 `/reload`**。少数按运行单元取值的项有明确语义：
+保存即生效，**无需 `/reload`**。`roles` 是**持久默认**，即面板「默认配置」范围的唯一来源；「当前会话」范围的临时值不走这个文件，而是写进本父会话的 pi session entry（见 `/pi-sigma` 面板），所以不随文件共享、新建/fork 会话也不继承。少数按运行单元取值的项有明确语义：
 
 | 项 | 何时生效 |
 |---|---|
@@ -348,7 +358,15 @@ assistant `stopReason:"aborted"`；tool 写 `toolResult.details.status:"aborted"
 | 其余 | 每次读取即时生效 |
 
 **写坏的字段不会让扩展崩溃**：加载时逐字段校验，非法值收敛到合法范围或回退默认值。
-文件缺失、JSON 损坏、`version` 不为 1 都会退回全部默认值。
+文件缺失时会写入一份带迁移默认与标记的新文件；JSON 损坏、`version` 不为 1 则退回全部默认值且**不改写文件**（见下）。
+
+**旧 `model:` pin 的一次性迁移**：首次加载（旧版本升级的无标记文档，或全新安装尚无配置文件）时，原本写在
+`runtime/agents/*.md` 的 `model:` 默认会**逐轴**导入 `roles`（用户已选且有效的轴优先，缺的或非法的轴才用旧值），
+并写回文件、标记 `roleDefaultsVersion: 1`。带标记的文件不会再被旧值覆盖，所以**清除某个角色默认后它不会复活**。
+
+文件级损坏**绝不**被自动覆写：JSON 不可解析或 `version` 不为 1 时退回默认值 + 一条告警，**文件保持原样**；
+`roleDefaultsVersion` 是未知值时不迁移、保留其余（已收敛的）用户取值 + 告警，文件同样不改。
+单条非法值在加载时收敛或忽略并给告警；迁移写盘失败时本次生效值仍可用，只多一条 warning（下次加载会再试）。
 
 ### 路径授权弹窗的自动处理（`authorization`）
 

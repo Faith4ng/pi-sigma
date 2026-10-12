@@ -35,7 +35,7 @@ export interface ResolveModelPlanInput {
    * unprobed (H3b); the declared fallbacks still follow it (Q3, 2026-09-10).
    */
   requested?: string;
-  /** Role profile `model:` pin — the declared tier 1. */
+  /** Resolved session/default configuration pin — tier 1, with the historical source label `"profile"`, not a Markdown model setting. */
   pinned?: string;
   /** Role profile `modelFallbacks:` entries in declared order; `"parent"` is the symbolic parent entry. */
   fallbacks?: readonly string[];
@@ -150,10 +150,10 @@ function childUsable(
  * Resolve the model chain for one dispatch. Construction order is the priority
  * order: an explicit `requested` **leads** the chain verbatim (H3b:
  * unvalidated, so resume can name a registry-unknown model) and the declared
- * fallbacks still follow it (Q3); with no `requested`, the declared pin — or,
- * with no pin at all, the parent session model, because omitting `model:`
- * means "inherit the parent model" (H3) and a fallback list must not silently
- * become the head of the chain — then each declared fallback (the `parent`
+ * fallbacks still follow it (Q3); with no `requested`, the resolved configuration
+ * pin — or, with no pin at all, the parent session model. A fallback list must
+ * not silently replace an available parent as the head of the chain. Then each
+ * declared fallback follows (the `parent`
  * token expands to `input.parent`), and finally the parent model as a last
  * resort in exactly one case: the pin and every declared fallback were
  * dropped (a requested tier is never dropped, so the explicit path gets no
@@ -197,10 +197,10 @@ export function resolveModelPlan(input: ResolveModelPlanInput): ResolveModelPlan
 
   // Tier 1: an explicit `requested` model leads the chain verbatim and is
   // never probed (H3b); the declared fallbacks still follow it (Q3). With no
-  // `requested`, the declared pin is tier 1, vetted exactly like today
-  // (`resolveChildModel`). With no `model:` key at all the parent session
-  // model is tier 1 and the declared fallbacks follow it: omitting the key
-  // keeps meaning "inherit the parent model" (H3), so the parent model heads
+  // `requested`, the resolved configuration pin is tier 1, vetted as in
+  // `resolveChildModel`. Its source remains "profile" for compatibility; this
+  // does not refer to a Markdown model setting. With no pin, the parent session
+  // model is tier 1 and the declared fallbacks follow it: the parent model heads
   // the chain instead of being its last resort (design §5.2).
   let pinDropped: { pinned: string; reason: string } | undefined;
   if (requested) {
@@ -312,9 +312,9 @@ export function resolveModelPlan(input: ResolveModelPlanInput): ResolveModelPlan
     const parentTierUsed = tiers.some((tier) => tier.source === "parent");
     if (next) {
       lines.push(
-        `Pi Sigma role profile pins ${pinDropped.pinned}, but the pin was dropped: ${pinDropped.reason};`
+        `Pi Sigma configured role model is ${pinDropped.pinned}, but the pin was dropped: ${pinDropped.reason};`
         + ` the child starts on the next declared tier ${next.declared} (tier 2/${1 + fallbacks.length}).`
-        + ` Fix the "model:" line in runtime/agents/<role>.md, or pass \`model\` explicitly.`,
+        + ` Change the current-session override or persistent default via /pi-sigma, or pass \`model\` explicitly.`,
       );
     } else if (parentTierUsed) {
       // Every declared candidate was dropped and the child landed on the parent

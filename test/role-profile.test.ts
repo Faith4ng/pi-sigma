@@ -20,7 +20,6 @@ import {
   type RoleProfile,
 } from "../runtime/role-profile.ts";
 import { GENERATED_PATH, renderRoleFallbacks } from "../scripts/generate-role-fallbacks.ts";
-import { splitModelRef } from "../runtime/model-default.ts";
 import { ROLES, ROLE_TOOLS, type ChildRunOptions, type SigmaRole } from "../runtime/types.ts";
 
 const base = {
@@ -51,7 +50,7 @@ test("a valid profile parses both the block list and the inline comma form", () 
   assert.equal(inline.instructions, "Read-only body.");
 });
 
-test("an optional fully qualified model pin parses, and its absence stays undefined", () => {
+test("a retired model pin parses only for migration diagnostics, and absence stays undefined", () => {
   const pinned = parseRoleProfile("explorer", "---\ntools: read\nmodel: opencode-go/omen-alpha\n---\nbody\n", "test:model");
   assert.equal(pinned.model, "opencode-go/omen-alpha");
   // A model id containing slashes keeps the first segment as the provider.
@@ -61,7 +60,7 @@ test("an optional fully qualified model pin parses, and its absence stays undefi
   const suffixed = parseRoleProfile("explorer", "---\ntools: read\nmodel: opencode-go/deepseek-v4-flash:high\n---\nbody\n", "test:suffix");
   assert.equal(suffixed.model, "opencode-go/deepseek-v4-flash:high");
 
-  // No pin => "inherit the parent session model", the pre-change behaviour.
+  // Profile absence does not choose a model; settings/session resolution does.
   assert.equal(parseRoleProfile("explorer", "---\ntools: read\n---\nbody\n", "test:no-model").model, undefined);
 });
 
@@ -122,10 +121,9 @@ test("modelFallbacks corruption shapes all throw with role, origin and a fix", (
     ["empty list", "---\ntools: read\nmodelFallbacks:\n---\nbody", /"modelFallbacks" list for role "explorer" is empty \(omit the key to disable runtime fallback\)/],
     ["whitespace-only list", "---\ntools: read\nmodelFallbacks:\n  -   \n---\nbody", /"modelFallbacks" list for role "explorer" is empty/],
     ["duplicate key", "---\ntools: read\nmodelFallbacks: parent\nmodelFallbacks: parent\n---\nbody", /duplicate "modelFallbacks" key for role "explorer"/],
-    ["three entries", "---\ntools: read\nmodelFallbacks: a/b, c/d, e/f\n---\nbody", /at most 2 fallback tiers are supported \(3 tiers total including "model:"\)/],
+    ["three entries", "---\ntools: read\nmodelFallbacks: a/b, c/d, e/f\n---\nbody", /at most 2 fallback tiers are supported \(3 tiers total including the initial model\)/],
     ["bare id", "---\ntools: read\nmodelFallbacks: parent, deepseek-v4-flash\n---\nbody", /"modelFallbacks" entry for role "explorer" must be "parent" or a fully qualified "provider\/model\[:thinking\]" reference/],
     ["parent as model pin", "---\ntools: read\nmodel: parent\n---\nbody", /fully qualified "provider\/model\[:thinking\]" reference/],
-    ["same as model", "---\ntools: read\nmodel: opencode-go/omen-alpha\nmodelFallbacks: opencode-go/omen-alpha\n---\nbody", /is the same as the "model:" pin/],
   ];
   for (const [name, text, reason] of corrupt) {
     assert.throws(() => parseRoleProfile("explorer", text, `test:${name}`), reason, name);
@@ -135,7 +133,7 @@ test("modelFallbacks corruption shapes all throw with role, origin and a fix", (
 test("the unknown-key error names the new supported key", () => {
   assert.throws(
     () => parseRoleProfile("explorer", "---\ntheme: dark\ntools: read\n---\nbody\n", "test:unknown-key"),
-    /supported keys: tools, model, modelFallbacks/,
+    /supported keys: tools, modelFallbacks/,
   );
 });
 
@@ -203,15 +201,11 @@ test("the generated fallback module is exactly what the shipped profiles render 
     for (const tool of file.tools) {
       assert.ok(KNOWN_CHILD_TOOLS.includes(tool), `${role}.md declares tool "${tool}" outside the code-owned whitelist`);
     }
-    // Children run on a pinned default model, not the parent's; the value must
-    // stay fully qualified so a cross-provider duplicate id can never be picked
-    // up by accident (`qwen3.8-flash` exists under two providers here).
-    assert.ok(splitModelRef(file.model ?? ""), `${role}.md must pin a fully qualified "provider/model" default`);
+    assert.equal(file.model, undefined, `${role}.md must not configure a model default`);
+    assert.deepEqual(file.modelFallbacks, ["parent"], `${role}.md keeps its existing fallback policy`);
   }
   assert.equal(loadRoleProfile("explorer").source, "file");
-  assert.equal(loadRoleProfile("explorer").model, "opencode-go/glm-5.3-flash:max");
-  assert.equal(loadRoleProfile("librarian").model, "opencode-go/glm-5.3-flash:max");
-  assert.equal(loadRoleProfile("fixer").model, "openai-codex/gpt-5.6-sol:high");
+  for (const role of ROLES) assert.equal(loadRoleProfile(role).model, undefined);
 });
 
 test("self_report is authorized for every shipped role and fallback without widening other capabilities", () => {
@@ -236,7 +230,7 @@ test("self_report is authorized for every shipped role and fallback without wide
   }
 });
 
-test("the built-in fallback carries no model pin (a missing file keeps inheriting the parent)", () => {
+test("the built-in fallback carries no model pin (settings remain the default source)", () => {
   const dir = tempDir("sigma-profile-nopin-");
   assert.equal(builtinRoleProfile("explorer").model, undefined);
   assert.equal(loadRoleProfileFrom(dir, "explorer").model, undefined, "missing file must not invent a default model");
@@ -258,8 +252,22 @@ test("a profile that declares no pin stays silent; a profile that could not be r
   // The notice has to be actionable: which file, which role, what the child is
   // actually running on, and the fact that tools/instructions degraded too.
   assert.match(notice, /\/nowhere\/agents\/explorer\.md/);
-  assert.match(notice, /pinned model, tool allowlist, or instructions/);
+  assert.match(notice, /tool allowlist, instructions, or modelFallbacks/);
+  assert.match(notice, /default model is unaffected/);
   assert.match(notice, /qwen-token-plan-cn\/qwen3\.8-flash/);
+});
+
+test("retired model frontmatter produces an actionable migration notice without changing fallback policy", () => {
+  const dir = tempDir("sigma-profile-retired-model-");
+  writeFileSync(join(dir, "explorer.md"), "---\ntools: read\nmodel: old/model:high\nmodelFallbacks: old/model:high, parent\n---\nbody\n");
+  const profile = loadRoleProfileFrom(dir, "explorer");
+  assert.equal(profile.model, "old/model:high");
+  assert.deepEqual(profile.modelFallbacks, ["old/model:high", "parent"]);
+  const notice = profileFallbackNotice("explorer", profile, "current/model", dir);
+  assert.match(notice ?? "", /retired "model:" line \(old\/model:high\)/);
+  assert.match(notice ?? "", /ignored and does not participate in resolution/);
+  assert.match(notice ?? "", /Move this default to \/pi-sigma/);
+  assert.ok(notice?.includes(join(dir, "explorer.md")));
 });
 
 test("a child with no resolved model is still named honestly in the notice", () => {

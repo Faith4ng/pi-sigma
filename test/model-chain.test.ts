@@ -122,6 +122,10 @@ test("a dropped pin makes the first usable declared fallback tier 1, with a noti
   assert.match(result.notice ?? "", /dropped role profile fallback "opencode-go\/not-there-either"/);
   assert.match(result.notice ?? "", /pin was dropped/);
   assert.match(result.notice ?? "", /starts on the next declared tier opencode-go\/deepseek-v4-flash/);
+  assert.match(result.notice ?? "", /configured role model is opencode-go\/gone-model/);
+  assert.match(result.notice ?? "", /Change the current-session override or persistent default via \/pi-sigma/);
+  assert.match(result.notice ?? "", /pass `model` explicitly/);
+  assert.doesNotMatch(result.notice ?? "", /role profile pins|runtime\/agents\/|"model:" line/);
 });
 
 test("a dropped pin with no declared fallback inherits the parent model with today's verbatim notice", () => {
@@ -129,6 +133,9 @@ test("a dropped pin with no declared fallback inherits the parent model with tod
   const classic = resolveChildModel({ pinned: "opencode-go/gone-model", parent: PARENT, isAvailable });
   assert.deepEqual(planned.plan.tiers, [{ model: PARENT, source: "parent", declared: PARENT }]);
   assert.equal(planned.notice, classic.notice, "the sentence must be the one shared copy, verbatim");
+  assert.match(planned.notice ?? "", /configured role model is opencode-go\/gone-model/);
+  assert.match(planned.notice ?? "", /current-session override or persistent default via \/pi-sigma/);
+  assert.doesNotMatch(planned.notice ?? "", /role profile pins|runtime\/agents\/|"model:" line/);
   // With no parent model either, the same degradation, pi's own default.
   const noParent = resolveModelPlan({ pinned: "opencode-go/gone-model", isAvailable });
   assert.deepEqual(noParent.plan.tiers, []);
@@ -148,8 +155,8 @@ test("a parent token without a parent session model is dropped with a notice lin
 });
 
 test("declaring fallbacks without a pin keeps the parent model as the chain head", () => {
-  // `model:` omitted means "inherit the parent model": a declared fallback list
-  // must not silently become the head of the chain (design §5.2).
+  // No resolved configuration pin means "inherit the parent model": a declared
+  // fallback list must not silently replace that head of the chain (design §5.2).
   const result = resolveModelPlan({
     fallbacks: ["opencode-go/omen-alpha"],
     parent: PARENT,
@@ -184,8 +191,8 @@ test("a registry probe that throws counts as unavailable and never breaks plan r
 });
 
 test("duplicate tiers are kept once, by verbatim model string (C3 dedup)", () => {
-  // No pin: the parent model is tier 1 (omitting `model:` keeps meaning
-  // "inherit the parent model"), so the redundant declared fallback is the
+  // No resolved configuration pin: the parent model is tier 1, so the
+  // redundant declared fallback is the
   // duplicate — only the first occurrence survives, and with one tier the chain
   // is not declared.
   const deduped = resolveModelPlan({ fallbacks: [PARENT], parent: PARENT, isAvailable });

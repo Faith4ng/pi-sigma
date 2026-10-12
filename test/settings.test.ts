@@ -25,25 +25,13 @@ import {
   SIGMA_SETTING_FIELDS,
   withPath,
 } from "../runtime/sigma-ui.ts";
-import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import type { Component, KeybindingsManager, TUI } from "@earendil-works/pi-tui";
-import { registerRoleSettingsCommand } from "../runtime/role-settings.ts";
+import type { Theme } from "@earendil-works/pi-coding-agent";
+import type { Component } from "@earendil-works/pi-tui";
 import { tempDir, test } from "./temp-dir.ts";
 import { SigmaSettingsUi } from "../runtime/sigma-ui.ts";
 
 interface SettingsComponent extends Component {
   handleInput(data: string): void;
-}
-
-/** Register the command on a stub API and return the captured registration. */
-function registered(): { run: (ctx: ExtensionContext) => void } {
-  let handler: ((args: string, ctx: ExtensionContext) => void | Promise<void>) | undefined;
-  const pi = {
-    registerCommand: (_name: string, options: { handler: typeof handler }) => { handler = options.handler; },
-  } as unknown as ExtensionAPI;
-  registerRoleSettingsCommand(pi);
-  assert.ok(handler);
-  return { run: (ctx) => void handler!("", ctx) };
 }
 
 function useAgentDir(context: TestContext): string {
@@ -291,12 +279,12 @@ test("every group renders a localized name in both languages", (context) => {
   assert.equal(SIGMA_GROUPS[SIGMA_GROUPS.length - 1], "language");
 });
 
-test("every tab renders the same fixed height, whatever its field count", async (context) => {
+test("non-role tabs retain the same fixed height, whatever their field count", async (context) => {
   useAgentDir(context);
   const ui = await openInteractiveWithoutClosing();
   const heights: number[] = [];
   for (const group of SIGMA_GROUPS) {
-    heights.push(ui.render(100).length);
+    if (group !== "roles") heights.push(ui.render(100).length);
     ui.handleInput("\x1b[C"); // next tab
   }
   assert.equal(new Set(heights).size, 1, `tab heights must not vary: ${heights.join(", ")}`);
@@ -306,51 +294,41 @@ test("every tab renders the same fixed height, whatever its field count", async 
 test("an overflowing tab scrolls the window and reports its position on the hint line", async (context) => {
   useAgentDir(context);
   const ui = await openInteractiveWithoutClosing();
+  ui.handleInput("\x1b[C"); // Limits has seven fields.
   // Rows 4..8 are the fixed list body (title, tab strip, config path, blank).
   const rows = () => ui.render(100).slice(4, 9);
-  assert.match(rows()[0]!, /explorer · 模型/, "starts at the top");
+  assert.match(rows()[0]!, /并发子任务上限/, "starts at the top");
 
-  // Six fields but five rows: the position is reported on the hint line, not in
-  // an extra list row, which is what keeps the height constant.
+  // The position is reported on the hint line, not in an extra list row.
   const first = ui.render(100);
-  assert.match(first[10]!, /\(1\/6\)/, "the hint line carries the position");
+  assert.match(first[10]!, /\(1\/7\)/, "the hint line carries the position");
   assert.equal(rows().length, 5);
 
-  for (let i = 0; i < 5; i += 1) ui.handleInput("\x1b[B");
+  for (let i = 0; i < 6; i += 1) ui.handleInput("\x1b[B");
   const body = rows().join("\n");
-  assert.match(body, /fixer · 思考档位/, "the window scrolled to keep the selection visible");
-  assert.doesNotMatch(body, /\(6\/6\)/, "the overflow row must not be rendered as a list row");
+  assert.match(body, /默认墙钟/, "the window scrolled to keep the selection visible");
+  assert.doesNotMatch(body, /\(7\/7\)/, "the overflow row must not be rendered as a list row");
   assert.equal(ui.render(100).length, first.length, "scrolling never changes the height");
 });
 
-/** Open the panel and return its component without closing it. */
+/** UI-only fixture: no command/session manager or migration side effects. */
 async function openInteractiveWithoutClosing(): Promise<SettingsComponent> {
-  const { run } = registered();
-  let component: SettingsComponent | undefined;
-  const tui = { requestRender() {} } as TUI;
-  const ctx = {
-    hasUI: true,
-    mode: "tui",
-    scopedModels: [],
-    modelRegistry: { getAvailable: () => [] },
-    ui: {
-      notify: () => {},
-      custom: (
-        factory: (tui: TUI, theme: Theme, kb: KeybindingsManager, done: (v: void) => void) => Component,
-      ) => {
-        const stubTheme = {
-          fg: (_c: string, text: string) => text,
-          bg: (_c: string, text: string) => text,
-          bold: (text: string) => text,
-        } as unknown as Theme;
-        component = factory(tui, stubTheme, {} as KeybindingsManager, () => {}) as SettingsComponent;
-        return Promise.resolve();
-      },
-    },
-  } as unknown as ExtensionContext;
-  run(ctx);
-  assert.ok(component);
-  return component;
+  let settings = defaultSettings();
+  const theme = {
+    fg: (_c: string, text: string) => text,
+    bg: (_c: string, text: string) => text,
+    bold: (text: string) => text,
+  } as unknown as Theme;
+  return new SigmaSettingsUi({
+    theme, configPath: "fixture/pi-sigma.json",
+    getSettings: () => settings,
+    commit: (next) => { settings = next; return true; },
+    getSessionRoles: () => ({}),
+    commitSessionRoles: () => true,
+    parentModel: () => undefined,
+    modelCandidates: () => [],
+    requestRender() {}, close() {},
+  });
 }
 
 test("role overrides are validated field by field, with valid siblings surviving", (context) => {
