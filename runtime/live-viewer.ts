@@ -8,7 +8,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
-import { findTaskById, isActiveTask, resolveLiveJump } from "./live-policy.ts";
+import { findTaskById, isActiveTask, orderWaitingTasksFirst, resolveLiveJump } from "./live-policy.ts";
 import { findSessionFile, focusChildTab, openSessionTab } from "./pane-runner.ts";
 import type { TaskManager } from "./task-manager.ts";
 import { MAX_REVIVES, type TaskRecord, type TaskStatus } from "./types.ts";
@@ -474,8 +474,9 @@ export class SigmaLiveViewer implements Component, Focusable {
     const followUps = task.followUps?.length ?? 0;
     const unacked = task.followUps?.filter((followUp) => !followUp.ackedAt).length ?? 0;
     const revive = task.reviveCount ? ` · REVIVED ${task.reviveCount}/${MAX_REVIVES}` : "";
-    const reusable = this.manager.reusable(task.taskId) ? " · REUSABLE" : "";
-    const messages = followUps ? ` · FOLLOW-UPS ${followUps}${unacked ? ` (${unacked} unacked)` : ""}` : "";
+    // Pool membership only recommends resume; authorization and revive limits still apply.
+    const reusable = this.manager.reusable(task.taskId) ? " · RESUME RECOMMENDED" : "";
+    const messages = followUps ? ` · FOLLOW-UPS ${followUps}${unacked ? ` (${unacked} not observed in transcript)` : ""}` : "";
     const suffix = `${task.status}${isUnreconciled(task) ? " · UNRECONCILED" : ""}${revive}${reusable}${messages} · ${task.role} · ${model.provider}/${model.model}${tier} · ${formatElapsed(task.startedAt, task.finishedAt)} · attempt ${task.attemptNumber} · ${task.taskId.slice(0, 8)}`;
     const text = `${icon} ${task.taskTitle}  ${suffix}`;
     return selected ? this.theme.fg("accent", `› ${text}`) : `  ${text}`;
@@ -715,7 +716,11 @@ function sortedTasks(tasks: readonly TaskRecord[]): TaskRecord[] {
     cancelled: 6,
     completed: 7,
   };
-  return tasks.slice().sort((a, b) => (rank[a.status] - rank[b.status]) || b.updatedAt.localeCompare(a.updatedAt));
+  const ordered = tasks.slice().sort((a, b) => (rank[a.status] - rank[b.status]) || b.updatedAt.localeCompare(a.updatedAt));
+  // 3.3: stable partition only — `orderWaitingTasksFirst` puts `⏸` children in
+  // front without touching the rank/recency order inside either group, so the
+  // no-waiting case (and its default selection) is byte-for-byte the old list.
+  return orderWaitingTasksFirst(ordered);
 }
 
 function isActive(status: TaskStatus): boolean {

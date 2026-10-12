@@ -1,8 +1,15 @@
 /**
  * `/live` selection policy — deliberately free of `pi-tui` imports so the rule
  * can be unit-tested without the TUI package (live-viewer.ts is not).
+ *
+ * The one runtime import, `isBlocked`, is the manager's own authoritative
+ * waiting predicate (`blockedSince` on a child-active attempt). Borrowing it
+ * instead of re-deriving the rule here is what keeps "waiting for a human" from
+ * silently drifting apart from the marker the Job Board and the notifier use;
+ * it pulls in no `pi-tui` code, so this module stays unit-testable on its own.
  */
 import { resolve } from "node:path";
+import { isBlocked } from "./task-manager.ts";
 import type { TaskRecord, TaskStatus } from "./types.ts";
 
 // `blocked` stays deliberately absent: it is a herdr *agent* state, and H5's
@@ -89,6 +96,30 @@ export function resolveLiveJump(
       ? tasks[0]
       : undefined;
   return { target: only, alive, chooser: only === undefined };
+}
+
+/**
+ * Present the children that are waiting on a human first.
+ *
+ * 3.3 — a `⏸` child has no entry point in `/live` beyond its tab lamp, so the
+ * chooser lists it before the rest. This is a **stable partition, not a
+ * re-sort**: tasks keep the caller's order inside their group, so the chooser's
+ * existing rank/recency order — and therefore its default selection — is
+ * untouched whenever nothing is waiting, and `orderWaitingTasksFirst` is the
+ * identity in that case.
+ *
+ * The waiting test is the authoritative `isBlocked` marker (`blockedSince` on a
+ * child-active attempt), never a rendering heuristic: `stalled` is silence, not
+ * a question, a message that merely reads like one proves nothing, and a
+ * terminal record that still carries a stale `blockedSince` is not a live child.
+ * Selection, the tab jump and the view-only fallback are all left alone — this
+ * only orders the list, it never redirects the user or drops a task.
+ */
+export function orderWaitingTasksFirst(tasks: readonly TaskRecord[]): TaskRecord[] {
+  const waiting: TaskRecord[] = [];
+  const rest: TaskRecord[] = [];
+  for (const task of tasks) (isBlocked(task) ? waiting : rest).push(task);
+  return waiting.length === 0 ? [...tasks] : [...waiting, ...rest];
 }
 
 /**
