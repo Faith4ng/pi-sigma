@@ -513,6 +513,157 @@ test("completed tasks continue in the same session with a continuation envelope"
   }
 });
 
+test("continuation envelopes prefer a Conclusion section and fall back to a truncated body excerpt", async () => {
+  const longBody = "A".repeat(700);
+  const cases: Array<{ name: string; priorReport: string; check: (prompt: string) => void }> = [
+    {
+      name: "Conclusion section wins over the rest of the report",
+      priorReport: [
+        "# Pi Sigma task report",
+        "",
+        "## Conclusion",
+        "",
+        "  The conclusion wins.  ",
+        "\tWith supporting detail.\t",
+        "",
+        "## Evidence / sources",
+        "",
+        "body evidence should not be quoted",
+      ].join("\n"),
+      check: (prompt) => {
+        assert.match(prompt, /Your previous report concluded: The conclusion wins\. With supporting detail\./);
+        assert.doesNotMatch(prompt, /body evidence should not be quoted/);
+      },
+    },
+    {
+      name: "headingless prose falls back to the report body",
+      priorReport: "  Plain prose without any headings\r\n\r\n\tstill counts as the report body.  ",
+      check: (prompt) => {
+        assert.match(
+          prompt,
+          /Your previous report concluded: Plain prose without any headings still counts as the report body\./,
+        );
+      },
+    },
+    {
+      name: "list-only report falls back to the report body",
+      priorReport: ["- checked DESIGN.md", "- patched runtime/task-manager.ts"].join("\n"),
+      check: (prompt) => {
+        assert.ok(
+          prompt.includes("Your previous report concluded: - checked DESIGN.md - patched runtime/task-manager.ts"),
+          "list body must be normalized into the continuation envelope",
+        );
+      },
+    },
+    {
+      name: "an empty Conclusion falls back to other report body text",
+      priorReport: "## Conclusion\n \t\n## Evidence\n  The fix is implemented.\n\tTests were not run.  ",
+      check: (prompt) => {
+        assert.match(prompt, /Your previous report concluded: The fix is implemented\. Tests were not run\./);
+        assert.doesNotMatch(prompt, /Your previous report concluded: ##/);
+      },
+    },
+    {
+      name: "code-only report falls back to the report body",
+      priorReport: "```ts\n  const answer = 42;\n```",
+      check: (prompt) => {
+        assert.ok(prompt.includes("Your previous report concluded: ```ts const answer = 42; ```"));
+      },
+    },
+    {
+      name: "whitespace-only report is unavailable",
+      priorReport: " \t\r\n  \n\t",
+      check: (prompt) => {
+        assert.match(prompt, /Your previous report is not available in the parent runtime\./);
+        assert.doesNotMatch(prompt, /Your previous report concluded:/);
+      },
+    },
+    {
+      name: "heading-only report has no usable body",
+      priorReport: "# Conclusion\n\n## Evidence / sources\n",
+      check: (prompt) => {
+        assert.match(prompt, /Your previous report is not available in the parent runtime\./);
+      },
+    },
+    {
+      name: "over-long body is truncated with the shared ellipsis budget",
+      priorReport: longBody,
+      check: (prompt) => {
+        assert.equal(prompt.match(/^Your previous report concluded: (.*)$/m)?.[1], `${"A".repeat(597)}...`);
+      },
+    },
+    {
+      name: "over-long Conclusion uses the same truncation budget",
+      priorReport: `### 1. cOnClUsIoN\n${longBody}\n## Evidence\nDo not quote this evidence.`,
+      check: (prompt) => {
+        assert.equal(prompt.match(/^Your previous report concluded: (.*)$/m)?.[1], `${"A".repeat(597)}...`);
+        assert.doesNotMatch(prompt, /Do not quote this evidence\./);
+      },
+    },
+    ...[false, true].map((withConclusion) => ({
+      name: `exactly 600 characters are preserved in ${withConclusion ? "Conclusion" : "body"}`,
+      priorReport: `${withConclusion ? "## Conclusion\n" : ""}${"B".repeat(600)}`,
+      check: (prompt: string) => {
+        assert.equal(prompt.match(/^Your previous report concluded: (.*)$/m)?.[1], "B".repeat(600));
+      },
+    })),
+  ];
+
+  for (const [index, item] of cases.entries()) {
+    const harness = createHarness();
+    const childSessionPath = join(harness.sessionDir, `continuation-excerpt-${index}.jsonl`);
+    mkdirSync(harness.sessionDir, { recursive: true });
+    writeFileSync(childSessionPath, "{}\n", "utf8");
+    const childPrompts: string[] = [];
+    let calls = 0;
+    const managerOptions = {
+      parentSessionPath: harness.parentSessionPath,
+      parentCwd: harness.workspace,
+      sessionDir: harness.sessionDir,
+      store: harness.store as never,
+      runChild: async (options: ChildRunOptions): Promise<ChildRunResult> => {
+        calls += 1;
+        childPrompts.push(options.childPrompt ?? "");
+        options.onStarted?.(4000 + index, childSessionPath);
+        const now = new Date().toISOString();
+        return {
+          sessionId: options.sessionId,
+          sessionPath: childSessionPath,
+          // Blank child output cannot complete a task; seed that prior-report
+          // state below instead of changing completion semantics for this test.
+          report: calls === 1 ? (item.priorReport.trim() ? item.priorReport : "initial report") : "continued report",
+          stderr: "",
+          exitCode: 0,
+          cancelled: false,
+          infraFailure: false,
+          retryable: false,
+          promptAccepted: true,
+          startedAt: now,
+          finishedAt: now,
+        };
+      },
+    };
+    harness.manager = new TaskManager(managerOptions);
+
+    try {
+      const completed = await harness.manager.submit(request(harness, `Continue ${item.name}`), new AbortController().signal);
+      assert.equal(completed.task.status, "completed", item.name);
+      if (!item.priorReport.trim()) {
+        harness.store.seed({ ...completed.task, finalReport: item.priorReport });
+        harness.manager = new TaskManager(managerOptions);
+      }
+      const continued = await harness.manager.revive({
+        taskId: completed.task.taskId,
+        message: "follow up",
+      }, new AbortController().signal);
+      assert.equal(continued.task.reviveHistory?.[0].kind, "continuation", item.name);
+      item.check(childPrompts[1] ?? "");
+    } finally {
+      cleanup(harness);
+    }
+  }
+});
+
 test("cancel-based revive keeps the revive envelope kind", async () => {
   const harness = createHarness();
   const childSessionPath = join(harness.sessionDir, "revive-kind.jsonl");

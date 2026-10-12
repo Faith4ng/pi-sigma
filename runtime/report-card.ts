@@ -297,6 +297,99 @@ export function formatReportEnvelope(envelope: ReportEnvelope): string {
   ];
   return `${REPORT_ENVELOPE_START}\n${fields.join("\n")}\n${REPORT_ENVELOPE_END}\n\n${envelope.rawReport}`;
 }
+
+/**
+ * The first non-blank line of a report — the source every outgoing envelope
+ * folds into its one-line `summary`. Shared so the push, the harvest and the
+ * status read pick the same line instead of each re-spelling the split/find.
+ */
+export function firstReportLine(report: string | undefined): string | undefined {
+  return report?.split(/\r?\n/).find((line) => line.trim());
+}
+
+/**
+ * The facts the three outgoing report envelopes share, with only the fields
+ * that genuinely differ between them as parameters. `summary` and `rawReport`
+ * are *derived* here so no caller hand-writes them (and none of them can drift
+ * from the report body).
+ *
+ * `report` is the raw body. When it is absent, `summary` stays empty (so
+ * `formatReportEnvelope` renders the `(no report)` placeholder) while
+ * `missingReport` names what `rawReport` shows instead — the harvest's
+ * `(no report artifact)` case. `fallbackLines` defaults to `[]` exactly like
+ * the call sites that had no tier advances.
+ */
+export interface ResultEnvelopeFacts {
+  kind: CardKind;
+  taskId?: string;
+  role?: string;
+  title?: string;
+  status?: string;
+  report: string | undefined;
+  /** Substitute shown in `rawReport` when `report` is missing; summary stays empty. */
+  missingReport?: string;
+  elapsedSeconds?: number;
+  model?: string;
+  attemptNumber?: number;
+  reviveCount?: number;
+  fallbackLines?: string[];
+  error?: string;
+  transcriptPath?: string;
+  reportPath?: string;
+  actions: string[];
+}
+
+/** Build one outgoing report envelope from the shared facts, deriving the
+ * report-derived fields. Callers still pass their own `actions` (the three
+ * surfaces deliberately offer different next steps) and any facts they have. */
+export function buildResultEnvelope(facts: ResultEnvelopeFacts): ReportEnvelope {
+  return buildReportEnvelope({
+    kind: facts.kind,
+    taskId: facts.taskId,
+    role: facts.role,
+    title: facts.title,
+    status: facts.status,
+    summary: summarizeLine(firstReportLine(facts.report)),
+    rawReport: facts.report ?? facts.missingReport ?? "(no report)",
+    elapsedSeconds: facts.elapsedSeconds,
+    model: facts.model,
+    attemptNumber: facts.attemptNumber,
+    reviveCount: facts.reviveCount,
+    fallbackLines: facts.fallbackLines ?? [],
+    error: facts.error,
+    transcriptPath: facts.transcriptPath,
+    reportPath: facts.reportPath,
+    actions: facts.actions,
+  });
+}
+
+/**
+ * Project the pushed card `details` from the envelope that already carries the
+ * same facts, so `pushTerminalResult` has one source of truth instead of
+ * spelling the task's fields twice. `parentSessionPath` is not an envelope
+ * field and is passed explicitly.
+ */
+export function reportCardDetailsFromEnvelope(
+  envelope: ReportEnvelope,
+  extra: { parentSessionPath?: string } = {},
+): ReportCardDetails {
+  return {
+    taskId: envelope.taskId,
+    role: envelope.role,
+    title: envelope.title,
+    status: envelope.status,
+    sessionPath: envelope.transcriptPath,
+    reportPath: envelope.reportPath,
+    parentSessionPath: extra.parentSessionPath,
+    elapsedSeconds: envelope.elapsedSeconds,
+    model: envelope.model,
+    attemptNumber: envelope.attemptNumber,
+    reviveCount: envelope.reviveCount,
+    fallbackLines: envelope.fallbackLines,
+    error: envelope.error,
+  };
+}
+
 function asRecord(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>

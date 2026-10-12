@@ -16,7 +16,8 @@ import {
   RESULT_CUSTOM_TYPE,
   STALLED_CUSTOM_TYPE,
   INTERRUPTED_CUSTOM_TYPE,
-  buildReportEnvelope,
+  buildResultEnvelope,
+  reportCardDetailsFromEnvelope,
   CardExpansionState,
   cardExpansionKey,
   cardLines,
@@ -24,7 +25,6 @@ import {
   formatElapsedSeconds,
   formatReportEnvelope,
   renderCard,
-  summarizeLine,
 } from "./report-card.ts";
 import { reportSuppressed } from "./timer-guard.ts";
 import {
@@ -588,14 +588,13 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         // ~30s continuation pushed as `completed (51m01s)`).
         const seconds = attemptDurationSeconds(task);
         const report = result.report || task.error || "(no report)";
-        const envelope = buildReportEnvelope({
+        const envelope = buildResultEnvelope({
           kind: "result",
           taskId: task.taskId,
           role: task.role,
           title: task.taskTitle,
           status: task.status,
-          summary: summarizeLine(report.split(/\r?\n/).find((line) => line.trim())),
-          rawReport: report,
+          report,
           elapsedSeconds: seconds,
           model: task.model,
           attemptNumber: task.attemptNumber,
@@ -611,21 +610,10 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
             customType: RESULT_CUSTOM_TYPE,
             content: formatReportEnvelope(envelope),
             display: true,
-            details: {
-              taskId: task.taskId,
-              role: task.role,
-              title: task.taskTitle,
-              status: task.status,
-              sessionPath: task.childSessionPath,
-              reportPath: task.reportPath,
-              parentSessionPath: task.parentSessionPath,
-              elapsedSeconds: seconds,
-              model: task.model,
-              attemptNumber: task.attemptNumber,
-              reviveCount: task.reviveCount,
-              fallbackLines,
-              error: task.error,
-            },
+            // The card details are a projection of the same envelope, so the
+            // task's facts are written once. `parentSessionPath` has no
+            // envelope field and is the one explicit extra.
+            details: reportCardDetailsFromEnvelope(envelope, { parentSessionPath: task.parentSessionPath }),
           },
           { triggerTurn: true, deliverAs: "steer" },
         );
@@ -941,15 +929,14 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         if (result.items.length === 0) parts.push("No terminal tasks were collected.", "");
         for (const item of result.items) {
           parts.push(`## ${item.taskId} · ${item.status} · ${item.role} · ${item.title}`, "");
-          parts.push(formatReportEnvelope(buildReportEnvelope({
+          parts.push(formatReportEnvelope(buildResultEnvelope({
             kind: "result",
             taskId: item.taskId,
             role: item.role,
             title: item.title,
             status: item.status,
-            summary: summarizeLine(item.report?.split(/\r?\n/).find((line) => line.trim())),
-            rawReport: item.report ?? "(no report artifact)",
-            fallbackLines: [],
+            report: item.report,
+            missingReport: "(no report artifact)",
             error: item.error,
             actions: item.status === "completed" ? [] : ["inspect with subagent_status", "inspect with /live"],
           })), "");
@@ -1297,20 +1284,18 @@ function formatStatus(status: ReturnType<TaskManager["status"]>): string {
     return [
       "# Pi Sigma task status",
       "",
-      formatReportEnvelope(buildReportEnvelope({
+      formatReportEnvelope(buildResultEnvelope({
         kind: status.stalled ? "stalled" : "result",
         taskId: status.taskId,
         role: status.role,
         title: status.title,
         status: status.status,
-        summary: summarizeLine(report.split(/\r?\n/).find((line) => line.trim())),
-        rawReport: report,
+        report,
         model: status.model,
         attemptNumber: status.attemptNumber,
         reviveCount: status.reviveCount,
         transcriptPath: status.childSessionPath,
         reportPath: status.reportPath,
-        fallbackLines: [],
         actions: status.status === "completed" ? [] : ["inspect with /live", "use subagent with resume when appropriate"],
       })),
       "",

@@ -293,11 +293,13 @@ test("prompt assembly order is envelope → profile body → code-injected disci
 
   const envelope = prompt.indexOf("Authorized read roots:");
   const task = prompt.indexOf("Task:\nDo the thing");
-  const contract = prompt.indexOf("5. Next steps");
+  const guidance = prompt.indexOf("No fixed report sections are required.");
   const body = prompt.indexOf("PROFILE_BODY_MARKER_XYZZY");
   const discipline = prompt.indexOf(CHILD_DISCIPLINE[0]);
-  assert.ok(0 <= envelope && envelope < task && task < contract && contract < body, "profile body comes after the envelope");
+  assert.ok(0 <= envelope && envelope < task && task < guidance && guidance < body, "profile body comes after the envelope");
   assert.ok(body < discipline, "discipline clauses come after the profile body");
+  assert.equal(prompt.split("No fixed report sections are required.").length - 1, 1, "report guidance is injected exactly once");
+  assert.doesNotMatch(prompt, /Default report sections/);
   for (let index = 0; index < CHILD_DISCIPLINE.length; index += 1) {
     assert.equal(prompt.split(CHILD_DISCIPLINE[index]).length - 1, 1, `discipline clause ${index} is injected exactly once`);
     if (index > 0) assert.ok(prompt.indexOf(CHILD_DISCIPLINE[index - 1]) < prompt.indexOf(CHILD_DISCIPLINE[index]));

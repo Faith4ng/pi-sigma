@@ -74,23 +74,31 @@
 
 ### 3.1 bwrap 沙箱（fixer `run` 的内核级边界；1–2 天）——暂缓
 - 现在不做的理由：fixer 目前只跑本仓库/自有代码，触发路径不存在；固定成本大（wrap spawn + 证明本仓库 `npm test`
-  在沙箱内仍跑通 + 降级标注 + 7 个探针），长期税是每次验证都从 namespace 过，多一类"工具坏了"式的沉默故障
+  在沙箱内仍跑通 + fail-closed 拒绝路径 + 7 个探针），长期税是每次验证都从 namespace 过，多一类"工具坏了"式的沉默故障
   （重定向 HOME 已经让 herdr 默认 socket 落空过一次）。
 - **任一条件成立就开工**：① 出现"让 fixer 改/验第三方仓库"的常规任务；② fixer 任务必须以外部 issue/PR/网页文本为主输入；
   ③ 任何一次真实越界（脚本写到 workspace 外、意外删除、报告带出敏感内容）。
 - 要挡的（现状已核实）：绝对路径读真实 home（`auth.json`、`.ssh/id_*`、gh hosts）、网络外传、脚本写 workspace 之外、
   读其它项目与 `/mnt/c`。已闭环：凭证 env（allowlist）、孤儿进程（进程组 + `/proc` starttime 校验）、嵌套委派。
-- 开工直接用这组已拍板的默认值：默认断网（`PI_SIGMA_RUN_NETWORK=1` 才放行并标 `sandbox=net-on`）；最小 bind 而非
-  `--ro-bind / /`；不 bind `/mnt/c`；缺 bwrap 时降级执行并标 `sandbox=unavailable`（`PI_SIGMA_RUN_SANDBOX=require` 则拒跑）；
-  ro-bind 只自动收集 workspace 符号链接；bwrap 放最外层（策略层保持纯函数）。
-- 已实测的前提（省一天）：本机 `/usr/bin/bwrap` 在、unprivileged userns 可用，`--unshare-net`/`--clearenv`/`--ro-bind` 全工作（WSL2）；
-  node/npm 在 `/usr` 下，最小 bind 即可跑；不 bind `/home` 时真实 home 在沙箱内不存在（这条直接消灭威胁）。
-  **本仓库 `node_modules/@earendil-works/*` 是指向 `~/.npm-global` 的符号链接，最小 bind 会让 `npm test` 直接挂**——
-  必须把符号链接的 realpath 逐个只读 bind 进去，这是硬性要求不是优化。
+- **已确定的新边界（取代下方旧的"降级/自动收集"设想，实施时按此执行）**：
+  - 底层用 `bwrap`，安全处理借鉴 Codex 的做法，外面套一层薄适配；范围**仅 fixer 的 `run`、仅 Linux/WSL2**。
+  - **fail-closed**：bwrap 不可用或初始化失败一律拒绝执行，**绝不自动裸跑**（取代旧的 `sandbox=unavailable` 降级设想）。
+  - 第一版**始终断网，没有 net-on 开关、没有域名代理**。
+  - 只放行一份**系统依赖最小固定清单**；仓外依赖只读，且必须**已有显式授权**；**symlink 不自动扩权**
+    （取代旧的"自动收集并绑定所有依赖目标"）。
+  - workspace 可写，但敏感文件 / 禁写子路径仍需保护；**不把 whole bind 当成完整隔离**。
+  - 保留 argv、stdout、退出码、超时/取消语义。
+  - bwrap 放最外层，策略层保持纯函数。
+- 历史记录（**非本轮验证**）：本机 `/usr/bin/bwrap` 在、unprivileged userns 可用，`--unshare-net`/`--clearenv`/`--ro-bind` 曾实测工作（WSL2）；
+  node/npm 在 `/usr` 下；不 bind `/home` 时真实 home 在沙箱内不存在。以上只是**历史事实记录**，具体兼容性待用户要求验收时再验，**不主动探测、不安装**。
+  **本仓库 `node_modules/@earendil-works/*` 是指向 `~/.npm-global` 的符号链接**——按新边界，symlink 不自动扩权：
+  这些仓外目标只有在**已有显式授权**时才只读 bind；否则沙箱内会因缺依赖而 fail-closed 拒绝，不能靠自动 realpath 收集绕过。
 - 落点与验收：`runtime/child/fixer-exec.ts`（探测 bwrap、组装 bind 列表、包装 spawn、结果头标注）+ `path-policy.ts`
-  新增"符号链接 realpath 收集"纯函数 + 新的 `test/fixer-sandbox.test.ts` 七条探针（凭证不外泄 / HOME 掩蔽得 ENOENT /
-  网络默认关 / workspace rw 而外部只读 / **本仓库 `npm test` 在沙箱内跑通** / 超时后 namespace 无存活进程 / 降级标注与 require 拒跑）。
-  不做 seccomp、cgroup 限额、非 Linux 原生沙箱（降级覆盖即可）。待实测：`idle-run` 的 `setsid` 与 `--unshare-pid` 的包装顺序。
+  新增"显式授权目标收集"纯函数（**不跟随 symlink 自动扩权**）+ 新的 `test/fixer-sandbox.test.ts` 探针（凭证不外泄 / HOME 掩蔽得 ENOENT /
+  始终断网 / workspace rw 而外部只读 / **仅在依赖已有显式授权时**本仓库 `npm test` 在沙箱内跑通 / 超时后 namespace 无存活进程 /
+  bwrap 不可用或初始化失败一律拒绝（fail-closed，无降级））。
+  不做 seccomp、cgroup 限额、非 Linux 原生沙箱。待实测：`idle-run` 的 `setsid` 与 `--unshare-pid` 的包装顺序。
+  **不实现沙箱，不安装 bwrap、不主动探测**；具体兼容待用户请求验收。
 - 沙箱会**放大"默认路径发现"类故障**：靠 `$HOME` 或默认 socket 找东西的 CLI 会静默失效，这类路径必须显式传入或 bind 回沙箱，
   否则 fixer 的验证会以"工具坏了"的形式骗过报告。
 
@@ -141,6 +149,8 @@
   方向始终是 **缺证据 = 抬标**（孩子死 → token 过期 → 照旧报）。
 - **模型降级链（已实现）的"不做"清单**：不并行赛马、不按成本/延迟路由、不做跨任务记忆；报告非空不换；
   `wall_timeout`/取消/权限拒绝/档案损坏不换；revive 不推进；**不给孩子任何"我的顺位"信息**；不新增失败类别。
+- **自动重试交接**：新 sibling 不恢复 transcript，但会收到上一 attempt 的有限事实与副作用未知提示；原 Task 和权限不变。
+  失败不等于零修改；不自动回滚、不假定文件归属、不把前次报告当指令或验证结论，首次派发与手动续跑不加此块。
 - **模型优先级**：显式 `model` 参数 > `/pi-sigma` 覆盖（`~/.pi/agent/pi-sigma.json`，存盘即生效、不需 reload）>
   档案 `model:` > 父会话。覆盖项没过 spawn 前校验时大声丢弃并回落到档案 pin；配置坏掉 = "无覆盖" + 一条告警。
 - **tab 台账规则**：`mine`/`owned-live` 永不 prune；存在性只看全局 `tab list`（带 `--workspace` 的会把"本工作区没有"
@@ -183,3 +193,49 @@ git show $D^:doc/pi-agent-constraints-hardening-report.md  # 硬约束固化报�
 ```
 
 更早的 `DESIGN.md` / `DESIGN-v2.md` 同理（代码注释里的 `§x` / `D-number` 是历史考古指针）。
+
+## 7. 改进路线（非沙箱，按优先级）
+
+沙箱不在本轮路线内（§3.1 只同步边界，不实现、不探测）。以下写清**目标 / 边界 / 完成标准**；
+其中 P1a 实现与测试代码已落盘、待用户要求验证；P1b/P1c 待实施，P2 是待用户拍板的去留项，P3 是体验项。
+
+### 7.1 P1a 待验证：fallback / 自动重试的工作交接
+- `runtime/task-manager.ts` → `runtime/child-prompt.ts`：仅自动 sibling 重试注入上一 attempt ID、失败类别，
+  以及至多 2000 字符的已有报告片段（标为未验证数据）；无报告时明确进度/副作用未知。不转发 runner 日志或模型顺位。
+- **边界**：不假设失败等于零修改，不编造文件归属或完成/验证结论，不自动回滚；不新增文件追踪、git 快照或持久化 schema。
+  首次派发、手动 revive/continuation、原 Task、权限根和重试预算保持原有语义。
+- **待验证**：`test/child-prompt.test.ts`、`test/model-fallback.test.ts`、`test/task-manager.phase1.test.ts` 已补交接/截断/
+  前次写入保留/权限与 Task 不变/不重放 follow-up 用例，**未运行**；模型实际是否避免重复修改仍需用户要求后的真实场景验收。
+  测试代码只能证明设计覆盖，不能提前宣称行为通过。
+
+### 7.2 P1b 待实施：分开运行终态、交付情况与验证情况
+- **目标**：把三种语义拆开——运行终态（怎么结束的）、交付情况（完成/部分/受阻）、验证情况（未执行/通过/失败）。
+  **子代理自报不等于独立验证**。
+- **边界**：先确定轻量表达，**避免重写 `TaskStatus` 状态机**；具体协议待设计。
+- **完成标准**：报告/状态能分别读出交付与验证两轴，且"自报完成"不会被当成"已验证通过"。
+
+### 7.3 P1c 待实施：权限守卫诊断 / 正常源码查询误拒
+- **目标**：区分"路径被禁止"与"搜索模式不安全 / 无法证明"，给出具体可用的窄查询建议（例如该用哪个 `glob` / 目录）。
+- **边界**：**不放松敏感路径边界**。本轮 `**/{AGENTS,CLAUDE}.md` 被拒、但精确文件名可用，是**案例**；
+  未经独立验证不得据此定为"安全误报"。
+- **完成标准**：拒绝报文能指出属于哪一类拒绝，并在可行时给出一个具体可用的替代查询。
+
+### 7.4 P2 待决项（分别写明去留问题，待用户拍板）
+- **角色 md / 内置副本单源**：去留未定——缺文件时是 fail，还是生成副本？
+- **无生产调用的 `submit` / 阻塞 `collect` 退役**：外部使用未知；若仅为测试便利的封装，可移到测试侧。
+- **reuse 窗口/容量**：当前仅"提示"还是"强制准入"（用户未选）。
+- **旧参数/旧台账兼容**：保留范围与退出条件未定（未确认是否还有旧数据用户）。
+- **task/attempt 报告副本**：先确认审计需求，**不删文件**。
+
+### 7.5 P3 体验（只有用户明确要求验证才运行）
+- `/live` 优先等待真人。
+- 插话送达 / 记录可见 / 模型实际处理的**准确状态说明**：不把 observed 当 understood。
+- 按需高价值回归场景：半写入后 fallback、ESC 续跑、collect/push 竞态、reload 恢复、自由格式 continuation。
+
+### 7.6 非目标
+- 自动角色路由、嵌套、多模型竞赛、复杂调度、新 dashboard、强行通用化 stalled/blocked。
+
+### 7.7 已完成第一批（**勿再列为待实现**）
+- runtime child-prompt 取消固定五段；main/report-card 共同构造；continuation 优先 Conclusion，否则 600 字符正文摘录。
+  测试代码已补但**未运行**。
+- 待用户要求后验证（**不虚构测试通过**）。

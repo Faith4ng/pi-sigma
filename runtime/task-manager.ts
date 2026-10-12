@@ -1481,6 +1481,9 @@ export class TaskManager {
       // profile is a static config error: an automatic sibling retry would
       // reread the same file, so no retry is attempted.
       const profile = loadRoleProfile(task.role);
+      // Automatic siblings get only the preceding attempt's recorded facts.
+      // First launches and explicit resume keep their existing envelopes.
+      const previousAttempt = runAttempt > 1 ? task.attempts.at(-1) : undefined;
       task.attemptNumber += 1;
       const attempt: AttemptRecord = {
         attemptId: createAttemptId(),
@@ -1554,9 +1557,10 @@ export class TaskManager {
             scratchRoot,
             profile,
           )
-        : makeChildPrompt(task.role, task.prompt, allowedRoots, allowedReadRoots, scratchRoot, profile);
+        : makeChildPrompt(task.role, task.prompt, allowedRoots, allowedReadRoots, scratchRoot, profile, previousAttempt);
       task.systemSnapshot = makeSystemSnapshot(task.childPrompt, [
         ...CHILD_CONTEXT_SOURCES,
+        ...(previousAttempt ? ["pi-sigma:retry-handoff"] : []),
         ...(pendingRevive?.kind === "continuation" ? ["pi-sigma:continuation-envelope"] : []),
         ...(pendingRevive && pendingRevive.kind !== "continuation" ? ["pi-sigma:revive-envelope"] : []),
         // No `pi-sigma:provider-bridge` source here: the bridge is captured and
@@ -2294,7 +2298,29 @@ async function delay(milliseconds: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-/** Extract the Conclusion section of a five-section child report for E6 continuation envelopes. */
+/** Longest prior-report excerpt an E6 continuation envelope carries. */
+const CONTINUATION_EXCERPT_LIMIT = 600;
+
+/** Normalize excerpt lines to single-space-separated text, or undefined when empty. */
+function normalizeExcerpt(lines: readonly string[]): string | undefined {
+  const text = lines.map((line) => line.trim()).filter(Boolean).join(" ").trim();
+  return text || undefined;
+}
+
+/** Apply the continuation envelope's shared length budget to a normalized excerpt. */
+function clipExcerpt(text: string): string {
+  return text.length > CONTINUATION_EXCERPT_LIMIT
+    ? `${text.slice(0, CONTINUATION_EXCERPT_LIMIT - 3)}...`
+    : text;
+}
+
+/**
+ * Summarise the prior report for an E6 continuation envelope. The Conclusion
+ * section wins when the child wrote one; otherwise the envelope carries a
+ * length-limited excerpt of the report body, because reports no longer follow a
+ * fixed five-section layout. A report with no usable body stays undefined so
+ * the envelope says the report is unavailable instead of inventing a conclusion.
+ */
 function extractConclusion(report: string): string | undefined {
   const lines = report.split(/\r?\n/);
   let capturing = false;
@@ -2308,9 +2334,14 @@ function extractConclusion(report: string): string | undefined {
     if (capturing && /^#{1,3}\s/.test(trimmed)) break;
     if (capturing && trimmed) collected.push(trimmed);
   }
-  const text = collected.join(" ").trim();
-  if (!text) return undefined;
-  return text.length > 600 ? `${text.slice(0, 597)}...` : text;
+  // Fallback: the report's own body text, with Markdown headings treated as
+  // structure rather than substance. Headingless prose, lists, and code blocks
+  // pass through the same whitespace normalization and length budget as a
+  // Conclusion section, so a report without the old fixed layout still yields
+  // an excerpt; a report that is all headings stays undefined.
+  const text = normalizeExcerpt(collected)
+    ?? normalizeExcerpt(lines.filter((line) => !/^#{1,6}\s/.test(line.trim())));
+  return text ? clipExcerpt(text) : undefined;
 }
 
 /** `tier i/n` label of one model string inside a plan, for the Model chain report section. */

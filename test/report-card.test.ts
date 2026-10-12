@@ -13,6 +13,8 @@ import {
   INTERRUPTED_CUSTOM_TYPE,
   buildCard,
   buildReportEnvelope,
+  buildResultEnvelope,
+  reportCardDetailsFromEnvelope,
   cardDetails,
   cardTone,
   CARD_LINES_DEFAULT,
@@ -27,6 +29,7 @@ import {
   expandedLines,
   formatElapsedSeconds,
   formatReportEnvelope,
+  firstReportLine,
   metaTone,
   renderCard,
   renderCardLines,
@@ -449,6 +452,137 @@ test("report envelope round-trips structured facts while preserving raw report",
   const card = buildCard(RESULT_CUSTOM_TYPE, cardDetails({}), text)!;
   assert.match(card.header, /update auth middleware/);
   assert.ok(card.metaLines.some((line) => line === "model: provider/model"));
+});
+
+test("firstReportLine picks the first non-blank line, tolerating a missing report", () => {
+  assert.equal(firstReportLine(undefined), undefined);
+  assert.equal(firstReportLine(""), undefined);
+  assert.equal(firstReportLine("\n\n  \n") , undefined);
+  assert.equal(firstReportLine("\n\n  # Conclusion\n\nthe change works"), "  # Conclusion");
+  assert.equal(firstReportLine("only line"), "only line");
+});
+
+test("buildResultEnvelope derives the summary and rawReport from the same report", () => {
+  const envelope = buildResultEnvelope({
+    kind: "result",
+    taskId: TASK_ID,
+    status: "completed",
+    report: "\n\n1. Conclusion\nthe change works",
+    actions: [],
+  });
+  // The summary source is the report's first non-blank line, like the push did.
+  assert.equal(envelope.summary, "1. Conclusion");
+  assert.equal(envelope.rawReport, "\n\n1. Conclusion\nthe change works");
+  // No fallback lines supplied means the same empty list the harvest/status used.
+  assert.deepEqual(envelope.fallbackLines, []);
+  assert.deepEqual(envelope.actions, []);
+  assert.equal(envelope.version, 1);
+});
+
+test("buildResultEnvelope keeps the harvest's missing-report substitute without faking a summary", () => {
+  const envelope = buildResultEnvelope({
+    kind: "result",
+    taskId: TASK_ID,
+    status: "failed",
+    report: undefined,
+    missingReport: "(no report artifact)",
+    actions: ["inspect with /live"],
+  });
+  assert.equal(envelope.summary, "");
+  assert.equal(envelope.rawReport, "(no report artifact)");
+  // `formatReportEnvelope` still renders the shared placeholder for the summary.
+  assert.match(formatReportEnvelope(envelope), /summary: \(no report\)/);
+  assert.deepEqual(envelope.actions, ["inspect with /live"]);
+});
+
+test("buildResultEnvelope preserves optional fields only when supplied", () => {
+  const bare = buildResultEnvelope({ kind: "result", taskId: TASK_ID, status: "completed", report: "ok", actions: [] });
+  assert.deepEqual(
+    { model: bare.model, attemptNumber: bare.attemptNumber, reviveCount: bare.reviveCount, transcriptPath: bare.transcriptPath, reportPath: bare.reportPath, error: bare.error },
+    { model: undefined, attemptNumber: undefined, reviveCount: undefined, transcriptPath: undefined, reportPath: undefined, error: undefined },
+  );
+  const full = buildResultEnvelope({
+    kind: "result", taskId: TASK_ID, role: "fixer", title: "t", status: "completed", report: "ok",
+    elapsedSeconds: 12, model: "provider/model", attemptNumber: 2, reviveCount: 1,
+    fallbackLines: ["quota — tier 1 → tier 2"], error: "boom", transcriptPath: "/tmp/child.jsonl",
+    reportPath: "/tmp/report.md", actions: [],
+  });
+  assert.equal(full.model, "provider/model");
+  assert.equal(full.attemptNumber, 2);
+  assert.equal(full.reviveCount, 1);
+  assert.deepEqual(full.fallbackLines, ["quota — tier 1 → tier 2"]);
+  assert.equal(full.error, "boom");
+  assert.equal(full.transcriptPath, "/tmp/child.jsonl");
+  assert.equal(full.reportPath, "/tmp/report.md");
+});
+
+test("reportCardDetailsFromEnvelope projects the push details from the envelope", () => {
+  const envelope = buildResultEnvelope({
+    kind: "result", taskId: TASK_ID, role: "fixer", title: "t", status: "failed", report: "boom",
+    elapsedSeconds: 12, model: "provider/model", attemptNumber: 2, reviveCount: 1,
+    fallbackLines: ["x"], error: "boom", transcriptPath: "/tmp/child.jsonl", reportPath: "/tmp/report.md",
+    actions: [],
+  });
+  assert.deepEqual(reportCardDetailsFromEnvelope(envelope, { parentSessionPath: "/tmp/parent.jsonl" }), {
+    taskId: TASK_ID,
+    role: "fixer",
+    title: "t",
+    status: "failed",
+    sessionPath: "/tmp/child.jsonl",
+    reportPath: "/tmp/report.md",
+    parentSessionPath: "/tmp/parent.jsonl",
+    elapsedSeconds: 12,
+    model: "provider/model",
+    attemptNumber: 2,
+    reviveCount: 1,
+    fallbackLines: ["x"],
+    error: "boom",
+  });
+  // The projection feeds the same card surface the raw details object did.
+  const card = buildCard(RESULT_CUSTOM_TYPE, cardDetails(reportCardDetailsFromEnvelope(envelope)), formatReportEnvelope(envelope))!;
+  assert.equal(card.header, "✗ fixer · d41d8cd9 · failed (12s) · t");
+  // `parentSessionPath` is not an envelope field: omitted it stays undefined.
+  assert.equal(reportCardDetailsFromEnvelope(envelope).parentSessionPath, undefined);
+});
+
+test("reportCardDetailsFromEnvelope leaves unavailable facts undefined and keeps model content separate", () => {
+  const envelope = buildResultEnvelope({ kind: "result", report: "body only", actions: ["inspect with /live"] });
+  const details = reportCardDetailsFromEnvelope(envelope);
+  assert.deepEqual(details, {
+    taskId: undefined,
+    role: undefined,
+    title: undefined,
+    status: undefined,
+    sessionPath: undefined,
+    reportPath: undefined,
+    parentSessionPath: undefined,
+    elapsedSeconds: undefined,
+    model: undefined,
+    attemptNumber: undefined,
+    reviveCount: undefined,
+    fallbackLines: [],
+    error: undefined,
+  });
+  assert.equal("rawReport" in details, false);
+  assert.equal("summary" in details, false);
+  assert.equal("actions" in details, false);
+  assert.equal(envelope.rawReport, "body only");
+  assert.deepEqual(envelope.actions, ["inspect with /live"]);
+});
+
+test("formatReportEnvelope preserves supplied empty and whitespace-rich result bodies verbatim", () => {
+  for (const report of ["", " \r\n\t", "\r\n  # Conclusion\r\n\r\n  body with trailing spaces  \r\n"]) {
+    const envelope = buildResultEnvelope({
+      kind: "result",
+      report,
+      missingReport: "(no report artifact)",
+      actions: [],
+    });
+    assert.equal(envelope.rawReport, report, "a supplied body is never replaced by the missing-report substitute");
+    const text = formatReportEnvelope(envelope);
+    const bodyStart = text.indexOf("[/Pi Sigma report envelope]\n\n") + "[/Pi Sigma report envelope]\n\n".length;
+    assert.equal(text.slice(bodyStart), report, "the formatter must not normalize the model's report body");
+  }
 });
 
 test("interrupted messages use the same collapsible card surface", () => {

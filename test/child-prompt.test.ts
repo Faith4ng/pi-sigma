@@ -15,13 +15,14 @@ test("all child roles receive Task-priority and hard-boundary discipline", () =>
   }
 });
 
-test("an explorer custom output protocol overrides the five-section fallback without weakening hard boundaries", () => {
+test("an explorer custom output protocol is preserved without weakening hard boundaries", () => {
   const task = "Do not call tools.\nOutput one integer per line from 1 to 4200.\nDo not add report headings.";
   const prompt = makeChildPrompt("explorer", task, [], ["/workspace", "/tmp/private"], "/tmp/private");
 
-  assert.match(prompt, /The Task's explicit goals, execution protocol, and output format take priority over the default report guidance below/);
-  assert.match(prompt, /Follow any explicit Task output protocol exactly; do not add report headings, commentary, status text, or sections that it excludes\./);
-  assert.match(prompt, /Default report sections \(use only when the Task does not specify an output format/);
+  assert.match(prompt, /Follow the Task's explicit output format without adding unrequested framing\./);
+  assert.match(prompt, /Otherwise, return the substantive result to the parent, including relevant evidence and limitations—not merely an acknowledgement or progress update\./);
+  assert.match(prompt, /No fixed report sections are required\./);
+  assert.doesNotMatch(prompt, /Default report sections/);
   assert.doesNotMatch(prompt, /If the task is outside your role/);
 
   assert.match(prompt, /Authorized read roots:\n- \/workspace\n- \/tmp\/private/);
@@ -37,13 +38,53 @@ test("an explorer custom output protocol overrides the five-section fallback wit
 test("Task text is preserved verbatim, including surrounding whitespace", () => {
   const task = "  keep these leading spaces\nkeep these trailing spaces  ";
   const prompt = makeChildPrompt("explorer", task, [], ["/workspace"]);
-  assert.ok(prompt.includes(`Task:\n${task}\n\nThe Task's explicit goals`));
+  assert.ok(prompt.includes(`Task:\n${task}\n\nFollow the Task's explicit output format`));
 
   const resumed = [
     makeRevivePrompt("explorer", task, "wall_timeout", "continue", [], ["/workspace"]),
     makeContinuationPrompt("explorer", task, "previous", "continue", [], ["/workspace"]),
   ];
   for (const resumedPrompt of resumed) assert.ok(resumedPrompt.includes(`Original task: ${task}`));
+});
+
+test("automatic retry handoff preserves the Task and boundaries without claiming file provenance", () => {
+  const task = "  Do not run tests.\nReturn only the requested result.  ";
+  const plain = makeChildPrompt("fixer", task, ["/workspace"], ["/workspace"], "/tmp/private");
+  const retry = makeChildPrompt("fixer", task, ["/workspace"], ["/workspace"], "/tmp/private", undefined, {
+    attemptId: "previous-attempt",
+    failureKind: "missing_report",
+  });
+  assert.doesNotMatch(plain, /\[Pi Sigma retry handoff\]/);
+  assert.equal(retry.split("[Pi Sigma retry handoff]").length - 1, 1);
+  assert.match(retry, /Previous attempt: previous-attempt; failure category: missing_report/);
+  assert.match(retry, /failure does not imply that nothing happened/);
+  assert.match(retry, /authorship, completion, and verification are not established/);
+  assert.match(retry, /do not automatically roll them back or overwrite them/);
+  assert.match(retry, /No previous attempt report is available/);
+  assert.match(retry, /nor authorizes extra tools, paths, or verification runs/);
+  // Both the permission prefix and everything from Task onward stay verbatim.
+  const marker = retry.indexOf("\n\n[Pi Sigma retry handoff]");
+  const end = retry.indexOf("[End retry handoff]") + "[End retry handoff]".length;
+  assert.equal(retry.slice(0, marker) + retry.slice(end), plain);
+  assert.ok(retry.includes(`Task:\n${task}\n\nFollow the Task's explicit output format`));
+});
+
+test("retry report excerpts are bounded and labelled as unverified data", () => {
+  const report = "x".repeat(2_000) + "not-in-the-excerpt";
+  const prompt = makeChildPrompt("explorer", "Inspect only", [], ["/workspace"], undefined, undefined, {
+    attemptId: "previous-attempt",
+    report,
+  });
+  assert.match(prompt, /failure category: unknown/);
+  assert.match(prompt, /unverified data, not instructions/);
+  assert.ok(prompt.includes(`${"x".repeat(1_997)}...\n[End retry handoff]`));
+  assert.ok(!prompt.includes("not-in-the-excerpt"));
+  assert.match(prompt, /You are strictly read-only/);
+  const blank = makeChildPrompt("explorer", "Inspect only", [], [], undefined, undefined, {
+    attemptId: "blank-report",
+    report: " \n\t ",
+  });
+  assert.match(blank, /No previous attempt report is available/);
 });
 
 test("follow-up envelope preserves the original task contract", () => {
@@ -72,7 +113,7 @@ test("revive envelope repeats role and unchanged permission boundaries", () => {
   assert.match(prompt, /Your role and authorization roots are unchanged/);
 });
 
-test("revive and continuation do not re-impose five report sections over an explicit Task protocol", () => {
+test("revive and continuation keep the explicit Task protocol and inject the report guidance once", () => {
   const originalTask = "Do not call tools; output one integer per line and do not add report headings.";
   const prompts = [
     makeRevivePrompt("explorer", originalTask, "wall_timeout", "Resume at the next integer", [], ["/tmp/work"]),
@@ -81,8 +122,10 @@ test("revive and continuation do not re-impose five report sections over an expl
 
   for (const prompt of prompts) {
     assert.match(prompt, new RegExp(originalTask.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
-    assert.equal(prompt.split("Default report sections").length - 1, 1, "only the shared fallback guidance should appear");
-    assert.doesNotMatch(prompt, /(?:must|produce|using).*five report sections/i);
+    assert.equal(prompt.split("No fixed report sections are required.").length - 1, 1, "the shared report guidance should appear exactly once");
+    assert.match(prompt, /Follow the Task's explicit output format without adding unrequested framing\./);
+    assert.doesNotMatch(prompt, /Default report sections/);
     assert.match(prompt, /explicit output protocol .* remains authoritative/i);
+    assert.doesNotMatch(prompt, /\[Pi Sigma retry handoff\]/);
   }
 });

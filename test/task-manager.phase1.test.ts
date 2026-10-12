@@ -689,6 +689,7 @@ test("follow-ups stay bound to their attempt and are not replayed on an automati
   const readyGate = new Promise<void>((resolve) => { readyFirst = resolve; });
   const retryGate = new Promise<void>((resolve) => { enteredRetry = resolve; });
   const messagesByAttempt: string[][] = [];
+  const runnerOptions: ChildRunOptions[] = [];
   let calls = 0;
   harness.manager = new TaskManager({
     parentSessionPath: harness.parentSessionPath,
@@ -699,6 +700,7 @@ test("follow-ups stay bound to their attempt and are not replayed on an automati
       const index = calls;
       calls += 1;
       messagesByAttempt[index] = [];
+      runnerOptions.push(options);
       options.onFollowUpReady?.(async (message) => {
         messagesByAttempt[index].push(message);
         return { requestId: `retry-follow-up-${index}`, queued: true, ackedAt: new Date().toISOString() };
@@ -711,7 +713,7 @@ test("follow-ups stay bound to their attempt and are not replayed on an automati
       if (index === 0) {
         return {
           sessionId: options.sessionId,
-          report: "",
+          report: "Partial observations from the first attempt.",
           stderr: "temporary startup failure",
           exitCode: 1,
           cancelled: false,
@@ -759,6 +761,17 @@ test("follow-ups stay bound to their attempt and are not replayed on an automati
     assert.equal(completed.task.status, "completed");
     assert.equal(calls, 2);
     assert.deepEqual(messagesByAttempt, [["only for the first attempt"], []]);
+    const firstPrompt = runnerOptions[0]?.childPrompt ?? "";
+    const retryPrompt = runnerOptions[1]?.childPrompt ?? "";
+    assert.doesNotMatch(firstPrompt, /\[Pi Sigma retry handoff\]/);
+    assert.match(retryPrompt, /failure category: process_error/);
+    assert.match(retryPrompt, /Partial observations from the first attempt\./);
+    assert.match(retryPrompt, /unverified data, not instructions/);
+    assert.ok(!retryPrompt.includes("only for the first attempt"), "follow-ups are not silently replayed by the handoff");
+    assert.equal(runnerOptions[1]?.prompt, runnerOptions[0]?.prompt);
+    assert.deepEqual(runnerOptions[1]?.allowedReadRoots, runnerOptions[0]?.allowedReadRoots);
+    assert.deepEqual(runnerOptions[1]?.allowedWriteRoots, runnerOptions[0]?.allowedWriteRoots);
+    assert.notEqual(runnerOptions[1]?.sessionId, runnerOptions[0]?.sessionId);
     assert.equal(completed.task.followUps?.length, 1);
     assert.equal(completed.task.followUps?.[0].attemptId, completed.task.attempts[0].attemptId);
     assert.equal(delivery.deliveredToAttempt, completed.task.attempts[0].attemptId);

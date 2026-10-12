@@ -11,7 +11,7 @@
  * attempts: fetch failed`, as `pane-runner.ts` stores it.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tempDir, test } from "./temp-dir.ts";
 import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
@@ -293,15 +293,24 @@ test("a provider failure with no report advances the chain: the next sibling run
   }
 });
 
-test("a task that advances can still complete on the fallback tier", async () => {
+test("a task can complete on the fallback tier without rolling back earlier workspace changes", async () => {
   const harness = createHarness({
-    result: (options, call, sessionPath) => call === 1
-      ? providerFailureResult(options, sessionPath)
-      : completedResult(options, sessionPath),
+    result: (options, call, sessionPath) => {
+      const partialFile = join(options.workspaceRoot!, "partial-work.txt");
+      if (call === 1) {
+        // Simulate a tool write before the provider fails to return a report.
+        writeFileSync(partialFile, "work already on disk", "utf8");
+        return providerFailureResult(options, sessionPath);
+      }
+      assert.equal(readFileSync(partialFile, "utf8"), "work already on disk");
+      assert.match(options.childPrompt ?? "", /Earlier attempts may already have changed the workspace/);
+      assert.ok(!(options.childPrompt ?? "").includes("partial-work.txt"), "the handoff must not invent a changed-file inventory");
+      return completedResult(options, sessionPath);
+    },
   });
   try {
     const done = await harness.manager.submit(
-      { ...spawnRequest(harness, "Advance then complete", TIER1), modelPlan: twoTierPlan() },
+      { ...spawnRequest(harness, "Advance then complete", TIER1), role: "fixer", modelPlan: twoTierPlan() },
       new AbortController().signal,
     );
     assert.equal(done.task.status, "completed");
@@ -374,7 +383,7 @@ test("the advance is persisted before the second sibling is spawned (C7)", async
 
 // ─────────────────────────── C9: the permission envelope never moves ─────────
 
-test("an advance changes nothing but the model identity: permissions, prompt and profile stay verbatim (C9)", async () => {
+test("an advance adds a retry handoff while preserving Task, permissions and profile (C9)", async () => {
   const harness = createHarness();
   try {
     await harness.manager.submit(
@@ -386,7 +395,7 @@ test("an advance changes nothing but the model identity: permissions, prompt and
     const second = harness.runnerOptions[1]!;
     // The authority-defining keys are equal key for key: same role, same
     // prompt, same session dir, same task identity, same workspace and scratch
-    // roots, same read/write envelope, same blocked roots, same child prompt,
+    // roots, same read/write envelope, same blocked roots,
     // same profile (tools + instructions), same wall clock, no provider
     // bridge, and no transcript resume on either attempt.
     const identical = [
@@ -401,7 +410,6 @@ test("an advance changes nothing but the model identity: permissions, prompt and
       "allowedReadRoots",
       "allowedWriteRoots",
       "blockedReadRoots",
-      "childPrompt",
       "profile",
       "timeoutSeconds",
       "resumeSessionPath",
@@ -409,6 +417,21 @@ test("an advance changes nothing but the model identity: permissions, prompt and
     for (const key of identical) {
       assert.deepEqual(second[key], first[key], `option key ${key} must be verbatim across tiers`);
     }
+    // Only the retry handoff is added to the effective child prompt. It does
+    // not expose model tiers, replay runner diagnostics, or replace the Task.
+    const firstPrompt = first.childPrompt ?? "";
+    const secondPrompt = second.childPrompt ?? "";
+    assert.doesNotMatch(firstPrompt, /\[Pi Sigma retry handoff\]/);
+    assert.ok(secondPrompt.includes(`Previous attempt: ${first.attemptId}; failure category: missing_report.`));
+    assert.match(secondPrompt, /No previous attempt report is available/);
+    assert.ok(!secondPrompt.includes("Error: fetch failed"));
+    assert.ok(!secondPrompt.includes(TIER1));
+    assert.ok(!secondPrompt.includes(TIER2));
+    const marker = secondPrompt.indexOf("\n\n[Pi Sigma retry handoff]");
+    const end = secondPrompt.indexOf("[End retry handoff]") + "[End retry handoff]".length;
+    assert.ok(marker >= 0);
+    assert.equal(secondPrompt.slice(0, marker) + secondPrompt.slice(end), firstPrompt);
+    assert.ok(harness.storeAtRun[1]?.at(-1)?.systemSnapshot?.sources.includes("pi-sigma:retry-handoff"));
     // `sessionLaunchPath` is built by the pane runner from the session id, never
     // by the manager: it is absent on both records here (undefined on both
     // sides of the deepEqual above), and in the real runner it differs per
