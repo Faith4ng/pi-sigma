@@ -2,6 +2,9 @@
   "name": "pi-sigma",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "pi": {
     "extensions": [
       "./runtime/main.ts"
@@ -29,6 +32,9 @@
     "link-pi-types": "bash scripts/link-pi-types.sh",
     "verify:pane:resume": "node scripts/verify-pane-resume.ts",
     "verify:pane:manager": "node scripts/verify-pane-manager.ts"
+  },
+  "dependencies": {
+    "undici": "8.10.2"
   },
   "devDependencies": {
     "@types/node": "^26.4.1",

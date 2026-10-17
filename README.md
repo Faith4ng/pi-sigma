@@ -10,6 +10,8 @@
 ## 30 秒上手
 
 ```bash
+npm ci --ignore-scripts      # 安装锁定的运行/开发依赖；不触发本包的 Pi install hook
+npm run link-pi-types        # 开发/测试：链接已安装 Pi 的类型（npm ci 会清理这些额外 symlink）
 npm run install             # = pi install . 把本仓库登记进 settings.json 的 packages
 npm run verify:install      # 校验登记生效且无旧部署残留
 npm test                    # typecheck + 全部单测，不调模型
@@ -447,7 +449,9 @@ DuckDuckGo → Exa → Tavily。Exa 与 DuckDuckGo 恒可用；Tavily 仅在非�
 - 运营商选择与出网信任来自 `pi-sigma.json`：父进程解析后转发给子进程（子进程只有环境变量这一条通道），改完下次 spawn 生效
 - 失败按 `policy | dns | timeout | tls | http | network | auth | rate_limit` 分类；顺延成功时提示统一为
   `[Pi Sigma: <failed provider> failed (<category>); served by <provider>]`，`auth` / `rate_limit` 还会附对应凭据或额度建议，且不会泄露 key
-- `web_fetch` **不走搜索运营商链**，继续使用原有直连 SSRF 守卫版 fetch
+- `web_fetch` **不走搜索运营商链**。网页/搜索每跳先校验全部 DNS 地址，然后只连接这份地址快照；HTTP(S) 代理 CONNECT 也固定 IP，原域名 Host、TLS/SNI 和证书校验保留。
+- 代理遵循大小写 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 与 `NO_PROXY`（小写优先），不支持 SOCKS/PAC，也不会因代理失败悄悄直连；fake-IP/CIDR 仍须原有显式信任。
+- 响应按解压后的字节数流式限长 2 MiB，网页标注截断、JSON/SSE 超限报错；30 秒期限覆盖 DNS、重定向、响应头与正文，结束/取消时释放本次连接。
 - 存放建议：`~/.config/zsh/secrets.zsh` + `chmod 600`；不要在交互式 shell 里直接 `export`，明文会留在 `.zsh_history`
 - 凭据改完要重启 pi：凭据取自父进程 `process.env`，`/reload` 不生效
 
@@ -462,7 +466,7 @@ DuckDuckGo → Exa → Tavily。Exa 与 DuckDuckGo 恒可用；Tavily 仅在非�
 - `~/.pi/agent/extensions/` 下**不应**再有 `pi-sigma.ts` 或 `pi-sigma-runtime`：pi 按 canonical path
   去重，散文件副本与包入口是两个不同路径，会**双载并因工具名冲突报错**（实测过）。
   `npm run verify:install` 就是钉这一条
-- 依赖自理：本扩展运行时只 import `node:*` 与 pi 自带的 `@earendil-works/*`，无第三方依赖
+- 依赖自理：Node.js ≥22.19.0，运行时另依赖锁定版本 `undici`，为 DNS 固定与代理 CONNECT 提供配套 fetch/Dispatcher；升级代码后先执行 `npm ci --ignore-scripts`。开发/测试再执行 `npm run link-pi-types`，链接 Pi 自带的 `@earendil-works/*`。
 
 > 旧部署（runtime symlink + bootstrap copy）已于本次迁移退役：`scripts/link-runtime.sh`、
 > `scripts/verify-runtime-link.sh`、`bootstrap/pi-sigma.ts` 均不再需要。

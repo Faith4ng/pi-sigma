@@ -6,6 +6,8 @@ import { isIP } from "node:net";
 import { decodeHtml, toReadableText } from "./readable-text.ts";
 import { abortable, checkRunning } from "../run-lifecycle.ts";
 import { boundedResponse, cancelResponse, requestBudget, WebResponseError, type WebResponseLimits } from "./web-response.ts";
+import { createPinnedDispatcher, pinnedFetch as fetch } from "./pinned-web-transport.ts";
+import type { Dispatcher } from "undici";
 
 const MAX_RETURN_CHARS = 300_000;
 const MAX_REDIRECTS = 5;
@@ -417,6 +419,10 @@ export async function assertSafeWebUrl(
   resolveHost: WebHostResolver = resolveHostAddresses,
   policy: EgressTrustPolicy = parseEgressTrustPolicy(),
 ): Promise<URL> {
+  return (await resolveSafeWebTarget(input, resolveHost, policy)).url;
+}
+
+async function resolveSafeWebTarget(input: string, resolveHost: WebHostResolver, policy: EgressTrustPolicy): Promise<{ url: URL; addresses: readonly string[] }> {
   let parsed: URL;
   try {
     parsed = new URL(input);
@@ -451,7 +457,7 @@ export async function assertSafeWebUrl(
       : "";
     throw new WebFetchPolicyError(`web_fetch blocked ${hostname}: ${blocked} is ${detail.reason}${remediation}`);
   }
-  return parsed;
+  return { url: parsed, addresses: [...addresses] };
 }
 
 /** Fetch with redirects disabled at the platform layer and revalidated manually. */
@@ -465,25 +471,38 @@ export async function fetchSafeUrl(
   redirectScope: SafeRedirectScope = "any-public",
   limits: WebResponseLimits = {},
 ): Promise<SafeFetchResult> {
-  const budget = requestBudget([signal, requestInit.signal], limits.timeoutMs);
+  const deadline = requestBudget([signal, requestInit.signal], limits.timeoutMs);
+  let dispatcher: Dispatcher | undefined;
+  const releaseTransport = () => {
+    const current = dispatcher; dispatcher = undefined;
+    if (current) void current.destroy().catch(() => {});
+  };
+  deadline.signal.addEventListener("abort", releaseTransport, { once: true });
+  const budget = { signal: deadline.signal, dispose() {
+    deadline.signal.removeEventListener("abort", releaseTransport);
+    deadline.dispose(); releaseTransport();
+  } };
   let current = input;
   let redirects = 0;
 
   try {
   while (true) {
     checkRunning(budget.signal);
-    current = (await abortable(assertSafeWebUrl(current, resolveHost, policy), budget.signal)).toString();
+    const target = await abortable(resolveSafeWebTarget(current, resolveHost, policy), budget.signal);
+    current = target.url.toString();
     checkRunning(budget.signal);
     let response: Response;
     try {
       const headers = new Headers(requestInit.headers);
       if (!headers.has("user-agent")) headers.set("user-agent", "pi-sigma/0.1 (research role)");
+      dispatcher = createPinnedDispatcher(target.url, target.addresses);
       const pending = fetchImpl(current, {
         ...requestInit,
         headers,
         signal: budget.signal,
         redirect: "manual",
-      });
+        dispatcher,
+      } as RequestInit & { dispatcher: Dispatcher });
       void pending.then((late) => { if (budget.signal.aborted) cancelResponse(late, budget.signal.reason); }, () => {});
       response = await abortable(pending, budget.signal);
     } catch (error) {
@@ -493,6 +512,7 @@ export async function fetchSafeUrl(
 
     const location = response.headers.get("location");
     cancelResponse(response);
+    releaseTransport();
     if (!location) throw new WebFetchPolicyError(`web_fetch received HTTP ${response.status} without a Location header`);
     if (redirects >= MAX_REDIRECTS) throw new WebFetchPolicyError(`web_fetch stopped after ${MAX_REDIRECTS} redirects`);
 
@@ -839,6 +859,18 @@ function webHost(input: string): string {
 }
 
 function classifyWebError(error: unknown): WebFailureCategory {
+  const seen = new Set<unknown>();
+  let current = error;
+  for (let depth = 0; current && !seen.has(current) && depth < 8; depth++) {
+    seen.add(current);
+    const category = classifyTransportError(current);
+    if (category !== "network") return category;
+    current = (current as { cause?: unknown })?.cause;
+  }
+  return "network";
+}
+
+function classifyTransportError(error: unknown): WebFailureCategory {
   if (error instanceof WebRequestError || error instanceof WebResponseError) return error.category;
   const value = error as { code?: unknown; name?: unknown; message?: unknown };
   const code = String(value?.code ?? "").toUpperCase();
@@ -846,7 +878,7 @@ function classifyWebError(error: unknown): WebFailureCategory {
   const message = String(value?.message ?? error).toLowerCase();
   if (["ENOTFOUND", "EAI_AGAIN", "EAI_FAIL", "ENODATA", "EAI_NODATA"].includes(code)) return "dns";
   if (name === "aborterror" || ["ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"].includes(code) || message.includes("timed out")) return "timeout";
-  if (code.startsWith("CERT_") || code.startsWith("ERR_TLS") || code === "EPROTO" || message.includes("certificate")) return "tls";
+  if (code.startsWith("CERT_") || code.startsWith("ERR_TLS") || ["EPROTO", "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN", "UNABLE_TO_VERIFY_LEAF_SIGNATURE"].includes(code) || message.includes("certificate")) return "tls";
   return "network";
 }
 

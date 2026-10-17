@@ -49,8 +49,25 @@
 - 每次 HTTP 请求独立使用 30 秒完整期限，覆盖 DNS、所有重定向、响应头和最终正文；父取消同时生效。重定向/HTTP 错误/晚到响应主动取消，超时正确进入 provider fallback；共享 Exa 初始化的其他调用者可以独立停止等待。
 - 生产路径的 Herdr gate、创建/改名/聚焦、进程检查、通知、显式中断、续跑交接、删除前检查、TTL/quit 与孤儿回收全部改为异步 CLI。同步 API 仅保留给旧探针/兼容调用，未宣称所有同步文件系统操作都已消除。
 - 存活检查合并为工作区后台探测；清扫在整个异步周期内合并，不能碰 `mine`/`owned-live`/未知进程。TTL 与 quit 共享一次关闭，旧回收 epoch 不得释放新 writer；等待标记合并最新值，终态标记不会被旧标记覆盖。创建过程中取消会等到 tab 身份返回后回收，不再启动孩子。
-- 代理/fake-IP 显式信任规则不变；连接层 DNS 绑定仍见 §2.6。仅用隔离数据、伪 Herdr 和临时进程验证，未连接真实会话或进行真实 TUI probe。最初验证借助临时 paths/resolve hook 指向本机已安装的 1.3.0；收尾检测到并行工作修改 `scripts/link-pi-types.sh` 并修复依赖 symlink，原样保留，非本轮写入。
+- 代理/fake-IP 显式信任规则不变；当时尚待修复的连接层 DNS 绑定现见 §1.2d。仅用隔离数据、伪 Herdr 和临时进程验证，未连接真实会话或进行真实 TUI probe。最初验证借助临时 paths/resolve hook 指向本机已安装的 1.3.0；收尾检测到并行工作修改 `scripts/link-pi-types.sh` 并修复依赖 symlink，原样保留，非本轮写入。
 - 最终全量 857/857 通过（0 fail / 0 skip，约 108 秒）；类型链接恢复后再次通过标准 `npm test`（857/857，约 110 秒）。typecheck、角色生成无漂移、`git diff --check` 通过。另行复测聚焦失败降级与共享回收路径 4/4 通过。
+
+### 1.2d 2026-10-17 DNS 连接绑定
+
+- `25b9ed6` 已提交上一批网络期限和低频异步化修复（Codex <codex@openai.com>）。当前范围经用户确认：待修 BUG 与现有功能验收，§3 暂缓功能仍不实现。
+- 新增锁定运行依赖 `undici`，配套 fetch/Dispatcher；每个重定向重新校验全部地址，直连 lookup 仅返回已验证快照，HTTP/HTTPS 代理 CONNECT 也固定 IP，不把目标 URL 改写成 IP，保留原 Host/SNI 与证书验证。
+- HTTP(S)/ALL_PROXY 和 NO_PROXY 保留大小写与域名/端口约定；代理凭据仅进入 CONNECT，不转发给源站。代理失败不退回裸直连；fake-IP/CIDR 的显式信任判据不变。
+- 响应结束/重定向/取消/超时销毁本跳 Dispatcher，黑洞 CONNECT 回归确认对端实际收到 FIN。fetch 嵌套 DNS/TLS/超时错误保留分类，而不是统一误报 network。
+- 本地真实 HTTP/HTTPS 连接与代理回归、既有网络策略/限长/取消/运营商回退共 50 项通过，typecheck 通过；未把本地协议服务器当作外网或真实 TUI 验收。
+- 部署增加 `npm ci --ignore-scripts`，开发/测试随后 `npm run link-pi-types`。npm 安装曾清理额外 Pi symlink，已通过链接脚本恢复到原有 1.3.0 目标；不改用户 Pi 设置或真实会话。
+
+### 1.2e 2026-10-17 全量验收发现的目录与测试生命周期问题
+
+- `c3aa56e` 修复首次并发创建 `tasks.d` 的真实 EEXIST 竞态：创建赢家必须重新 lstat 确认是目录，文件/symlink 碰撞拒绝；已有叶目录的祖先 symlink 也不再漏检。31 项定向目录/台账/生命周期/工具回归与 typecheck 通过。
+- 测试目录检查器原先 120 秒只终止 npm，真实 `node --test` 子进程仍继续写入，导致提前快照和泄漏误报。现为异步启动与 300 秒硬期限，POSIX 超时回收本次独立进程组；不以扩大忽略名单消掉失败。
+- 模块级 `isolateAgentDir()` 记录本进程实际创建的目录并在退出时清理；`tempDir()` 的删除 hook 推迟到 fixture 自己的异步 teardown 之后，防止 reload fixture 的最终报告写入重新创建根目录。前者确实存在累计泄漏，后者曾稳定留下一个 reload 根目录；只清理当前测试实际分配的根，不删除已有历史临时目录。
+- 合入已有的托管 Pi 类型链接脚本修改，并补隔离仓库的版本切换/失效版本保留旧链接回归；未把链接测试写到实际 node_modules。
+- 最终标准 `npm run verify:test-temp-clean` 通过：875/875，0 fail / 0 skip（约 124 秒），新增测试目录 0、共享 claim 0；typecheck 与 `git diff --check` 通过。安装登记检查也通过。此证据不包含外网或真实 TUI 运行。
 
 ### 1.3 闸门命令（仅用户明确要求验证后执行）
 - 常规：`npm test`（生成角色 fallback + typecheck + 全部单测）· `npm run verify:test-temp-clean`（真实 `/tmp` 台账零泄漏）·
@@ -74,6 +91,7 @@
 - 未复现（11 次孤立 + 3 次满载 16 空转进程，共 14 次额外暴露全绿）；两个竞态假设已静态排除。
 - **故意不改测试**：该用例的意义就是"生产里没人 poll、interval 自己触发"，换成注入时钟会取消对真实定时器的覆盖。
 - 下次再出现：先把 `✖` 块连同 `AssertionError` / `actual` / `expected` / `at` 完整留存再动手，不要第三次"听说它抖"。
+- 2026-10-17 追加 12 次真实 interval 定向运行全部通过（与全量验收并发，无伪时钟或手动刷新 marker）；历史 `7275368` 也确认原始断言在汇总中丢失。仍未定位，不把压力测试绿灯冒充根因修复。
 
 ### 2.2 未验证（环境依赖，遇到再验，不主动排期）
 1. V4b：herdr socket 断线重连与事件丢失窗口（只测过 150s 健康窗口）。
@@ -100,10 +118,6 @@
 生命周期异常规律（≈5m20s）；attempt 1 还留下一条 22:02:44 的 ESC 中断证据，而那条不是我发的。
 若是真人手动关的/按了 ESC，这条直接删；若不是，说明有东西在关**活孩子**的 pane（嫌疑：跨进程 claim 清扫把 `owned-live`
 误判，或别的 pi 会话 sweep 越界），要用 `probe:pane` 的“别人家活 tab”分区复现后再单开一条。
-
-### 2.6 连接层 DNS 绑定仍待处理
-
-`fetchSafeUrl` 的安全校验与原生 fetch 的实际连接仍可能分别解析 DNS，存在 rebinding 窗口；完整期限与流式限长不等于连接绑定。需要可配置 lookup 的连接层及代理路径的配套实现和回归，不能用改写 URL 到 IP（破坏 TLS/SNI），或绕开现有代理/fake-IP 显式信任语义来假装修复。本轮未更换网络传输或新增依赖，此项保留。
 
 ## 3. 未做的 Feature
 
@@ -240,9 +254,8 @@ git show $D^:doc/pi-agent-constraints-hardening-report.md  # 硬约束固化报�
 
 ## 7. 待用户要求的验证
 
-本轮（角色默认单源 + `/pi-sigma` 角色 tab + 会话临时覆盖）已实现并完成静态整合，相关测试代码已补写。
-**尚未执行本轮 tests / typecheck / lint / 构建 / 真机 probes**，也未跑真实 TUI / reload / session 恢复验收。
-角色页已按紧凑行数预算收敛；实际显示与交互仍待用户要求验收，不把静态阅读或测试代码当成通过证据。
+本轮（角色默认单源 + `/pi-sigma` 角色 tab + 会话临时覆盖）已实现；2026-10-17 已执行标准全量回归、typecheck、角色生成无漂移、临时目录/共享 claim 零新增泄漏与安装登记检查，最新证据见 §1.2e。
+**真实 TUI / reload / session 恢复验收仍待逐项执行**；单元/集成回归不冒充真人终端验收。角色页虽有真实组件渲染与输入回归，实际终端显示和交互仍按下表核对，不把旧的“未执行 tests”描述继续当成现状。
 
 2026-10-17 后续回归已覆盖 runner 报告首尾空白、task/attempt artifact 的原始字节及恢复后的 status/harvest；历史旧 artifact 不改写。
 历史上曾有一轮已授权的 `npm test` 在修复旧 Pi 类型 symlink 后通过 typecheck 与 696 单测（0 fail 0 skip，约 93s）——
