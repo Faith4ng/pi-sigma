@@ -180,6 +180,67 @@ export async function main(): Promise<void> {
     assert.equal(lines(dialogLog).filter((entry) => entry.type === "ui_prompt_start").length, 5);
     assert.equal(lines(dialogLog).filter((entry) => entry.type === "ui_prompt_end").length, 5);
     assert.equal(requests.length, 2, "widgets must not call any model");
+
+    // Actual settings TUI and actual Pi reload/new/resume/fork. The fixture
+    // registers the production settings command without starting a parent task
+    // supervisor (which would run global orphan sweeps outside this fixture).
+    const parentLog = join(root, "parent-ui.jsonl");
+    const parentPane = await herdr.createChildTabAsync({ label: "sigma parent UI fixture", cwd: root,
+      env: { SIGMA_PARENT_LOG: parentLog, SIGMA_PARENT_SESSIONS: sessions } });
+    tabs.record(parentPane.tab.tab_id, parentPane.pane.pane_id);
+    const parentArgs = ["--no-extensions", "--no-context-files", "--no-skills", "--no-prompt-templates", "--no-mcp", "--model", model,
+      "--session-dir", sessions, "--session-id", randomUUID(), "-e", reporter,
+      "-e", join(import.meta.dirname, "fixtures/acceptance-parent.ts")];
+    assert.ok(await herdr.runInPaneUntil(parentPane.pane.pane_id, "true"));
+    await herdr.runInPaneAsync(parentPane.pane.pane_id, paneRunCommand(parentArgs, wrapper));
+    await until(() => lines(parentLog).some((entry) => entry.phase === "session_start"));
+    await until(async () => (await herdr!.getAsync(parentPane.pane.pane_id))?.agent_status === "idle");
+    const command = async (text: string) => { await herdr!.promptAsync(parentPane.pane.pane_id, text); };
+    const key = async (value: string) => { await herdrCliAsync(["agent", "send-keys", parentPane.pane.pane_id, value]); await sleep(120); };
+    const screen = () => herdr!.readPaneAsync(parentPane.pane.pane_id, 40, "visible");
+    const inspect = async () => {
+      const count = lines(parentLog).filter((entry) => entry.phase === "inspect").length;
+      await command("/sigma-fixture-inspect");
+      await until(() => lines(parentLog).filter((entry) => entry.phase === "inspect").length > count);
+      return lines(parentLog).filter((entry) => entry.phase === "inspect").at(-1);
+    };
+    await command("/pi-sigma");
+    await until(async () => /Pi Sigma/.test(await screen()));
+    const configPath = join(agentDir, "pi-sigma.json");
+    const globalBefore = existsSync(configPath) ? readFileSync(configPath, "utf8") : undefined;
+    await key("down"); await key("down"); await key("enter");
+    await until(async () => /provider:/.test(await screen()));
+    for (const char of model) await key(char);
+    await key("enter");
+    await key("esc");
+    const original = await inspect();
+    assert.equal(original.roles.explorer.model, model);
+    assert.equal(existsSync(configPath) ? readFileSync(configPath, "utf8") : undefined, globalBefore, "temporary UI edits must not change global config");
+    pass("real role settings UI edits this session's model without writing persistent defaults");
+    // Flush the in-memory entry via a genuine local-model user/assistant turn.
+    await command("Persist this local fixture session. Do not use tools.");
+    await until(() => lines(parentLog).some((entry) => entry.phase === "agent_end"));
+    const durable = await inspect(); assert.ok(durable.sessionPath && existsSync(durable.sessionPath));
+    const starts = lines(parentLog).filter((entry) => entry.phase === "session_start").length;
+    await command("/reload");
+    await until(() => lines(parentLog).filter((entry) => entry.phase === "session_start").length > starts);
+    const reloaded = await inspect();
+    assert.equal(reloaded.sessionId, original.sessionId); assert.equal(reloaded.roles.explorer.model, model);
+    pass("real Pi reload preserves the session-owned role override");
+    await command("/sigma-fixture-new");
+    await until(() => lines(parentLog).some((entry) => entry.phase === "new"));
+    const fresh = await inspect();
+    assert.notEqual(fresh.sessionId, original.sessionId); assert.deepEqual(fresh.roles, {});
+    await command(`/sigma-fixture-resume ${durable.sessionPath}`);
+    await until(() => lines(parentLog).some((entry) => entry.phase === "resumed"));
+    const restored = await inspect();
+    assert.equal(restored.sessionId, original.sessionId); assert.equal(restored.roles.explorer.model, model);
+    await command("/sigma-fixture-fork");
+    await until(() => lines(parentLog).some((entry) => entry.phase === "forked"));
+    const forked = await inspect();
+    assert.notEqual(forked.sessionId, original.sessionId); assert.deepEqual(forked.roles, {});
+    assert.equal(requests.length, 3, "only the explicit local fixture bootstrap may call a model");
+    pass("real new/fork sessions do not inherit temporary roles; restoring the original session does");
     writeFileSync(join(root, "result.json"), JSON.stringify({ checks, bytes: Buffer.byteLength(expected), sha256: hash(expected), requests: requests.length }, null, 2));
   } catch (error) {
     console.error("ACCEPTANCE FAILED", error);

@@ -4,6 +4,7 @@ import { test } from "./temp-dir.ts";
 
 const source = readFileSync(new URL("../scripts/probe-local-acceptance.ts", import.meta.url), "utf8");
 const fixture = readFileSync(new URL("../scripts/fixtures/acceptance-dialogs.ts", import.meta.url), "utf8");
+const parent = readFileSync(new URL("../scripts/fixtures/acceptance-parent.ts", import.meta.url), "utf8");
 
 test("real acceptance keeps model config private and uses only a loopback fixture", () => {
   assert.match(source, /http:\/\/127\.0\.0\.1:/);
@@ -27,4 +28,14 @@ test("real reconnect acceptance cuts only its own relay sockets and bounds the r
   assert.doesNotMatch(source, /["'](?:restart|shutdown)["']|startsWith\("σ"\)/);
   assert.match(source, /remaining\.length === 0/);
   assert.match(source, /tabs\.record\(created\.tab\.tab_id, created\.root_pane\.pane_id\)/);
+});
+
+test("parent acceptance uses the production role command and replacement-session SDK contexts", () => {
+  assert.match(parent, /registerRoleSettingsCommand\(pi\)/);
+  assert.match(parent, /readSessionRoleOverrides\(ctx\.sessionManager\)/);
+  assert.equal(parent.match(/withSession: async \(next\)/g)?.length, 3);
+  assert.doesNotMatch(parent, /__testOnly|registerProvider|registerNativeProvider/);
+  assert.match(source, /reloaded\.sessionId, original\.sessionId/);
+  assert.match(source, /forked\.roles, \{\}/);
+  assert.match(source, /global config/);
 });

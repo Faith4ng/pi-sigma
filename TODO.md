@@ -109,7 +109,7 @@
 1. V4b：通过私有 Unix relay 仅切断本次客户端，确认真实 Herdr 自动重连并恢复订阅，收到精确测试 tab 的关闭事件，独立权威快照仍可读取。未重启用户服务；断线期间的状态仍由生产轮询兜底，不宣称无损事件重放。
 2. V11：真实 Pi TUI / 生产 pane runner 的 188,422 字节中文、emoji、首尾空白报告，与完整可解析 JSONL 及返回报告 SHA-256 一致；同文件续跑只新增一条 user 消息。这是明确大小的样本，不是任意长度或渲染帧率保证。
 3. V12：真实 `confirm/select/input/editor/custom` 全部观察到 child-owned 等待标签、SDK start/end 配对及 Escape 取消；测试组件无真实权限或模型调用。上游 `custom()` 不带 title，因此仍归 `sigma:prompt`。
-4. 可复跑：`node scripts/probe-local-acceptance.ts`，私有配置 + 仅 loopback 的确定性 provider，不读写用户认证/设置，不调用付费模型，不注入生产扩展白名单。成功证据位于 `/tmp/pi-sigma/local-acceptance-q7AqCE/result.json`（8 项通过）；只回收本次创建的精确 tab/workspace。
+4. 可复跑：`node scripts/probe-local-acceptance.ts`，私有配置 + 仅 loopback 的确定性 provider，不读写用户认证/设置，不调用付费模型，不注入生产扩展白名单。最新成功证据位于 `/tmp/pi-sigma/local-acceptance-olt1C0/result.json`（11 项通过，含下方角色 TUI 生命周期）；只回收本次创建的精确 tab/workspace。
 
 ### 2.3 已知边界（不是待修，但也别当成"已加固"）
 1. **fixer 的 `run` = 本用户的全部权限**：`node <自造脚本>` 以完整 OS 用户权限运行，删写根外的路径、读 `auth.json`/`.ssh` 都不受 read/write roots 约束（`npm`/`git`/`herdr` 走 argv 白名单，其中 `npm` 已注入 `--ignore-scripts` 关掉 `pre*`/`post*` 生命周期钩子——hook 串由 shell 解释，这是 2026-09 收紧的一处）。
@@ -267,7 +267,7 @@ git show $D^:doc/pi-agent-constraints-hardening-report.md  # 硬约束固化报�
 ## 7. 待用户要求的验证
 
 本轮（角色默认单源 + `/pi-sigma` 角色 tab + 会话临时覆盖）已实现；2026-10-17 已执行标准全量回归、typecheck、角色生成无漂移、临时目录/共享 claim 零新增泄漏与安装登记检查，最新证据见 §1.2e。
-**真实 TUI / reload / session 恢复验收仍待逐项执行**；单元/集成回归不冒充真人终端验收。角色页虽有真实组件渲染与输入回归，实际终端显示和交互仍按下表核对，不把旧的“未执行 tests”描述继续当成现状。
+真实终端新增验收：生产角色面板的 provider/model 搜索与当前会话保存，不改全局配置；真实 Pi `/reload` 保留临时值，新建/fork 不继承，同文件恢复重新生效。仅加载生产设置命令与测试记录器，不启动全局 supervisor 清扫；其余边缘组合仍按下表区分单元/集成与实际终端证据，不把局部通过写成全部验收完成。标准全量回归 884/884、0 fail/skip、新增测试目录及共享 claim 均为 0；安装检查通过（此工作区含保留的并行测试入口改动，非全部属于本批提交）。
 
 2026-10-17 后续回归已覆盖 runner 报告首尾空白、task/attempt artifact 的原始字节及恢复后的 status/harvest；历史旧 artifact 不改写。
 历史上曾有一轮已授权的 `npm test` 在修复旧 Pi 类型 symlink 后通过 typecheck 与 696 单测（0 fail 0 skip，约 93s）——
@@ -287,4 +287,4 @@ git show $D^:doc/pi-agent-constraints-hardening-report.md  # 硬约束固化报�
 | 会话临时覆盖生命周期 | 存于当前父 session custom entries，按 `ownerSessionId` 隔离；reload/同 session resume 保留、新建/fork 不继承、branch 导航不撤销；首条 user/assistant 前仅内存、随首条消息 flush，空会话退出无可恢复文件 |
 | 角色 tab 交互 | 选角色 → 选范围（当前会话/默认配置）→ 独立改 model/thinking；显示范围/生效/每轴来源；provider 与模型分开、可搜索、可清除临时值；默认被 session 遮盖有提示；非角色 tab 不变 |
 
-**本轮不做**：§2 的环境依赖问题、§3 暂缓功能、沙箱实现/安装/探测；也不增加自动角色路由、嵌套、模型竞赛、复杂调度、新 dashboard 或通用 stalled/blocked 框架。
+**本轮不做**：§3 暂缓功能、沙箱实现/安装/探测；也不增加自动角色路由、嵌套、模型竞赛、复杂调度、新 dashboard 或通用 stalled/blocked 框架。用户已明确授权待修 BUG 与现有功能验收，§2 环境验收不再排除。
