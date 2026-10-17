@@ -1625,6 +1625,8 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
     for (const listener of listeners) listener();
   };
   let lastSeenStatus = agent.agent_status;
+  let socketRecoveryGeneration = 0;
+  let primedSocketGeneration = 0;
   let blockedDetail: string | null = null;
   let lastGenerationToken: string | undefined;
 
@@ -1729,7 +1731,11 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
     }).catch((error) => { note(`exit event could not be confirmed: ${String(error)}`); wake(); });
     } catch (error) { note(`exit event could not be confirmed: ${String(error)}`); wake(); }
   });
-  socket.on("reconnected", () => note("herdr socket reconnected"));
+  socket.on("reconnected", () => {
+    note("herdr socket reconnected; refreshing authoritative pane state");
+    socketRecoveryGeneration++;
+    wake();
+  });
 
   // ── delivery ─────────────────────────────────────────────────────────────
   const useFileReference = brief.length > DIRECT_PROMPT_LIMIT;
@@ -2047,7 +2053,15 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
       break;
     }
 
+    const snapshotSocketGeneration = socketRecoveryGeneration;
     const current = await abortable(herdr.getAsync(agentTarget, options.signal), options.signal);
+    if (current && snapshotSocketGeneration === socketRecoveryGeneration && snapshotSocketGeneration > primedSocketGeneration) {
+      // A restarted server may reset its sequence counter. Reconcile from the
+      // authoritative snapshot rather than retaining the old connection's
+      // watermark or accepting its replay backlog as fresh task activity.
+      socket.prime(paneId!, current.state_change_seq);
+      primedSocketGeneration = snapshotSocketGeneration;
+    }
     const statusName = current?.agent_status ?? "unknown";
     sessionPath = current?.agent_session?.value ?? sessionPath;
     await detectInterruptEvidence();

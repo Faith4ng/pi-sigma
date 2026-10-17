@@ -14,6 +14,7 @@
  * window and the post-loop fallback block are production code.
  */
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -66,6 +67,8 @@ interface Step {
   live?: boolean;
   /** Synthetic monotonic time for interrupt-attribution tests. */
   clockMs?: number;
+  reconnect?: boolean;
+  stateChangeSeq?: number;
 }
 
 interface Fake {
@@ -89,6 +92,7 @@ function makeFake(
   let delivered = false;
   let interruptIssued = false;
   let nowMs = 0;
+  let stateChangeSeq = 100;
 
   const transcript = (): string => {
     for (const name of readdirSync(sessionDir)) {
@@ -112,6 +116,8 @@ function makeFake(
     statuses.push(step.status);
     if (step.clockMs !== undefined) nowMs = step.clockMs;
     if (step.live !== undefined) live = step.live;
+    if (step.stateChangeSeq !== undefined) stateChangeSeq = step.stateChangeSeq;
+    if (step.reconnect) socket.emit("reconnected");
     if (step.append?.length) append(step.append);
     return step;
   };
@@ -122,7 +128,7 @@ function makeFake(
     // runner's `agent_session.value` shortcut matches what we are appending to.
     agent_session: { value: transcript() },
     state_labels: {},
-    state_change_seq: 1,
+    state_change_seq: stateChangeSeq,
     pane_id: "wT:pFake",
     tab_id: "wT:tFake",
   });
@@ -174,16 +180,14 @@ function makeFake(
       : (delivered ? nextStep().status : "idle")),
   };
 
-  const socket: any = {
-    on: () => {},
+  const socket: any = Object.assign(new EventEmitter(), {
     connect: async () => {},
     subscribe: async () => {},
     watch: () => {},
     unwatch: () => {},
-    prime: () => {},
+    prime: (_paneId: string, seq: number | undefined) => { notes.push(`prime ${seq}`); },
     close: () => {},
-    removeAllListeners: () => {},
-  };
+  });
   return { herdr, socket, notes, statuses, nowMs: () => nowMs };
 }
 
@@ -298,6 +302,18 @@ function envSnapshot(names: string[]): Record<string, string | undefined> {
 }
 
 // ── the defect ───────────────────────────────────────────────────────────────
+
+test("reconnect re-primes the event watermark only from a snapshot requested after recovery", async () => {
+  const { result, fake } = await drive([
+    { status: "working", reconnect: true, stateChangeSeq: 1 },
+    { status: "working", stateChangeSeq: 2 },
+    { status: "idle", append: [assistant(text("recovered report"))] },
+  ]);
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(result.report, "recovered report");
+  assert.deepEqual(fake.notes.filter((note) => note.startsWith("prime ")), ["prime 100", "prime 2"]);
+  assert.match(result.stderr, /refreshing authoritative pane state/);
+});
 
 test("a mid-run done keeps polling and still returns the report the child writes later", async () => {
   const { result, phases, fake } = await drive([

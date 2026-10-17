@@ -137,3 +137,45 @@ test("the first subscribe on a disconnected client sends one request, not duplic
   await subscribing;
   assert.equal(h.transports[0].writes.length, 1);
 });
+
+test("reconnect waits for subscription acknowledgement before reporting recovery, including explicit connect", async (t) => {
+  const h = setup(t); await h.connect();
+  await h.client.subscribe([{ type: "pane.exited" }]);
+  h.transports[0].destroy(); await nextTurn();
+  let recovered = 0, connected = false;
+  h.client.on("reconnected", () => recovered++);
+  const pending = h.client.connect().then(() => { connected = true; });
+  const replacement = h.transports[1]; replacement.autoReply = false;
+  replacement.emit("connect");
+  const second = h.client.connect();
+  await nextTurn();
+  assert.equal(connected, false);
+  assert.equal(recovered, 0);
+  assert.equal(replacement.writes.length, 1);
+  replacement.emit("data", Buffer.from(JSON.stringify({ id: replacement.writes[0].id, result: { ok: true } }) + "\n"));
+  await Promise.all([pending, second]);
+  assert.equal(connected, true);
+  assert.equal(recovered, 1);
+});
+
+test("a rejected subscription restore closes the replacement and preserves the retry budget", async (t) => {
+  const h = setup(t); await h.connect();
+  await h.client.subscribe([{ type: "pane.exited" }]);
+  h.transports[0].destroy(); await nextTurn();
+  (h.client as any).reconnectAttempts = 4;
+  let recovered = 0;
+  h.client.on("reconnected", () => recovered++);
+  const pending = h.client.connect();
+  const rejected = assert.rejects(pending, /subscription denied/);
+  const replacement = h.transports[1]; replacement.autoReply = false;
+  replacement.emit("connect");
+  replacement.emit("data", Buffer.from(JSON.stringify({ id: replacement.writes[0].id, error: { code: "denied", message: "subscription denied" } }) + "\n"));
+  await rejected; await nextTurn();
+  assert.equal(replacement.destroyed, true);
+  assert.equal(recovered, 0);
+  assert.equal((h.client as any).reconnectAttempts, 5, "failed restore schedules another bounded attempt, not a fresh retry budget");
+  assert.ok((h.client as any).reconnectTimer);
+  await h.connect();
+  assert.equal(recovered, 1);
+  assert.equal((h.client as any).reconnectAttempts, 0);
+});

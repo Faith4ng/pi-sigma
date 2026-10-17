@@ -69,6 +69,12 @@
 - 合入已有的托管 Pi 类型链接脚本修改，并补隔离仓库的版本切换/失效版本保留旧链接回归；未把链接测试写到实际 node_modules。
 - 最终标准 `npm run verify:test-temp-clean` 通过：875/875，0 fail / 0 skip（约 124 秒），新增测试目录 0、共享 claim 0；typecheck 与 `git diff --check` 通过。安装登记检查也通过。此证据不包含外网或真实 TUI 运行。
 
+### 1.2f 2026-10-17 重连恢复
+
+- 重连等待 `events.subscribe` 确认后才报告恢复，订阅拒绝/超时销毁连接并保留有限重试预算；显式重连也发出恢复事件，不吞恢复失败。
+- 生产监督循环被恢复事件唤醒，从恢复后发起的权威快照重新建立事件序号基线；恢复前仍在飞的快照不能覆盖新基线。状态与等待说明仍以轮询和 transcript 为准，不假定服务端补发丢失事件。
+- socket/Herdr 定向回归 41/41，通过生产循环重连回归与 typecheck；真实 socket 断连验收仍待单独记录，不以模拟传输测试替代。
+
 ### 1.3 闸门命令（仅用户明确要求验证后执行）
 - 常规：`npm test`（生成角色 fallback + typecheck + 全部单测）· `npm run verify:test-temp-clean`（真实 `/tmp` 台账零泄漏）·
   `npm run verify:install`（path source 包登记无重复加载）。

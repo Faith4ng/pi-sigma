@@ -1274,8 +1274,8 @@ export class HerdrSocket extends EventEmitter {
 
   connect(): Promise<void> {
     if (this.closed) return Promise.reject(new HerdrError("herdr socket is closed", "socket_closed"));
-    if (this.socket && !this.socket.destroyed) return Promise.resolve();
     if (this.connecting) return this.connecting;
+    if (this.socket && !this.socket.destroyed) return Promise.resolve();
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
     const work = new Promise<void>((resolve, reject) => {
       const socket = net.createConnection(this.socketPath);
@@ -1302,17 +1302,29 @@ export class HerdrSocket extends EventEmitter {
         this.buffer = "";
         this.decoder = new StringDecoder("utf8");
         if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
-        this.reconnectAttempts = 0;
-        this.reconnectDelayMs = 1_000;
         socket.on("data", (chunk) => { if (this.socket === socket) this.consume(chunk as Buffer); });
         socket.on("error", (error) => { if (this.socket === socket) this.emit("socket_error", error); });
         socket.on("close", () => this.handleClose(socket));
         const restoreSubscriptions = this.everConnected;
         this.everConnected = true;
-        if (restoreSubscriptions && this.subscriptions.length) {
-          this.request("events.subscribe", { subscriptions: this.subscriptions }).catch(() => {});
-        }
-        resolve();
+        const ready = restoreSubscriptions && this.subscriptions.length
+          ? this.request("events.subscribe", { subscriptions: this.subscriptions.map((subscription) => ({ ...subscription })) })
+          : Promise.resolve();
+        void ready.then(() => {
+          if (this.closed || this.socket !== socket || socket.destroyed) {
+            reject(new HerdrError("herdr socket closed before subscriptions were restored", "socket_closed"));
+            return;
+          }
+          // A TCP connection is not recovery: only reset the retry budget once
+          // the subscription acknowledgement proves the event stream is ready.
+          this.reconnectAttempts = 0;
+          this.reconnectDelayMs = 1_000;
+          resolve();
+          if (restoreSubscriptions) this.emit("reconnected");
+        }, (error) => {
+          socket.destroy();
+          reject(error);
+        });
       });
     });
     const connecting = work.finally(() => {
@@ -1438,6 +1450,7 @@ export class HerdrSocket extends EventEmitter {
    */
   prime(paneId: string, stateChangeSeq: number | undefined): void {
     if (typeof stateChangeSeq === "number") this.lastSeq.set(paneId, stateChangeSeq);
+    else this.lastSeq.delete(paneId);
   }
 
   subscribe(subscriptions: Subscription[]): Promise<any> {
@@ -1513,13 +1526,7 @@ export class HerdrSocket extends EventEmitter {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.closed || (this.socket && !this.socket.destroyed)) return;
-      this.connect().then(
-        () => {
-          // Listeners MUST re-prime per-pane seq after this fires.
-          this.emit("reconnected");
-        },
-        () => this.scheduleReconnect(),
-      );
+      this.connect().catch(() => this.scheduleReconnect());
     }, delay);
     this.reconnectTimer.unref?.();
   }
