@@ -10,7 +10,7 @@
  * The rules live in `runtime/blocked-policy.ts` (pure) and
  * `runtime/push-notify.ts#BlockedWaitNotifier` (the one class with a clock);
  * the transport is `runtime/child/blocked-bridge.ts` and is covered by
- * `npm run probe:blocked`, not by unit tests.
+ * `node scripts/probe-blocked.ts`, not by unit tests.
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";

@@ -10,16 +10,21 @@
 ## 30 秒上手
 
 ```bash
-npm ci --ignore-scripts      # 安装锁定的运行/开发依赖；不触发本包的 Pi install hook
-npm run link-pi-types        # 开发/测试：链接已安装 Pi 的类型（npm ci 会清理这些额外 symlink）
-npm run install             # = pi install . 把本仓库登记进 settings.json 的 packages
-npm run verify:install      # 校验登记生效且无旧部署残留
-npm test                    # typecheck + 全部单测，不调模型
+# 需要 Node.js ≥22.19.0；验证/生成/类型检查都不经过 npm。npm 只用来装依赖：
+# 开发期是 typescript + @types/node，运行期只有 undici（pi 加载扩展时从本仓库解析）。
+npm ci --ignore-scripts         # 装上述依赖；不执行任何包的生命周期脚本
+bash scripts/link-pi-types.sh   # 链接已安装 Pi 的类型（npm ci 会清掉这些额外 symlink）
+pi install .                    # 把本仓库登记进 settings.json 的 packages
+bash scripts/check-install.sh   # 校验登记生效且无旧部署残留
+bash scripts/test.sh            # 角色漂移检查 + typecheck + 全部单测
 ```
+
+`package.json` 里保留了同名 npm scripts（`npm test`、`npm run typecheck` 等），它们只是**别名**，
+内部调用的就是上面这些 shell/node 入口；验证本身不经过 npm，也不触发它的 `pre*`/`post*` 钩子。
 
 然后在当前 pi 会话里执行 `/reload`（改 `runtime/` 任何文件都只需 `/reload`，入口也在其中）。
 新增工具同时修改代码白名单与角色档案后，必须先 reload 再派发；旧父进程会把档案里的新工具名拒为 unknown tool。
-验证它真的活着：`npm run probe:pane`（**会真调模型**，约 1 分钟，20 项检查）。
+验证它真的活着：`node scripts/probe-pane-runner.ts`（**会真调模型**，约 1 分钟，20 项检查）。
 
 ## 你会用到的工具与命令
 
@@ -135,8 +140,8 @@ socket 共享连接中的一次拨号、逐字节保留 UTF-8 状态，重连丢
 角色档案在 [`runtime/agents/`](./runtime/agents/)（`explorer.md` / `librarian.md` / `fixer.md`），
 frontmatter 的 `tools` 是**唯一真相源**——它同时决定 `--tools` 和 `PI_SIGMA_ALLOWED_TOOLS`，两处同源由测试钉住。
 档案正文与 `tools` 仍是**唯一人工维护源**；`modelFallbacks:` 也继续在档案中声明，但不纳入生成表。缺文件时的工具/正文 fallback 表由
-`npm run generate:roles`（`scripts/generate-role-fallbacks.ts`）生成到 `runtime/generated/role-fallbacks.ts`，
-`npm test` / `npm run typecheck` 会自动先跑这一步；改完档案记得重新生成。
+`node scripts/generate-role-fallbacks.ts` 生成到 `runtime/generated/role-fallbacks.ts`。
+`bash scripts/test.sh` 的第一步只做**只读**漂移检查（`--check`），不会替你重写文件；改完档案要自己再生成一次。
 
 | 角色 | 工具 | 说明 |
 |---|---|---|
@@ -462,11 +467,11 @@ DuckDuckGo → Exa → Tavily。Exa 与 DuckDuckGo 恒可用；Tavily 仅在非�
 不代装依赖、`pi update` 自动跳过**，因此：
 
 - 改 `runtime/`（含入口）→ `/reload` 即生效，无需重跑安装
-- **移动或重命名本仓库** → 重跑 `npm run install`（settings 里存的是相对 `~/.pi/agent` 的路径）
+- **移动或重命名本仓库** → 重跑 `pi install .`（settings 里存的是相对 `~/.pi/agent` 的路径）
 - `~/.pi/agent/extensions/` 下**不应**再有 `pi-sigma.ts` 或 `pi-sigma-runtime`：pi 按 canonical path
   去重，散文件副本与包入口是两个不同路径，会**双载并因工具名冲突报错**（实测过）。
-  `npm run verify:install` 就是钉这一条
-- 依赖自理：Node.js ≥22.19.0，运行时另依赖锁定版本 `undici`，为 DNS 固定与代理 CONNECT 提供配套 fetch/Dispatcher；升级代码后先执行 `npm ci --ignore-scripts`。开发/测试再执行 `npm run link-pi-types`，链接 Pi 自带的 `@earendil-works/*`。
+  `bash scripts/check-install.sh` 就是钉这一条
+- 依赖自理：Node.js ≥22.19.0，运行时另依赖锁定版本 `undici`，为 DNS 固定与代理 CONNECT 提供配套 fetch/Dispatcher；升级代码后先执行 `npm ci --ignore-scripts`。开发/测试再执行 `bash scripts/link-pi-types.sh`，链接 Pi 自带的 `@earendil-works/*`。
 
 > 旧部署（runtime symlink + bootstrap copy）已于本次迁移退役：`scripts/link-runtime.sh`、
 > `scripts/verify-runtime-link.sh`、`bootstrap/pi-sigma.ts` 均不再需要。
@@ -478,21 +483,21 @@ DuckDuckGo → Exa → Tavily。Exa 与 DuckDuckGo 恒可用；Tavily 仅在非�
 不调模型：
 
 ```bash
-npm test                          # typecheck + 单测
-npm run verify:install            # 安装态校验（packages 登记 + 入口存在 + 无旧残留）
+bash scripts/test.sh              # 角色漂移检查 + typecheck + 单测
+bash scripts/check-install.sh     # 安装态校验（packages 登记 + 入口存在 + 无旧残留）
 ```
 
 调真模型、真开 pane（会花用量，逐条按需跑）：
 
 ```bash
-npm run probe:pane                # pane runner 全量 20 项（就绪判定、投递、steer、取消、清扫）
-npm run probe:stalled             # 10 项，arm=rescued：心跳+footer 开着，健康孩子不得被抬标
-npm run probe:stalled:unrescued   # 同一段沉默，关掉那两个通道（=修复前的形态），必须抬标再自愈
-npm run probe:stalled:ab          # 两个臂连着跑，这一对才是因果结论
-npm run probe:blocked             # 23 项：等待标签 / 通知预算 / ⏸ / 谁能写标签
-npm run probe:agent-state         # 孩子状态上报（herdr lamp）
-npm run verify:pane:resume        # resume 续跑同一 transcript，恰好一次投递
-npm run verify:pane:manager       # TaskManager 驱动 pane：duplicate guard、lamp、父子链接
+node scripts/probe-pane-runner.ts    # pane runner 全量 20 项（就绪判定、投递、steer、取消、清扫）
+node scripts/probe-stalled.ts        # 10 项，arm=rescued：心跳+footer 开着，健康孩子不得被抬标
+env PI_SIGMA_PANE_LIVENESS_AFTER_MS=0 PI_SIGMA_GENERATION_BRIDGE=0 node scripts/probe-stalled.ts
+                                     # 同一段沉默，关掉那两个通道（=修复前的形态），必须抬标再自愈
+node scripts/probe-blocked.ts        # 23 项：等待标签 / 通知预算 / ⏸ / 谁能写标签
+node scripts/probe-agent-state.ts    # 孩子状态上报（herdr lamp）
+node scripts/verify-pane-resume.ts   # resume 续跑同一 transcript，恰好一次投递
+node scripts/verify-pane-manager.ts  # TaskManager 驱动 pane：duplicate guard、lamp、父子链接
 ```
 
 ## 代码仓库与备份

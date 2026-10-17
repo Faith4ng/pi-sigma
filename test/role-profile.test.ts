@@ -4,7 +4,7 @@
  * sourced from the *same* profile object the manager resolved once per attempt.
  */
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tempDir, test } from "./temp-dir.ts";
 import { CHILD_DISCIPLINE, ROLE_INSTRUCTIONS, makeChildPrompt, makeRevivePrompt } from "../runtime/child-prompt.ts";
@@ -19,7 +19,7 @@ import {
   profileFallbackNotice,
   type RoleProfile,
 } from "../runtime/role-profile.ts";
-import { GENERATED_PATH, renderRoleFallbacks } from "../scripts/generate-role-fallbacks.ts";
+import { checkRoleFallbacks, renderRoleFallbacks } from "../scripts/generate-role-fallbacks.ts";
 import { ROLES, ROLE_TOOLS, type ChildRunOptions, type SigmaRole } from "../runtime/types.ts";
 
 const base = {
@@ -184,8 +184,8 @@ test("the generated fallback module is exactly what the shipped profiles render 
   // tables are generated from them. This is the guard that they were actually
   // regenerated after the last Markdown edit — not "two human texts agree".
   const rendered = renderRoleFallbacks();
-  const committed = readFileSync(GENERATED_PATH, "utf8");
-  assert.equal(committed, rendered, "runtime/generated/role-fallbacks.ts is stale; run `npm run generate:roles`");
+  const check = checkRoleFallbacks();
+  assert.ok(check.ok, check.reason);
   // Deterministic: the same inputs always render byte-identically.
   assert.equal(renderRoleFallbacks(), rendered, "the generator must be deterministic");
 
@@ -206,6 +206,22 @@ test("the generated fallback module is exactly what the shipped profiles render 
   }
   assert.equal(loadRoleProfile("explorer").source, "file");
   for (const role of ROLES) assert.equal(loadRoleProfile(role).model, undefined);
+});
+
+test("the shared drift checker rejects stale and missing output without rewriting either", () => {
+  const path = join(tempDir("sigma-role-drift-"), "fallbacks.ts");
+  assert.equal(checkRoleFallbacks(path).ok, false);
+  assert.match(checkRoleFallbacks(path).reason!, /cannot be read/);
+  assert.equal(existsSync(path), false);
+  for (const content of ["stale fixture\n", renderRoleFallbacks()]) {
+    writeFileSync(path, content);
+    const before = statSync(path, { bigint: true });
+    const result = checkRoleFallbacks(path);
+    assert.equal(result.ok, content !== "stale fixture\n");
+    if (!result.ok) assert.match(result.reason!, /is stale/);
+    assert.equal(readFileSync(path, "utf8"), content);
+    assert.equal(statSync(path, { bigint: true }).mtimeNs, before.mtimeNs);
+  }
 });
 
 test("self_report is authorized for every shipped role and fallback without widening other capabilities", () => {

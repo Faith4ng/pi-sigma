@@ -19,8 +19,8 @@
  *   (`stalledThresholdMs`, the same seam `test/stalled.test.ts` uses) so the
  *   verdict is reachable in 20s instead of the production 180s.
  *
- * Checks (four arms of one A/B, same script - see `npm run probe:stalled:ab` and
- * `npm run probe:stalled:tool:ab`):
+ * Checks (four arms of one A/B, same script - see `scripts/test.sh`'s sibling
+ * probe commands in TODO §1.3, or the npm aliases `probe:stalled:ab`):
  *   arm `rescued`       — the shipped thinking-only shape: provider-delta
  *                         heartbeat and pane footer motion are both live.
  *   arm `unrescued`     — the pre-fix shape, reached by turning exactly those two

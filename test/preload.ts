@@ -14,8 +14,8 @@ import { isolateAgentDir } from "./isolate-agent-dir.ts";
  *   where the file is absent, then fails for anyone who has tuned that key.
  *
  * Both are silent, and both make a suite pass for one developer and fail for
- * another, so the isolation is applied here as well — from `npm test`, which
- * passes this file via `--import`, every suite is isolated whether or not it
+ * another, so the isolation is applied here as well — from `bash scripts/test.sh`,
+ * which passes this file via `--import`, every suite is isolated whether or not it
  * asked. Suites that do ask re-point the variable at their own directory, which
  * is harmless: the last one wins and each is a temp dir.
  *

@@ -1,7 +1,7 @@
 /**
  * Unit tests for the pure/deterministic parts of runtime/herdr.ts.
  *
- * The live-server behaviour is covered separately by `npm run probe:herdr`
+ * The live-server behaviour is covered separately by `node scripts/probe-herdr.ts`
  * (scripts/probe-herdr.ts); these tests pin the guards that cannot be
  * reproduced on demand against a running server — notably the backlog-replay
  * filter and derived request-id matching.

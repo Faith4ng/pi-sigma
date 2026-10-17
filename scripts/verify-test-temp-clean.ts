@@ -23,8 +23,13 @@
  */
 import { readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { tabClaimsDir } from "../runtime/tab-claims.ts";
 import { runTestProcess } from "./test-process.ts";
+
+// Direct node invocation does not get npm's implicit package-root cwd.
+// Normalize before taking snapshots or spawning the shell verification entry.
+process.chdir(join(import.meta.dirname, ".."));
 
 /** Any temp directory that looks like it belongs to a pi-sigma test. */
 const TEST_TEMP_NAME = /^(pi[-_]sigma|sigma)[-_]/;
@@ -54,21 +59,21 @@ function snapshotClaimFiles(): Set<string> {
 const before = snapshotTestTempDirectories();
 const claimsBefore = snapshotClaimFiles();
 console.log(`node: ${process.version}`);
-console.log(`test temp directories before npm test: ${before.size}`);
-console.log(`claim files before npm test: ${claimsBefore.size}`);
-const run = await runTestProcess("npm", ["test"]);
+console.log(`test temp directories before the suite: ${before.size}`);
+console.log(`claim files before the suite: ${claimsBefore.size}`);
+const run = await runTestProcess("bash", ["scripts/test.sh"]);
 const after = snapshotTestTempDirectories();
 const leaked = [...after].filter((name) => !before.has(name)).sort();
 const claimsAfter = snapshotClaimFiles();
 const leakedClaims = [...claimsAfter].filter((name) => !claimsBefore.has(name)).sort();
-console.log(`test temp directories after npm test: ${after.size}`);
+console.log(`test temp directories after the suite: ${after.size}`);
 console.log(`new test temp directories leaked: ${leaked.length}`);
 if (leaked.length > 0) console.log(leaked.join("\n"));
 console.log(`new claim files left in ${tabClaimsDir()}: ${leakedClaims.length}`);
 if (leakedClaims.length > 0) console.log(leakedClaims.join("\n"));
 
 if (run.error) {
-  console.error(`npm test could not complete: ${run.error.message}`);
+  console.error(`the test suite could not complete: ${run.error.message}`);
   process.exit(1);
 }
 if (run.status !== 0) process.exit(run.status ?? 1);

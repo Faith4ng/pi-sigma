@@ -81,13 +81,21 @@
 - 共同清理器在清单失败时仍回收已知 id；失败不冒充成功。环境保真探针只导出三个测试变量，不再把整份环境（可能含凭据）写到 `/tmp`。每次 pane 探针使用独立 session 根。
 - 3 项隔离回归与 typecheck 通过，覆盖相同标签的外部 claim / unclaimed tab、清单失败和探针入口约束。此缺陷是历史 pane 消失的可行机制，但没有当时逐条关闭日志，不能断言是 §2.5 三次事故的唯一根因。
 
+### 1.2h 2026-10-18 验证入口脱离 npm
+
+- `bash scripts/test.sh` 依次执行只读角色漂移检查、类型检查、单测；支持定向参数透传。npm scripts 只保留别名，安装登记改为显式 `pi install .` / `npm run register`，不再占用 install 生命周期钩子。依赖安装仍使用 npm，运行期依赖 `undici` 没有移除。
+- 修复零泄漏验证从子目录启动时找不到 `scripts/test.sh`；类型链接使用 `cd` + `pwd -P` 解析，不再依赖 `readlink -f`。managed 版本不符、指针缺失或损坏均明确失败，不能静默跳过。CLI 与角色测试共用 `checkRoleFallbacks()`，保留确定性检查；新增 `__pycache__/` 忽略规则。
+- 新增 10 项回归，覆盖子目录调用和失败码、缺少 `readlink -f`、版本指针异常、编译器异常退出、只读漂移检查、入口顺序及参数透传；修复前复现 6 项失败，修复后定向 33/33 通过。缺少 `readlink -f` 用隔离 shim 模拟，未声称在 macOS 真机验证。
+- 从 `test/` 执行 `node ../scripts/verify-test-temp-clean.ts`：934/934 通过，失败/跳过均 0，单测耗时 159.3s，新增临时目录和共享 claim 残留均 0；角色漂移、typecheck、安装登记检查通过。未删除已有临时目录，未操作用户现有 pane 或重启服务。
+
 ### 1.3 闸门命令（仅用户明确要求验证后执行）
-- 常规：`npm test`（生成角色 fallback + typecheck + 全部单测）· `npm run verify:test-temp-clean`（真实 `/tmp` 台账零泄漏）·
-  `npm run verify:install`（path source 包登记无重复加载）。
-- 碰 pane/herdr：`npm run probe:pane`（含"保留期回收"与"孤儿 tab 清扫"两项）。
-- 碰等待/中断：`npm run probe:blocked`（herdr 会抢跑 `done` 而任务仍存活——这正是 `PI_SIGMA_DONE_GRACE_MS` 存在的理由）、
-  `npm run probe:interrupt`。
-- 碰 stalled：`npm run probe:stalled:ab`（双臂 A/B：`rescued` 不被抬标、`unrescued` 必须抬标；单臂只是正向）。
+- 常规：`bash scripts/test.sh`（角色漂移检查 + typecheck + 全部单测）· `node scripts/verify-test-temp-clean.ts`（真实 `/tmp` 台账零泄漏）·
+  `bash scripts/check-install.sh`（path source 包登记无重复加载）。
+- 碰 pane/herdr：`node scripts/probe-pane-runner.ts`（含"保留期回收"与"孤儿 tab 清扫"两项）。
+- 碰等待/中断：`node scripts/probe-blocked.ts`（herdr 会抢跑 `done` 而任务仍存活——这正是 `PI_SIGMA_DONE_GRACE_MS` 存在的理由）、
+  `node scripts/probe-interrupt.ts`。
+- 碰 stalled：双臂 A/B —— 先 `node scripts/probe-stalled.ts`（`rescued` 不被抬标），
+  再 `env PI_SIGMA_PANE_LIVENESS_AFTER_MS=0 PI_SIGMA_GENERATION_BRIDGE=0 node scripts/probe-stalled.ts`（`unrescued` 必须抬标）；单臂只是正向。
 - **探针踩过的两个坑**：① fixture 必须把父代理意图写进 brief——裸"数到 1200"会被孩子当成"纯输出、不属只读检查角色"而拒绝，
   预算内不会出现长静默，于是 4 条断言假失败；② 预算带必须**明显小于 ~20s**，因为单个回合被 provider 输出上限封死
   （实测 4200 数 = 22.8KB / 21s，把目标提到 20000 反而 11s 就收）。
@@ -95,7 +103,7 @@
 ### 1.4 开工三步
 1. `/reload`。
 2. 阅读当前任务边界；不为“确认没问题”自行派验证任务。
-3. 只有用户明确要求验证时，才执行 `npm test` 或按 §1.3 选探针；未运行必须如实标注。
+3. 只有用户明确要求验证时，才执行 `bash scripts/test.sh` 或按 §1.3 选探针；未运行必须如实标注。
 
 ## 2. 未修的 BUG
 
@@ -236,7 +244,7 @@
   失败不等于零修改；不自动回滚、不假定文件归属、不把前次报告当指令或验证结论，首次派发与手动续跑不加此块。
 - **交付/验证只接收结构化自报**：可选 `self_report` 的两个枚举不改变 `TaskStatus` 或最终正文格式。
   只读取当前报告对应的新鲜工具配对；无声明/非法/过期为 unknown，绝不从正文、stdout 或 exitCode 猜测；自报 passed 不等于独立验证。
-- **角色单源**：`runtime/agents/*.md` 人工维护 `tools`/正文（以及 `modelFallbacks`），`npm run generate:roles` 生成 fallback；`KNOWN_CHILD_TOOLS` 仍是独立代码白名单。**角色的 model/thinking 默认不在档案里**，唯一持久源是 `settings.roles`（`~/.pi/agent/pi-sigma.json`）；档案里的 `model:` 行已退役，仅保留兼容语法解析，不参与模型选择。
+- **角色单源**：`runtime/agents/*.md` 人工维护 `tools`/正文（以及 `modelFallbacks`），`node scripts/generate-role-fallbacks.ts` 生成 fallback；`KNOWN_CHILD_TOOLS` 仍是独立代码白名单。**角色的 model/thinking 默认不在档案里**，唯一持久源是 `settings.roles`（`~/.pi/agent/pi-sigma.json`）；档案里的 `model:` 行已退役，仅保留兼容语法解析，不参与模型选择。
   旧 `model:` pin 只做**一次性逐轴迁移**（用户已有值优先，标记 `roleDefaultsVersion=1`），清除后不会旧值复活；
   文件级损坏或未知版本不自动覆盖；合法旧文档的非法模型轴告警后按旧默认补入。迁移写失败须告警，不声称已保存。
 - **兼容与审计保留**：旧参数/旧台账迁移、task 与 attempt 报告副本继续保留；本轮不设置淘汰期，不删文件。

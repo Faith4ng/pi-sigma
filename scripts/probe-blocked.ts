@@ -1,7 +1,7 @@
 /**
  * H5 acceptance probe — 「blocked 等真人」 on a REAL child pane.
  *
- *   npm run probe:blocked
+ *   node scripts/probe-blocked.ts
  *
  * `test/blocked-policy.test.ts` pins the rules and `test/pane-runner.test.ts`
  * pins that the supervisor's terminal judgement was not touched, but neither

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 
-/** Bounded test command; timeout must not leave npm's actual runner alive. */
+/** Bounded test command; timeout must not leave the real runner alive. */
 export async function runTestProcess(command: string, args: string[], timeoutMs = 300_000): Promise<{ status: number | null; error?: NodeJS.ErrnoException }> {
   const child = spawn(command, args, {
     cwd: process.cwd(), stdio: "inherit",
@@ -10,7 +10,7 @@ export async function runTestProcess(command: string, args: string[], timeoutMs 
   const timer = setTimeout(() => {
     error = Object.assign(new Error(`test command exceeded ${timeoutMs}ms`), { code: "ETIMEDOUT" });
     if (!child.pid) return;
-    // Timeout must stop npm AND node --test below it before leakage is checked.
+    // Timeout must stop the wrapper AND node --test below it before leakage is checked.
     // This detached process group contains only this invocation's descendants.
     try {
       if (process.platform === "win32") child.kill("SIGKILL");

@@ -1,7 +1,7 @@
 /**
  * Offline guards for `scripts/probe-stalled.ts`.
  *
- * The probe itself costs model calls and cannot live in `npm test`, but the
+ * The probe itself costs model calls and cannot live in `bash scripts/test.sh`, but the
  * parts of it that can rot silently are pure logic, and those are pinned here:
  *
  *  - the injected no-activity budget can never escape the 15-25s window — a

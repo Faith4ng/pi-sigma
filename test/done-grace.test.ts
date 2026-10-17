@@ -1,7 +1,7 @@
 /**
  * V13: a *mid-run* `done` must not finalize a child that is still producing.
  *
- * Measured on a real supervisor (`npm run probe:blocked`, 23/23): herdr can
+ * Measured on a real supervisor (`node scripts/probe-blocked.ts`, 23/23): herdr can
  * publish `done` while the child is still streaming
  * (`3s:idle -> 24s:working -> 25s:done -> 131s:done`, with model text still
  * landing in the pane at 131.9s), and `done` is a herdr-derived state — pi's

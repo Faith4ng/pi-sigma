@@ -1,6 +1,6 @@
 /**
  * Real-herdr acceptance for parent and human ESC interruption.
- * Run only by the parent: ~/Tools/scripts/idle-run 300 600 -- npm run probe:interrupt
+ * Run only by the parent: ~/Tools/scripts/idle-run 300 600 -- node scripts/probe-interrupt.ts
  */
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
