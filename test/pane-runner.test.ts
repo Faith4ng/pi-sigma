@@ -521,19 +521,17 @@ test("the herdr state reporter is probed across the plausible agent dirs", () =>
   }
 });
 
-// A resume must not leave two live writers on one transcript, but an absent or
-// broken herdr may only ever mean "nothing to release" — never a CLI call that
-// could throw inside the runner, and never a failed spawn.
-test("releaseTranscriptOwner degrades to a no-op", () => {
+// Unknown ownership must not authorize a second writer.
+test("releaseTranscriptOwner fails closed when ownership cannot be verified", () => {
   const offline = { available: false } as never;
-  assert.deepEqual(releaseTranscriptOwner(offline, "/tmp/sigma-unit-transcript.jsonl"), { closed: [] });
+  assert.throws(() => releaseTranscriptOwner(offline, "/tmp/sigma-unit-transcript.jsonl"), /ownership/);
   const unreachable = {
     available: true,
     listAgents: () => {
       throw new Error("herdr is gone");
     },
   } as never;
-  assert.deepEqual(releaseTranscriptOwner(unreachable, "/tmp/sigma-unit-transcript.jsonl"), { closed: [] });
+  assert.throws(() => releaseTranscriptOwner(unreachable, "/tmp/sigma-unit-transcript.jsonl"), /ownership/);
   const online = { available: true } as never;
   assert.deepEqual(releaseTranscriptOwner(online, ""), { closed: [] });
 });
@@ -844,6 +842,7 @@ test("session_shutdown quit closes retained tabs, while reload and running child
   const closed: string[] = [];
   const herdr = {
     available: true,
+    get: () => ({ agent_status: "idle" }),
     quit: (target: string) => quit.push(target),
     closeTab: (tabId: string) => closed.push(tabId),
   } as never;
@@ -882,6 +881,7 @@ test("cleanup failures reach the task progress channel without escaping", async 
   const warnings: string[] = [];
   const broken = {
     available: true,
+    get: () => ({ agent_status: "idle" }),
     quit() {},
     closeTab: () => {
       throw new Error("close RPC failed");
@@ -1084,7 +1084,7 @@ test("H5: clearing the label takes the waiting state and the tab mark down toget
     assert.equal(decodeBlockedSignal(gone).kind, null, String(gone));
   }
   // …and that one branch is what drops the marker, the phase detail and the ⏸.
-  const clear = runnerSlice("if (waitingSince === null) return;", "await socket.connect()");
+  const clear = runnerSlice("if (waitingSince === null) return;", "await abortable(socket.connect()");
   assert.match(clear, /waitingSince = null;/);
   assert.match(clear, /blockedDetail = null;/);
   assert.match(clear, /blockedCleared: true/);

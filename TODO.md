@@ -22,6 +22,16 @@
   （`origin = github.com/Faith4ng/pi-sigma`，private）；`~/backups/*.bundle` 只是同盘双保险，不算离盘。
   残余风险：只有一个 owner、无 fork、无第二份；加固办法是推第二个 host（maxwell 需开机）或开 Actions artifact。
 
+### 1.2a 2026-10-17 生命周期修复边界
+
+- 台账改为独立任务原子记录与删除 tombstone；旧总表只读兼容，坏数据拒绝覆盖。
+- 单父 supervisor / 单 transcript writer 使用非阻塞进程身份租约；历史查看改为副本。续跑的所有权未知时拒绝，不放行第二个 writer。
+- reload 复用真实运行时，不丢 controller / follow-up / 待交付报告，也不清父 abort 锁存。进程重启无法接管的活动记录 orphaned，不自动重放、不回收其 scratch。
+- 启动/投递阶段支持取消及完整 wall budget；先停止再写诊断。删除等待真实 teardown，拒绝外部 writer，回收站失败保留源文件。
+- TTL / quit 重新核对 idle/done，不能关掉用户手动续跑的孩子；不会向 transcript 输入 `/quit`。
+- 首次升级须结束旧版活动任务并重启；之后的 reload 可保留监督器，但改监督器类方法应在任务结束后重启。尚未进行真实 Herdr/TUI probe，本轮只用隔离测试验证，不把模拟后端当作真机验收。
+- 本批验证：全量 812 项通过（0 fail / 0 skip，约 112 秒），另有 typecheck、角色生成无漂移、`git diff --check` 通过。仓库 Pi 类型 symlink 仍指向已移除的 1.1.0；此次仅在临时目录用类型 paths 与 Node resolve hook 指向已安装的 1.3.0，没有修改用户依赖或真实会话。新增 `test/lifecycle-safety.test.ts`、`test/reload-lifecycle.test.ts` 覆盖多进程并发台账、损坏保护、单 writer、reload 交付与取消、启动/投递取消及回收边界。
+
 ### 1.3 闸门命令（仅用户明确要求验证后执行）
 - 常规：`npm test`（生成角色 fallback + typecheck + 全部单测）· `npm run verify:test-temp-clean`（真实 `/tmp` 台账零泄漏）·
   `npm run verify:install`（path source 包登记无重复加载）。

@@ -289,7 +289,7 @@ test("main.ts composes both degradation notices instead of only the resolver's",
   );
   // The tool description must tell the parent model this is reported, or the
   // parent has no reason to look for it.
-  assert.match(source, /could not be read[^\n]*runtime install/);
+  assert.match(source, /unreadable profiles also produce a notice/);
 });
 
 // ────────────────────────────────────── `--tools` / guard same-source wiring ──

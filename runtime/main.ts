@@ -29,6 +29,7 @@ import {
 } from "./report-card.ts";
 import { reportSuppressed } from "./timer-guard.ts";
 import { ParentPushPolicy } from "./parent-push-policy.ts";
+import { hostState } from "./host-runtime.ts";
 import {
   automaticReadRoots,
   canonicalExistingAncestor,
@@ -332,6 +333,9 @@ async function resolveSpawnContext(ctx: ExtensionContext, params: SpawnParams, s
 interface RuntimeEntry {
   key: string;
   manager: TaskManager;
+  store: StateStore;
+  blockedNotifier: BlockedWaitNotifier;
+  delivered: Set<string>;
 }
 
 export default function registerPiSigma(pi: ExtensionAPI): void {
@@ -352,7 +356,8 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
   pi.registerMessageRenderer(STALLED_CUSTOM_TYPE, renderSigmaCardMessage);
   pi.registerMessageRenderer(INTERRUPTED_CUSTOM_TYPE, renderSigmaCardMessage);
 
-  const runtimes = new Map<string, RuntimeEntry>();
+  const runtimes = hostState(`runtimes:${import.meta.dirname}`, () => new Map<string, RuntimeEntry>());
+  const attachedPushes = new Set<string>();
   /**
    * The session the *user* is currently in. Terminal results are only pushed
    * when it still matches the spawning session; `pi.sendMessage` targets the
@@ -361,7 +366,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
    */
   let activeSessionFile: string | undefined;
   let activePi: ExtensionAPI | undefined = pi;
-  const pushPolicy = new ParentPushPolicy();
+  const pushPolicy = hostState(`push-policy:${import.meta.dirname}`, () => new ParentPushPolicy());
 
   type PiMessagePayload = Parameters<ExtensionAPI["sendMessage"]>;
 
@@ -386,16 +391,15 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
     }
   };
 
-  const deliverPiMessage = (...args: PiMessagePayload): void => {
+  const deliverPiMessage = async (...args: PiMessagePayload): Promise<boolean> => {
     const api = activePi;
-    if (!api) return;
+    if (!api) return false;
     try {
-      const result = api.sendMessage(...args) as unknown;
-      if (result && typeof (result as PromiseLike<unknown>).then === "function") {
-        void Promise.resolve(result).catch(markPushDeliveryDead);
-      }
+      await api.sendMessage(...args);
+      return true;
     } catch (error) {
       markPushDeliveryDead(error);
+      return false;
     }
   };
 
@@ -431,20 +435,20 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
     if (!parent) return undefined;
     const key = resolve(parent);
     const existing = runtimes.get(key);
-    if (existing) return existing;
     // H5: one notifier per runtime (per parent session), so a session's waits
     // can never borrow another session's budget and finishing one session's wait
     // releases only its own ledger. Built *before* the manager: the manager's
     // constructor publishes the authoritative active-episode set through
     // `onBlockedEpisodesChanged` below, which must find a live notifier.
-    const blockedNotifier = new BlockedWaitNotifier((title, body, sound) => {
+    const blockedNotifier = existing?.blockedNotifier ?? new BlockedWaitNotifier((title, body, sound) => {
       new Herdr(detectContext()).notify(title, body, sound);
     });
-    const manager = new TaskManager({
+    const store = existing?.store ?? new StateStore(ctx.cwd);
+    const options: ConstructorParameters<typeof TaskManager>[0] = {
       parentSessionPath: key,
       parentCwd: ctx.cwd,
       sessionDir: ctx.sessionManager.getSessionDir(),
-      store: new StateStore(ctx.cwd),
+      store,
       runChild: runPaneChild,
       onBlockedEpisodesChanged: (episodes) => blockedNotifier.retainEpisodes(episodes),
       // P1 (stalled liveness gate): a stall is a report about a *live* child.
@@ -539,9 +543,19 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
           waitingSeconds: info.waitingSeconds,
         });
       },
-    });
-    const entry = { key, manager } satisfies RuntimeEntry;
+    };
+    const manager = existing?.manager ?? new TaskManager(options);
+    if (existing) manager.rebind(options);
+    const entry = existing ?? { key, manager, store, blockedNotifier, delivered: new Set<string>() } satisfies RuntimeEntry;
     runtimes.set(key, entry);
+    // Register after the extension finishes initialization (getRuntime is also
+    // called from tools). Reattachment does not create any child or attempt.
+    queueMicrotask(() => {
+      if (!activePi) return;
+      for (const task of manager.list()) {
+        if (task.reconciled !== true) pushTerminalResult(entry, task.taskId);
+      }
+    });
     return entry;
   };
 
@@ -572,9 +586,15 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
 
   const pushTerminalResult = (runtime: RuntimeEntry, taskId: string): void => {
     const spawnedIn = runtime.key;
+    const task = runtime.manager.get(taskId);
+    if (!task) return;
+    const roundKey = `${taskId}:${task.reviveCount ?? 0}`;
+    const subscriptionKey = `${spawnedIn}:${roundKey}`;
+    if (attachedPushes.has(subscriptionKey) || runtime.delivered.has(roundKey)) return;
+    attachedPushes.add(subscriptionKey);
     void runtime.manager
       .awaitTerminal(taskId, new AbortController().signal)
-      .then((result) => {
+      .then(async (result) => {
         if (!result) return;
         if (pushSuppressed.delete(taskId)) {
           // Already consumed through subagent_status; stay silent.
@@ -625,7 +645,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
           reportPath: task.reportPath,
           actions: task.status === "completed" ? [] : ["inspect with subagent_status", "inspect child with /live"],
         });
-        deliverPiMessage(
+        const delivered = await deliverPiMessage(
           {
             customType: RESULT_CUSTOM_TYPE,
             content: formatReportEnvelope(envelope),
@@ -637,11 +657,12 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
           },
           pushPolicy.deliveryOptions(spawnedIn, taskId, task.status === "cancelled" ? "cancelled" : task.status === "failed" ? "failed" : "result"),
         );
+        if (delivered) runtime.delivered.add(roundKey);
       })
       .catch(() => {
         // A failed push must never surface as an unhandled rejection; the board
         // still holds the terminal report for `subagent_status`.
-      });
+      }).finally(() => attachedPushes.delete(subscriptionKey));
   };
 
   const openPicker = async (
@@ -758,7 +779,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         // chain (design §7) must key off *that* model, never the one replaced.
         const resumeModel = params.model?.trim() || undefined;
         const effectiveModel = resumeModel ?? target.model;
-        const continuing = runtime.manager.revive(
+        const { completion: continuing } = runtime.manager.startRevive(
           {
             taskId: target.taskId,
             message: params.task,
@@ -772,6 +793,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
             },
           },
         );
+        if (target.status === "queued" || target.status === "running" || target.status === "starting") pushPolicy.continueChild(target.taskId);
         pushTerminalResult(runtime, target.taskId);
         void continuing.catch((error: unknown) => {
           const message = error instanceof Error ? error.message : String(error);
@@ -1182,9 +1204,13 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       // These ends have no following session_start in this process. Stop every
       // runtime's stalled-supervision tick so a timer left behind cannot keep
       // firing against a dead session. Running children are NOT touched; a
-      // reload's fresh extension instance re-arms supervision from the
-      // persisted records on its own.
+      // reload's fresh extension instance rebinds the same live manager and
+      // re-arms supervision without replacing its controllers or queue.
       for (const entry of runtimes.values()) entry.manager.disposeWatch();
+      if (event.reason === "quit") {
+        for (const entry of runtimes.values()) entry.manager.releaseOwnership();
+        runtimes.clear();
+      }
       uninstallSessionCompatibility();
     }
   });

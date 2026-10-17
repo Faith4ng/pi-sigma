@@ -407,6 +407,19 @@ test("derived error ids still resolve the pending request", async () => {
   socket.close();
 });
 
+test("closing a socket rejects every outstanding RPC instead of leaving waiters hung", async () => {
+  const socket = new HerdrSocket("/tmp/not-a-live-herdr.sock");
+  const pending = (socket as any).pending as Map<string, any>;
+  const requests = ["first", "second"].map((id) => new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject, timer: setTimeout(() => {}, 10_000) });
+  }));
+  const checks = requests.map((request) => assert.rejects(request, (error: any) => error.code === "socket_closed"));
+  socket.close(); socket.close();
+  await Promise.all(checks);
+  assert.equal(pending.size, 0);
+  await assert.rejects(socket.connect(), (error: any) => error.code === "socket_closed");
+});
+
 test("malformed lines surface as protocol_error instead of throwing", () => {
   const socket = new HerdrSocket("/tmp/definitely-not-a-herdr.sock");
   let protocolError = "";

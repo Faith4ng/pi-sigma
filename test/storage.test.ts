@@ -102,8 +102,8 @@ test("a ledger with no legacy kinds round-trips unchanged", () => {
     { attemptId: "a1", sessionId: "s1", status: "failed", failureKind: "wall_timeout", exitCode: 124, retryable: false },
   ]);
   store.upsert(task);
-  const onDisk = JSON.parse(readFileSync(store.path, "utf8"));
-  assert.equal(onDisk.tasks[task.taskId].attempts[0].failureKind, "wall_timeout");
+  const onDisk = JSON.parse(readFileSync(store.taskPath(task.taskId), "utf8"));
+  assert.equal(onDisk.task.attempts[0].failureKind, "wall_timeout");
   assert.equal(store.load().tasks[task.taskId]?.attempts[0].failureKind, "wall_timeout");
   rmSync(store.dir, { recursive: true, force: true });
   rmSync(root, { recursive: true, force: true });

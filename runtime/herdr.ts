@@ -900,10 +900,11 @@ export class Herdr {
    *    split form (`SIG""MA_DONE0`) — the echo shows the split form, the
    *    command output shows the joined form, and only the joined form matches.
    */
-  async runInPaneUntil(paneId: string, command: string, opts: { attempts?: number; timeoutMs?: number } = {}): Promise<boolean> {
+  async runInPaneUntil(paneId: string, command: string, opts: { attempts?: number; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<boolean> {
     const attempts = opts.attempts ?? 5;
     const timeoutMs = opts.timeoutMs ?? 6_000;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
+      if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("Operation aborted");
       const joined = `SIGMA_DONE${attempt}`;
       this.runInPane(paneId, `${command}; echo SIG""MA_DONE${attempt}`);
       if (this.waitPaneOutput(paneId, joined, timeoutMs)) return true;
@@ -1132,6 +1133,7 @@ export class HerdrSocket extends EventEmitter {
   }
 
   connect(): Promise<void> {
+    if (this.closed) return Promise.reject(new HerdrError("herdr socket is closed", "socket_closed"));
     if (this.socket && !this.socket.destroyed) return Promise.resolve();
     return new Promise((resolve, reject) => {
       const socket = net.createConnection(this.socketPath);
@@ -1142,6 +1144,7 @@ export class HerdrSocket extends EventEmitter {
       socket.once("error", onConnectError);
       socket.once("connect", () => {
         socket.removeListener("error", onConnectError);
+        if (this.closed) { socket.destroy(); reject(new HerdrError("herdr socket was closed during connect", "socket_closed")); return; }
         this.socket = socket;
         this.closed = false;
         // No encoding is set on the socket, so flowing-mode chunks are Buffers;
@@ -1350,7 +1353,10 @@ export class HerdrSocket extends EventEmitter {
   close(): void {
     this.closed = true;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    for (const pending of this.pending.values()) clearTimeout(pending.timer);
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new HerdrError("herdr socket closed", "socket_closed"));
+    }
     this.pending.clear();
     this.socket?.destroy();
     this.socket = null;

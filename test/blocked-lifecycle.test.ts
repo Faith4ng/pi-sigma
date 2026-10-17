@@ -688,7 +688,7 @@ test("revive retires the episode before the revived round can report", async () 
   }
 });
 
-test("a persisted live wait is published when the manager is constructed (reload/restore)", async () => {
+test("a fresh host orphans an inherited run and retires its stale wait without redispatch", async () => {
   const taskId = "cccccccc-0000-0000-0000-000000000003";
   const since = Date.now() - 30_000;
   const harness = createHarness({
@@ -725,7 +725,8 @@ test("a persisted live wait is published when the manager is constructed (reload
     runChild: async () => { throw new Error("a recovered child must not be re-dispatched"); },
   });
   try {
-    assert.deepEqual(harness.active(), [{ taskId, blockedSince: since }], "the constructor seeds the active set for a restored wait");
+    assert.deepEqual(harness.active(), [], "a new host cannot control the old process's wait");
+    assert.equal(harness.manager.get(taskId)?.status, "orphaned");
     harness.manager.disposeWatch();
   } finally {
     cleanup(harness);
@@ -793,6 +794,6 @@ test("main.ts constructs one blocked notifier per runtime and syncs it to the ma
   // The notifier must be built before the manager that synchronizes it, or its
   // constructor-time publish would reach an uninitialized callback.
   const notifierAt = MAIN_TS.indexOf("new BlockedWaitNotifier(");
-  const managerAt = MAIN_TS.indexOf("new TaskManager({");
+  const managerAt = MAIN_TS.indexOf("new TaskManager(options)");
   assert.ok(notifierAt >= 0 && managerAt >= 0 && notifierAt < managerAt, "notifier before its manager");
 });

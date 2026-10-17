@@ -17,7 +17,8 @@
  *    `runtime/blocked-policy.ts`).
  */
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -45,6 +46,10 @@ import { generationTokenToolTicks } from "./child/generation-bridge.ts";
 import { extractSelfReport } from "./self-report-transcript.ts";
 import type { ChildSelfReport } from "./self-report.ts";
 import { reportSuppressed } from "./timer-guard.ts";
+import { FileLease } from "./file-lease.ts";
+import { hostState } from "./host-runtime.ts";
+import { abortable, checkRunning } from "./run-lifecycle.ts";
+import { canonicalExistingAncestor, ensureDirectoryWithoutSymlinks, safeTempRoot } from "./path-policy.ts";
 import { ChildTranscriptReader, findSessionFile, type TranscriptEntry } from "./transcript-reader.ts";
 export { findSessionFile, newestSessionFile } from "./transcript-reader.ts";
 export type { TranscriptEntry } from "./transcript-reader.ts";
@@ -66,13 +71,14 @@ const DELIVERY_CONFIRM_MS = 20_000;
 const DELIVERY_ROUNDS = 1;
 
 /** Poll a predicate until it holds or the budget runs out. */
-async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs: number, intervalMs = 1_000): Promise<boolean> {
+async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs: number, intervalMs = 1_000, signal?: AbortSignal): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (true) {
-    if (await predicate()) return true;
+    checkRunning(signal);
+    if (await abortable(Promise.resolve(predicate()), signal)) return true;
     const remaining = deadline - Date.now();
     if (remaining <= 0) return false;
-    await new Promise((resolve) => setTimeout(resolve, Math.min(intervalMs, remaining)));
+    await abortable(new Promise((resolve) => setTimeout(resolve, Math.min(intervalMs, remaining))), signal);
   }
 }
 const POLL_MS = 1_500;
@@ -693,6 +699,7 @@ export async function waitForPaneAgent(
   herdr: Herdr,
   paneId: string,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<PaneReadiness> {
   const deadline = Date.now() + Math.max(1, timeoutMs);
   // ⚠ Two lists on purpose. `samples` holds EVERY poll and is what the
@@ -706,9 +713,10 @@ export async function waitForPaneAgent(
   const observed: string[] = [];
   let detected: Awaited<ReturnType<Herdr["getAsync"]>> | null = null;
   for (;;) {
+    checkRunning(signal);
     let agent: Awaited<ReturnType<Herdr["getAsync"]>> | null = null;
     try {
-      agent = await herdr.getAsync(paneId);
+      agent = await abortable(herdr.getAsync(paneId), signal);
     } catch {
       /* detection races our poll; keep polling */
     }
@@ -931,6 +939,7 @@ export async function openSessionTab(
   }
 
   try {
+    const snapshot = await createViewSnapshot(sessionPath);
     await herdr.startAgentAsync({
       name: agentName,
       paneId,
@@ -941,7 +950,7 @@ export async function openSessionTab(
         "--no-skills",
         "--no-prompt-templates",
         "--session",
-        sessionPath,
+        snapshot,
         "--name",
         label,
         "--tools",
@@ -959,6 +968,20 @@ export async function openSessionTab(
 
   herdr.focusTab(tabId);
   return { ok: true, label, tabId };
+}
+
+/** View-session writes are isolated from the authoritative transcript. */
+export async function createViewSnapshot(sessionPath: string): Promise<string> {
+  const raw = await readFile(sessionPath, "utf8");
+  const end = raw.indexOf("\n");
+  const header = JSON.parse(end < 0 ? raw : raw.slice(0, end));
+  if (header?.type !== "session" || typeof header.id !== "string") throw new Error("Invalid session header for view snapshot");
+  const root = join(safeTempRoot(), "pi-sigma", "views");
+  ensureDirectoryWithoutSymlinks(root);
+  const dir = mkdtempSync(join(root, "view-"));
+  const path = join(dir, `${randomUUID()}.jsonl`);
+  await writeFile(path, JSON.stringify({ ...header, id: randomUUID() }) + "\n" + (end < 0 ? "" : raw.slice(end + 1)), { mode: 0o600 });
+  return path;
 }
 
 /**
@@ -1107,15 +1130,18 @@ interface RetainedChildTab {
   tabId: string;
   timer: ReturnType<typeof setTimeout>;
   onCleanupWarning?: (message: string) => void;
+  sessionPath?: string;
+  releaseWriter?: () => void;
 }
 
-const retainedChildTabs = new Map<string, RetainedChildTab>();
+const retainedChildTabs = hostState(`retained-tabs:${import.meta.dirname}`, () => new Map<string, RetainedChildTab>());
 
-function forgetRetainedChildTab(tabId: string): void {
+function forgetRetainedChildTab(tabId: string, releaseWriter = false): void {
   const retained = retainedChildTabs.get(tabId);
   if (!retained) return;
   clearTimeout(retained.timer);
   retainedChildTabs.delete(tabId);
+  if (releaseWriter) retained.releaseWriter?.();
 }
 
 function retainFinishedChildTab(
@@ -1124,16 +1150,16 @@ function retainFinishedChildTab(
   tabId: string,
   retentionMs: number,
   onCleanupWarning?: (message: string) => void,
+  writer?: { sessionPath?: string; releaseWriter: () => void },
 ): void {
   const retained = {} as RetainedChildTab;
   const timer = setTimeout(() => {
     if (retainedChildTabs.get(tabId) !== retained) return;
-    retainedChildTabs.delete(tabId);
-    void closeLater(herdr, agentTarget, tabId, 0, onCleanupWarning).then((closed) => {
-      if (closed) releaseTabClaim(tabId);
-    });
+    void closeLater(herdr, agentTarget, tabId, 0, onCleanupWarning, true).then((closed) => {
+      if (closed) { releaseTabClaim(tabId); forgetRetainedChildTab(tabId, true); }
+    }).catch((error) => reportSuppressed("retained tab cleanup", error));
   }, retentionMs);
-  Object.assign(retained, { herdr, agentTarget, tabId, timer, onCleanupWarning });
+  Object.assign(retained, { herdr, agentTarget, tabId, timer, onCleanupWarning, ...writer });
   forgetRetainedChildTab(tabId);
   retainedChildTabs.set(tabId, retained);
   timer.unref?.();
@@ -1169,19 +1195,22 @@ function reportTabCleanupFailure(
  */
 export function closeRetainedChildTabsOnExit(): void {
   for (const retained of [...retainedChildTabs.values()]) {
-    forgetRetainedChildTab(retained.tabId);
     try {
       if (!retained.herdr.available) {
         reportTabCleanupFailure(retained, new Error("herdr unavailable"), "host quit");
         continue;
       }
+      const current = retained.herdr.get(retained.agentTarget);
+      if (!current || (current.agent_status !== "idle" && current.agent_status !== "done")) continue;
       retained.herdr.closeTab(retained.tabId);
       releaseTabClaim(retained.tabId);
+      forgetRetainedChildTab(retained.tabId, true);
     } catch (error) {
       if ((error as { code?: string })?.code === "tab_not_found") {
         // Already gone: the reclamation goal is met; release the claim so it
         // cannot strand forever (listTabs sweeps never see vanished tabs).
         releaseTabClaim(retained.tabId);
+        forgetRetainedChildTab(retained.tabId, true);
         continue;
       }
       reportTabCleanupFailure(retained, error, "host quit");
@@ -1209,32 +1238,31 @@ export function initializeChildTabReaping(): void {
  * file in a second live process — two writers, one truth, and the older process
  * has nothing left to contribute (its tab is exactly the attempt being
  * continued; `/live` already follows the newest attempt). Only a sigma-marked
- * (σ/✓) tab whose own agent reports this exact path is released; a `↺` view tab
- * a human opened is never touched, and anything unexpected degrades to a no-op
- * instead of blocking the resume.
- *
- * Conservative by design: the path must match character-for-character, because
- * a wrong match here would close a surface somebody else is watching.
+ * (σ/✓/↺) idle tab whose agent reports this canonical path is released. Unknown
+ * ownership or an active manually continued child refuses the handover.
  */
 export function releaseTranscriptOwner(
   herdr: Herdr,
   resumeSessionPath: string,
 ): { closed: string[] } {
   const closed: string[] = [];
-  if (!herdr.available || !resumeSessionPath) return { closed };
+  const closedTabs = new Set<string>();
+  if (!resumeSessionPath) return { closed };
+  if (!herdr.available) throw new Error("Cannot verify transcript ownership: herdr unavailable");
   let agents: AgentInfo[] = [];
   let tabs: TabInfo[] = [];
   try {
     agents = herdr.listAgents();
     tabs = herdr.listTabs();
-  } catch {
-    return { closed };
+  } catch (error) {
+    throw new Error(`Cannot verify transcript ownership: ${String(error)}`);
   }
   const labelByTab = new Map(tabs.map((tab) => [tab.tab_id, tab.label ?? ""]));
   for (const agent of agents) {
-    if ((agent.agent_session?.value ?? "") !== resumeSessionPath) continue;
+    if (!agent.agent_session?.value || canonicalExistingAncestor(agent.agent_session.value) !== canonicalExistingAncestor(resumeSessionPath)) continue;
     const tabLabel = labelByTab.get(agent.tab_id) ?? "";
-    if (!/^[\u03c3\u2713]/.test(tabLabel)) continue;
+    if (!/^[\u03c3\u2713\u21ba]/.test(tabLabel)) throw new Error(`Transcript is open in a human-owned tab: ${agent.tab_id}`);
+    if (agent.agent_status !== "idle" && agent.agent_status !== "done") throw new Error(`Transcript writer is still active: ${agent.tab_id}`);
     herdr.owned.claimTab(agent.tab_id);
     try {
       // Close — deliberately **not** `Herdr.quit()`: quit types `/quit` into the
@@ -1242,13 +1270,30 @@ export function releaseTranscriptOwner(
       // very transcript we are about to continue, i.e. a third prompt nobody
       // asked for. Closing the tab kills the process and writes nothing.
       herdr.closeTab(agent.tab_id);
-      forgetRetainedChildTab(agent.tab_id);
-      releaseTabClaim(agent.tab_id);
+      closedTabs.add(agent.tab_id);
       closed.push(tabLabel || agent.tab_id);
-    } catch {
-      // Another process already took it; the resume can still continue the file.
+    } catch (error) {
+      throw new Error(`Transcript owner could not be retired; resume refused: ${String(error)}`);
     } finally {
       herdr.owned.releaseTab(agent.tab_id);
+    }
+  }
+  if (herdr.listAgents().some((agent) => agent.agent_session?.value
+    && canonicalExistingAncestor(agent.agent_session.value) === canonicalExistingAncestor(resumeSessionPath))) {
+    throw new Error("Transcript still has a live writer; resume refused");
+  }
+  for (const agent of agents) {
+    if (agent.agent_session?.value && canonicalExistingAncestor(agent.agent_session.value) === canonicalExistingAncestor(resumeSessionPath)) {
+      releaseTabClaim(agent.tab_id);
+      forgetRetainedChildTab(agent.tab_id, true);
+    }
+  }
+  for (const retained of [...retainedChildTabs.values()]) {
+    if (retained.sessionPath && canonicalExistingAncestor(retained.sessionPath) === canonicalExistingAncestor(resumeSessionPath)) {
+      if (!closedTabs.has(retained.tabId) && tabs.some((tab) => tab.tab_id === retained.tabId)) {
+        throw new Error("Retained transcript owner is not observable; resume refused");
+      }
+      forgetRetainedChildTab(retained.tabId, true);
     }
   }
   return { closed };
@@ -1275,10 +1320,27 @@ export const __testOnly: {
 } = { herdrFactory: null, socketFactory: null, nowMs: null };
 
 export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunResult> {
+  const controller = new AbortController();
+  const cancel = () => controller.abort(options.signal.reason);
+  options.signal.addEventListener("abort", cancel, { once: true });
+  if (options.signal.aborted) cancel();
+  const timer = setTimeout(() => {
+    const reason = new Error("Child wall budget exhausted (including startup and delivery)");
+    reason.name = "TimeoutError";
+    controller.abort(reason);
+  }, options.timeoutSeconds * 1000);
+  timer.unref?.();
+  try { return await runPaneChildRun({ ...options, signal: controller.signal }); }
+  finally { clearTimeout(timer); options.signal.removeEventListener("abort", cancel); }
+}
+
+async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult> {
   // The pane backend never idle-kills its child — a silent stretch is reported
   // through the stalled channel (report-only) and the only exits are /live -> x
   // or the wall timeout below, which is the sole timeout backstop.
   const startedAt = new Date().toISOString();
+  if (options.signal.aborted) return { sessionId: options.sessionId, report: "", stderr: "", exitCode: 130,
+    cancelled: true, infraFailure: false, retryable: false, startedAt, finishedAt: startedAt };
   // Test-only substitution point (see `__testOnly`); null in every real run.
   const herdr = __testOnly.herdrFactory ? __testOnly.herdrFactory() : new Herdr();
   sweepChildTabsBeforeSpawn(herdr);
@@ -1298,8 +1360,8 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   // readiness gate: a pi that is *restoring* a session never passes it
   // ("timed out waiting for agent startup"), which is also why D17 resume never
   // worked. Hence the default launch mode is `pane run` (see paneLaunchMode);
-  // `PI_SIGMA_PREWRITE_HEADER=0` reverts to the linkless `--session-id` launch.
-  if (!sessionLaunchPath && (process.env.PI_SIGMA_PREWRITE_HEADER ?? "1").trim().toLowerCase() !== "0") {
+  // Always prewrite: a deterministic path is required for single-writer leases.
+  if (!sessionLaunchPath) {
     try {
       const head = writeChildSessionHeader({
         sessionDir: options.sessionDir,
@@ -1313,7 +1375,7 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
       // killed the run before the tab was ever created).
       preflight.push(`child transcript pre-created: ${head.path}${head.wrote ? "" : " (already existed)"}`);
     } catch (error: any) {
-      preflight.push(`could not pre-create the child transcript: ${error?.stack ?? error}; falling back to --session-id`);
+      preflight.push(`could not pre-create the child transcript: ${error?.stack ?? error}`);
     }
   }
   const childOptions: ChildRunOptions = { ...options, sessionLaunchPath };
@@ -1337,6 +1399,10 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   let tabId: string | null = null;
   let paneId: string | null = null;
   let socket: HerdrSocket | null = null;
+  let sessionPath: string | undefined;
+  let markedWaiting = false;
+  let writerLease: FileLease | undefined;
+  let writerRetained = false;
 
   const finish = (patch: Partial<ChildRunResult>): ChildRunResult => ({
     sessionId: options.sessionId,
@@ -1354,6 +1420,12 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   const note = (message: string) => {
     stderrParts.push(message);
   };
+  let lastProgressAt = Date.now();
+  const progress = (phase: string, detail?: string, transient = false, extra?: Partial<ProgressUpdate>) => {
+    const activityAt = new Date().toISOString();
+    lastProgressAt = Date.parse(activityAt);
+    options.onProgress?.({ phase, detail, activityAt, transient, ...extra });
+  };
 
   const teardown = (mark: string, releaseNow = false) => {
     if (!paneId || !tabId) return;
@@ -1368,18 +1440,22 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
     socket?.unwatch(paneId, tabId);
     socket?.close();
     if (releaseNow) {
-      void closeLater(herdr, agentTarget, tabId, 0);
+      // Outer finally forcibly retires failed delivery, even if work started.
       return;
     }
     // One read for both effects: the claim fence and the close timer must agree,
     // and a settings edit made mid-run must not desynchronize them.
     const retentionMs = finishedPaneTtl();
     claimTab(tabId!, { paneId: paneId!, label, ttlMs: retentionMs + 60_000 });
+    writerRetained = true;
     retainFinishedChildTab(herdr, agentTarget, tabId!, retentionMs, (message) => {
       note(message);
       progress("tab cleanup warning", message);
-    });
+    }, { sessionPath, releaseWriter: () => writerLease?.release() });
   };
+
+  try {
+  checkRunning(options.signal);
 
   // With an injected herdr there is no real server to gate against; a production
   // run always asks `paneBackendAvailable()`.
@@ -1399,6 +1475,9 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
         : "no retained pane held the transcript to continue",
     );
   }
+  if (!sessionLaunchPath) throw new Error("Cannot acquire transcript writer ownership without a deterministic session path");
+  writerLease = FileLease.acquire("transcript writer", sessionLaunchPath);
+  checkRunning(options.signal);
 
   // Same envelope for both the file-reference path and the inline path, so the
   // child can never receive a different text than the one on disk / in the
@@ -1434,27 +1513,28 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   let agent;
   try {
     if (paneLaunchMode() === "start") {
-      const started = await herdr.startAgentAsync({
+      const started = await abortable(herdr.startAgentAsync({
         name: agentName,
         paneId: paneId!,
         timeoutMs: readyMs,
         args: childArgs,
-      });
+      }), options.signal);
       agent = started.agent;
       note(`argv: ${started.argv.join(" ")}`);
     } else {
       // (a) the new tab's shell is not at its prompt yet, so a command typed
       // immediately is silently dropped (D9) — confirm the prompt with the
       // split-marker dance before typing anything that matters.
-      const shellReady = await herdr.runInPaneUntil(paneId!, "true", { attempts: 6, timeoutMs: 2_500 });
+      const shellReady = await abortable(herdr.runInPaneUntil(paneId!, "true", { attempts: 6, timeoutMs: 2_500, signal: options.signal }), options.signal);
       if (!shellReady) throw new Error(`the child shell never reached its prompt in ${paneId}`);
+      checkRunning(options.signal);
       // (b) launch pi ourselves: there is no readiness gate to time out on.
       const command = paneRunCommand(childArgs);
       herdr.runInPane(paneId!, command);
       note(`pane run: ${command}`);
       // (c) wait for herdr's own detection, which is what makes the pane a
       // promptable/readable target and what lights the lamp.
-      const readiness = await waitForPaneAgent(herdr, paneId!, readyMs);
+      const readiness = await abortable(waitForPaneAgent(herdr, paneId!, readyMs, options.signal), options.signal);
       if (!readiness.agent) {
         throw new Error(
           `herdr did not detect pi in ${paneId} within ${readyMs}ms`
@@ -1478,6 +1558,7 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
       agentTarget = paneId!;
     }
   } catch (error: any) {
+    checkRunning(options.signal);
     const message = `agent start failed: ${error?.message ?? error}`;
     note(message);
     try {
@@ -1496,7 +1577,7 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
 
   // Deterministic when we pre-created it; otherwise fall back to what herdr or a
   // directory scan can tell us.
-  let sessionPath: string | undefined =
+  sessionPath =
     sessionLaunchPath ?? agent.agent_session?.value ?? findSessionFile(options.sessionDir, options.sessionId);
   let pid: number | undefined;
   try {
@@ -1506,12 +1587,6 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   }
   options.onStarted?.(pid, sessionPath);
 
-  let lastProgressAt = Date.now();
-  const progress = (phase: string, detail?: string, transient = false, extra?: Partial<ProgressUpdate>) => {
-    const activityAt = new Date().toISOString();
-    lastProgressAt = Date.parse(activityAt);
-    options.onProgress?.({ phase, detail, activityAt, transient, ...extra });
-  };
   progress("child ready in pane", `${paneLaunchMode() === "run" ? `pane ${paneId}` : agentName} · ${tabId}`, true);
   // Not transient: this is the line that says whether herdr's inferred `idle`
   // contract still holds, and it has to survive into the task record to be
@@ -1568,7 +1643,6 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
    * behind a caller and killed a run before the tab even existed (D21 footnote
    * on the pre-flight notes), so nothing here reaches backwards.
    */
-  let markedWaiting = false;
   const setWaitingMark = (on: boolean): void => {
     if (!paneId || markedWaiting === on) return;
     markedWaiting = on;
@@ -1601,17 +1675,18 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
     setWaitingMark(false);
   };
 
-  await socket.connect().catch((error: any) => note(`socket connect failed: ${error?.message ?? error}`));
+  await abortable(socket.connect().catch((error: any) => note(`socket connect failed: ${error?.message ?? error}`)), options.signal);
   socket.watch(paneId!, tabId!);
   socket.prime(paneId!, agent.state_change_seq);
-  await socket
+  await abortable(socket
     .subscribe([
       { type: "pane.agent_status_changed", pane_id: paneId! },
       { type: "pane.exited" },
     ])
-    .catch((error: any) => note(`subscribe failed: ${error?.message ?? error}`));
+    .catch((error: any) => note(`subscribe failed: ${error?.message ?? error}`)), options.signal);
 
   socket.on(HERDR_EVENT.agentStatusChanged, (data: any) => {
+    try {
     // H5: read the label on *every* event — it can appear or disappear without
     // a lifecycle transition, and a lifecycle transition can carry it.
     waitingProgress(data?.state_labels?.blocked);
@@ -1628,14 +1703,17 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
       progress(`child ${next}`, undefined, next === "working");
     }
     wake();
+    } catch (error) { note(`status event ignored: ${String(error)}`); wake(); }
   });
   socket.on(HERDR_EVENT.paneExited, (data: any) => {
+    try {
     if (data?.pane_id !== paneId) return;
     // Never trust the event alone — the server replays backlogs (measured).
     if (!herdr.isPaneLive(paneId!)) {
       note("pane process exited");
       wake();
     }
+    } catch (error) { note(`exit event could not be confirmed: ${String(error)}`); wake(); }
   });
   socket.on("reconnected", () => note("herdr socket reconnected"));
 
@@ -1666,13 +1744,15 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   let lastDeliveryError = "";
   for (let round = 1; round <= DELIVERY_ROUNDS && !delivered; round += 1) {
     try {
-      await herdr.promptAsync(agentTarget, taskText);
+      checkRunning(options.signal);
+      await abortable(herdr.promptAsync(agentTarget, taskText), options.signal);
       lastDeliveryError = "";
     } catch (error: any) {
+      checkRunning(options.signal);
       lastDeliveryError = `delivery rpc failed: ${error?.message ?? error}`;
       note(lastDeliveryError);
     }
-    delivered = await waitFor(promptLanded, DELIVERY_CONFIRM_MS);
+    delivered = await waitFor(promptLanded, DELIVERY_CONFIRM_MS, 1_000, options.signal);
     if (!delivered) note(`prompt not visible in the transcript yet (round ${round}/${DELIVERY_ROUNDS})`);
   }
   if (!delivered) {
@@ -1924,6 +2004,7 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   };
 
   while (report === null && !cancelled) {
+    checkRunning(options.signal);
     if (aborted) {
       timedOut = false;
       break;
@@ -1949,7 +2030,7 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
       break;
     }
 
-    const current = await herdr.getAsync(agentTarget);
+    const current = await abortable(herdr.getAsync(agentTarget), options.signal);
     const statusName = current?.agent_status ?? "unknown";
     sessionPath = current?.agent_session?.value ?? sessionPath;
     await detectInterruptEvidence();
@@ -2141,21 +2222,43 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
     failureKind,
     error: errorText,
   });
+  } catch (error) {
+    const timedOut = options.signal.aborted && options.signal.reason?.name === "TimeoutError";
+    return finish({ sessionPath, cancelled: options.signal.aborted && !timedOut,
+      exitCode: timedOut ? 124 : options.signal.aborted ? 130 : 1,
+      failureKind: timedOut ? "wall_timeout" : options.signal.aborted ? undefined : "process_error",
+      error: String(error), infraFailure: false, retryable: false });
+  } finally {
+    try { options.onFollowUpClosed?.(); } catch (error) { reportSuppressed("runner follow-up close", error); }
+    if (!writerRetained) {
+      socket?.close();
+      let closed = !tabId;
+      if (tabId) {
+        try { herdr.closeTab(tabId); releaseTabClaim(tabId); closed = true; }
+        catch (error) { reportSuppressed("runner emergency surface cleanup", error); }
+      }
+      if (closed) writerLease?.release();
+      else if (tabId) retainFinishedChildTab(herdr, agentTarget, tabId, finishedPaneTtl(), undefined,
+        { sessionPath: sessionPath ?? sessionLaunchPath, releaseWriter: () => writerLease?.release() });
+    }
+  }
 }
 
-/** Quit the child agent and reclaim its tab after the retention window. */
+/** Reclaim without typing a command into a possibly unrelated prompt. */
 async function closeLater(
   herdr: Herdr,
   agentTarget: string,
   tabId: string,
   delayMs: number,
   onCleanupWarning?: (message: string) => void,
+  onlyIfIdle = false,
 ): Promise<boolean> {
   if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
-  try {
-    herdr.quit(agentTarget);
-  } catch {
-    /* already gone; closeTab below is the reclamation verdict */
+  if (onlyIfIdle) {
+    try {
+      const current = herdr.get(agentTarget);
+      if (!current || (current.agent_status !== "idle" && current.agent_status !== "done")) return false;
+    } catch { return false; }
   }
   try {
     herdr.closeTab(tabId);
@@ -2194,6 +2297,8 @@ export const __test__ = {
   retainedChildTabCount: () => retainedChildTabs.size,
   resetChildTabReaping: () => {
     closeRetainedChildTabsOnExit();
+    // Test isolation only: fake unreachable tabs must not leak into later cases.
+    for (const retained of [...retainedChildTabs.values()]) forgetRetainedChildTab(retained.tabId);
     childTabsSwept = false;
     lastChildTabSweepAt = undefined;
     childTabSweepPending = false;

@@ -212,6 +212,8 @@ export interface SystemSnapshot {
 
 export interface TaskRecord {
   taskId: string;
+  /** Kernel identity paired with pid; an old bare pid never authorizes a kill. */
+  pidStartTime?: string;
   parentSessionPath: string;
   parentCwd: string;
   role: SigmaRole;

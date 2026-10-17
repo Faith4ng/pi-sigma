@@ -103,10 +103,22 @@ npm test                    # typecheck + 全部单测，不调模型
 不禁止对池外或较旧会话显式 `resume`。原有权限、保留会话与 revive 预算要求仍适用。
 
 完成后的 child tab 默认保留 5 分钟（`panes.finishedPaneTtlMs` 设 0 表示报告落地即关）。宿主正常退出并发出
-`session_shutdown(reason: "quit")` 时会立即回收本进程已进入保留期的 tab；异常退出留下的孤儿会在扩展
+`session_shutdown(reason: "quit")` 时会回收仍然 idle/done 的保留 tab；用户手动续跑到 working/blocked 或无法确认状态时保留，不强关。
+异常退出留下的孤儿会在扩展
 注册时扫描，并由 `subagent_status` 的 60 秒节流扫描继续兜底，不再依赖以后恰好派发新孩子。扫描只有正常
 返回才记为完成，抛错后第一次 spawn 仍会重试。reload/new/resume/fork 与正在运行的孩子不在退出回收范围内；
 若正常 TTL 或 quit 回收失败，原因会落进任务的 Job Board phase（同时留 stderr 审计行），而不是静默遗留 tab。
+
+### 台账、单 writer 与 reload
+
+- 台账在 `/tmp/pi-sigma/state/<cwd hash>/tasks.d/` 按任务原子写入，多个父进程不会再读改写同一份总表。旧 `tasks.json` 只读兼容；删除写 tombstone，不重写总表。坏 JSON、未知版本和坏任务记录会明确拒绝读写，保留原文件，不按空台账覆盖。
+- 同一个父会话只允许一个 Sigma supervisor；同一 child transcript 只允许一个 Sigma writer。租约非阻塞，记录 PID 与进程启动时间；已确认死亡的属主可回收，未知或仍存活则拒绝抢占。不要混跑升级前后的父进程。
+- 续跑前必须确认旧 pane 已退出。仍在 working/blocked、人类拥有的 tab、Herdr 不可读或 close 未确认都拒绝续跑。历史 `/live` 的 `↺` tab 打开独立副本，不再把原始 transcript 当只读文件交给可写 Pi。
+- 同进程 `/reload` 复用真实监督器、队列、取消控制器与 follow-up 通道，重新挂接结果交付；父回合的 abort 锁存不会被 reload 清空，晚到报告不触发自动续跑。真正进程重启后，没有控制器的旧活动记录标记 orphaned，不自动重放，也不回收可能仍被孩子使用的 scratch。
+- wall budget 包含启动与投递；取消在这些阶段也会停止等待并回收已创建的 surface。即使诊断文件写失败，也先中止执行。回收不向孩子输入 `/quit`。
+- `/board` 删除先拒绝外部活跃 writer，再等待本监督器的真实 teardown，取得 writer 租约后才移入回收站；回收站不可用时保留原文件，不退化为永久删除。
+
+首次升级到本版本时，先结束旧版本仍运行的父/子任务再重启 Pi，让进程内注册表生效。此后 reload 可保留运行中的监督器；修改监督器类本身的代码仍建议在任务结束后重启，避免旧实例继续使用旧方法。
 
 ### 三种角色，工具边界写在档案里
 

@@ -1,9 +1,11 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
   copyFileSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readdirSync,
   renameSync,
@@ -34,6 +36,7 @@ export class StateStore {
   readonly dir: string;
   readonly path: string;
   readonly legacyDir: string;
+  private legacyCache?: { signature: string; state: PersistedState };
 
   constructor(cwd: string) {
     const canonicalCwd = canonicalExistingAncestor(cwd);
@@ -42,51 +45,92 @@ export class StateStore {
     this.path = join(this.dir, "tasks.json");
     ensureDirectoryWithoutSymlinks(dirname(this.dir));
     migrateLegacyState(this.legacyDir, this.dir, this.path);
+    if (!pathExists(this.path) && pathExists(join(this.legacyDir, "tasks.json"))) {
+      throw corruptState(join(this.legacyDir, "tasks.json"), new Error("legacy migration did not complete"));
+    }
     ensureDirectoryWithoutSymlinks(this.dir);
-    sanitizeExistingLedger(this.path);
+    // The old aggregate is read-only. Rewriting it at startup races other hosts.
   }
 
   load(): PersistedState {
-    if (!isSafeRegularFile(this.path)) return cloneState(EMPTY_STATE);
-
-    try {
-      const parsed = JSON.parse(readFileSync(this.path, "utf8")) as Partial<PersistedState>;
-      if (!parsed || parsed.version !== SIGMA_VERSION || !parsed.tasks || typeof parsed.tasks !== "object") {
-        return cloneState(EMPTY_STATE);
-      }
-      return {
-        version: SIGMA_VERSION,
-        tasks: Object.fromEntries(
-          Object.entries(parsed.tasks)
-            .filter((entry): entry is [string, TaskRecord] => {
-              const value = entry[1];
-              return Boolean(value && typeof value === "object" && typeof value.taskId === "string");
-            })
-            .map(([taskId, task]) => [taskId, normalizeLoadedTask(task)] as const),
-        ),
-      };
-    } catch {
-      return cloneState(EMPTY_STATE);
+    const state = this.loadLegacy();
+    let names: string[];
+    try { names = readdirSync(this.recordsDir); }
+    catch (error: any) { if (error?.code === "ENOENT") return state; throw error; }
+    for (const name of names) {
+      if (!name.endsWith(".json")) continue;
+      const path = join(this.recordsDir, name);
+      const record = this.readRecord(path);
+      if (record.deleted) delete state.tasks[record.taskId];
+      else state.tasks[record.taskId] = normalizeLoadedTask(record.task);
     }
+    return state;
   }
 
+  /** Merge explicit records; omission must never delete another host's tasks. */
   save(state: PersistedState): void {
-    ensureDirectoryWithoutSymlinks(this.dir);
-    const temporary = `${this.path}.${process.pid}.${Date.now()}.tmp`;
-    writeFileSync(temporary, `${JSON.stringify(stateForDisk(state), null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-    renameSync(temporary, this.path);
+    if (state.version !== SIGMA_VERSION) throw new Error("Unsupported Pi Sigma state version");
+    for (const task of Object.values(state.tasks)) this.upsert(task);
   }
 
   upsert(task: TaskRecord): void {
-    const state = this.load();
-    state.tasks[task.taskId] = task;
-    this.save(state);
+    this.validatedLegacy(); // A damaged legacy ledger is never silently replaced.
+    validateTask(task, task.taskId);
+    this.writeRecord(task.taskId, { version: 1, taskId: task.taskId, task: taskForDisk(task) });
   }
 
   remove(taskId: string): void {
-    const state = this.load();
-    delete state.tasks[taskId];
-    this.save(state);
+    this.validatedLegacy();
+    // A tombstone also hides an old aggregate's copy without rewriting it.
+    this.writeRecord(taskId, { version: 1, taskId, deleted: true });
+  }
+
+  get recordsDir(): string { return join(this.dir, "tasks.d"); }
+
+  taskPath(taskId: string): string {
+    return join(this.recordsDir, `${createHash("sha256").update(taskId).digest("hex")}.json`);
+  }
+
+  private writeRecord(taskId: string, record: unknown): void {
+    const path = this.taskPath(taskId);
+    if (pathExists(path)) this.readRecord(path); // Preserve corrupt evidence.
+    ensureDirectoryWithoutSymlinks(this.recordsDir);
+    writeTextAtomically(path, `${JSON.stringify(record)}\n`);
+  }
+
+  private readRecord(path: string): { taskId: string; deleted?: boolean; task?: TaskRecord } {
+    try {
+      if (!isSafeRegularFile(path)) throw new Error("not a regular file");
+      const record = JSON.parse(readFileSync(path, "utf8"));
+      if (record?.version !== 1 || typeof record.taskId !== "string" || this.taskPath(record.taskId) !== path) throw new Error("invalid record envelope");
+      if (record.deleted !== true) validateTask(record.task, record.taskId);
+      return record;
+    } catch (error) { throw corruptState(path, error); }
+  }
+
+  private loadLegacy(): PersistedState {
+    return cloneState(this.validatedLegacy());
+  }
+
+  private validatedLegacy(): PersistedState {
+    try {
+      let info;
+      try { info = lstatSync(this.path, { bigint: true }); }
+      catch (error: any) { if (error?.code === "ENOENT") { this.legacyCache = undefined; return EMPTY_STATE; } throw error; }
+      if (!info.isFile()) throw new Error("not a regular file");
+      const signature = `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+      if (this.legacyCache?.signature === signature) return this.legacyCache.state;
+      const parsed = JSON.parse(readFileSync(this.path, "utf8"));
+      if (parsed?.version !== SIGMA_VERSION || !parsed.tasks || typeof parsed.tasks !== "object" || Array.isArray(parsed.tasks)) throw new Error("invalid ledger/version");
+      for (const [id, task] of Object.entries(parsed.tasks)) {
+        validateTask(task, id);
+        parsed.tasks[id] = normalizeLoadedTask(task as TaskRecord);
+      }
+      // Validate again only when the immutable compatibility base changes.
+      // Frequent task updates must not reparse the whole historical ledger.
+      this.legacyCache = { signature, state: parsed };
+      return parsed;
+    } catch (error) { throw corruptState(this.path, error); }
   }
 
   list(parentSessionPath?: string): TaskRecord[] {
@@ -94,6 +138,17 @@ export class StateStore {
     return parentSessionPath
       ? tasks.filter((task) => task.parentSessionPath === parentSessionPath)
       : tasks;
+  }
+}
+
+function corruptState(path: string, error: unknown): Error {
+  return new Error(`Pi Sigma state is unreadable; original data preserved, writes refused: ${path}: ${String(error)}`);
+}
+
+function validateTask(value: any, id: string): void {
+  if (!value || value.taskId !== id || !Array.isArray(value.attempts)
+    || value.attempts.some((attempt: any) => !attempt || typeof attempt.attemptId !== "string" || typeof attempt.sessionId !== "string")) {
+    throw new Error(`invalid Pi Sigma task ${id}`);
   }
 }
 
@@ -136,9 +191,14 @@ function normalizeLoadedTask(task: TaskRecord): TaskRecord {
 
 export function writeTextAtomically(filePath: string, content: string): void {
   mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
-  const temporary = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(temporary, content, { encoding: "utf8", mode: 0o600 });
-  renameSync(temporary, filePath);
+  const temporary = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+  const fd = openSync(temporary, "wx", 0o600);
+  try {
+    try { writeFileSync(fd, content, "utf8"); } finally { closeSync(fd); }
+    renameSync(temporary, filePath);
+  } finally {
+    try { unlinkSync(temporary); } catch (error: any) { if (error?.code !== "ENOENT") throw error; }
+  }
 }
 
 export function readTextIfExists(filePath: string): string | undefined {
@@ -217,24 +277,6 @@ function copyStateLedger(source: string, destination: string, targetReports: str
     return true;
   } catch {
     return false;
-  }
-}
-
-function sanitizeExistingLedger(pathValue: string): void {
-  if (!isSafeRegularFile(pathValue)) return;
-  try {
-    const original = readFileSync(pathValue, "utf8");
-    const parsed = JSON.parse(original) as Partial<PersistedState>;
-    if (parsed.version !== SIGMA_VERSION || !parsed.tasks || typeof parsed.tasks !== "object") return;
-    const sanitized = `${JSON.stringify(stateForDisk(parsed as PersistedState), null, 2)}\n`;
-    if (sanitized === original) return;
-    const temporary = `${pathValue}.${process.pid}.${Date.now()}.sanitize.tmp`;
-    writeFileSync(temporary, sanitized, { encoding: "utf8", mode: 0o600 });
-    chmodSync(temporary, 0o600);
-    renameSync(temporary, pathValue);
-  } catch {
-    // A malformed or concurrently replaced ledger is handled by load(); do
-    // not make startup fail solely because an old diagnostic file is stale.
   }
 }
 

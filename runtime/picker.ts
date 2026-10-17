@@ -9,7 +9,6 @@ import {
 } from "@earendil-works/pi-tui";
 import { existsSync } from "node:fs";
 import { execFile } from "node:child_process";
-import { unlink } from "node:fs/promises";
 import { promisify } from "node:util";
 import { basename, resolve } from "node:path";
 import { descendantsOf, invalidateSessionIndex, loadSessionForest, searchForest, flattenForest, type SessionForest, type SessionRow } from "./session-index.ts";
@@ -17,6 +16,10 @@ import { isRowVisibleInCurrentScope } from "./live-policy.ts";
 import { openLiveViewer } from "./live-viewer.ts";
 import { hoistPinnedRows, loadSessionPins, saveSessionPins, withPin, withoutPin } from "./session-pins.ts";
 import type { TaskManager } from "./task-manager.ts";
+import { FileLease } from "./file-lease.ts";
+import { Herdr } from "./herdr.ts";
+import { canonicalExistingAncestor } from "./path-policy.ts";
+import { releaseTranscriptOwner } from "./pane-runner.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -112,7 +115,7 @@ export class SigmaSessionPicker implements Component, Focusable {
       if (this.keybindings.matches(data, "tui.select.confirm")) {
         const group = this.pendingDeleteGroup;
         this.pendingDeleteGroup = undefined;
-        void this.executeDeleteGroup(group);
+        void this.executeDeleteGroup(group).catch(() => this.requestRender());
       } else if (this.keybindings.matches(data, "tui.select.cancel")) {
         this.pendingDeleteGroup = undefined;
         this.requestRender();
@@ -151,7 +154,7 @@ export class SigmaSessionPicker implements Component, Focusable {
       this.showPath = !this.showPath;
       this.rebuild();
     } else if (matchesKey(data, "ctrl+r")) {
-      void this.renameCurrent();
+      void this.renameCurrent().catch(() => this.requestRender());
     } else if (this.pinEnabled && matchesKey(data, "ctrl+t")) {
       void this.togglePin();
     } else if (matchesKey(data, "ctrl+d")) {
@@ -501,23 +504,55 @@ export async function openSessionPicker(
   }
 }
 
-async function deleteSessionGroup(ctx: ExtensionCommandContext, taskManager: TaskManager, rows: SessionRow[]): Promise<string[]> {
+export async function deleteSessionGroup(ctx: ExtensionCommandContext, taskManager: TaskManager, rows: SessionRow[]): Promise<string[]> {
   const currentPath = ctx.sessionManager.getSessionFile();
   if (currentPath && rows.some((row) => resolve(row.path) === resolve(currentPath))) {
     ctx.ui.notify("Cannot delete the active session from a session group", "warning");
     return [];
   }
   const paths = rows.map((row) => row.path).filter((path) => existsSync(path));
+  const leases: FileLease[] = [];
+  try {
+  for (const path of paths.slice().sort()) leases.push(FileLease.acquire("parent session", path));
+  const herdr = new Herdr();
+  if (!herdr.available) throw new Error("Cannot verify live session owners without herdr; deletion refused");
+  const owned = new Set(taskManager.list().flatMap((task) => [task.childSessionPath, ...task.attempts.map((attempt) => attempt.sessionPath)])
+    .filter((path): path is string => Boolean(path)).map(canonicalExistingAncestor));
+  assertNoForeignSessionWriters(paths, herdr.listAgents(), owned);
   await taskManager.cancelForSessions(paths, "parent/session group deleted");
+  for (const path of paths) {
+    if (owned.has(canonicalExistingAncestor(path))) releaseTranscriptOwner(herdr, path);
+  }
+  for (const path of paths.slice().sort()) leases.push(FileLease.acquire("transcript writer", path));
+  assertNoForeignSessionWriters(paths, herdr.listAgents(), new Set());
   const { deleted, failures } = await moveGroupToTrash(paths.slice().reverse());
   invalidateSessionIndex(deleted);
   await taskManager.removeFinishedForSessions(deleted);
   if (failures.length > 0) ctx.ui.notify(`Some session files could not be deleted:\n${failures.join("\n")}`, "error");
   else ctx.ui.notify(`Deleted session group (${deleted.length} file(s))`, "info");
   return deleted;
+  } catch (error) {
+    ctx.ui.notify(`Session deletion refused; files preserved: ${String(error)}`, "error");
+    return [];
+  } finally { for (const lease of leases.reverse()) lease.release(); }
 }
 
-async function moveGroupToTrash(paths: readonly string[]): Promise<{ deleted: string[]; failures: string[] }> {
+export function assertNoForeignSessionWriters(
+  paths: readonly string[], agents: readonly { agent_session?: { value?: string } }[], allowed: ReadonlySet<string>,
+): void {
+  const targets = new Set(paths.map(canonicalExistingAncestor));
+  for (const agent of agents) {
+    const path = agent.agent_session?.value;
+    if (path && targets.has(canonicalExistingAncestor(path)) && !allowed.has(canonicalExistingAncestor(path))) {
+      throw new Error(`Session is still open in another pane: ${path}`);
+    }
+  }
+}
+
+export async function moveGroupToTrash(
+  paths: readonly string[],
+  runTrash: (command: string, args: string[]) => Promise<unknown> = execFileAsync,
+): Promise<{ deleted: string[]; failures: string[] }> {
   let remaining = paths.filter((path) => existsSync(path));
   for (const candidate of [
     { command: "gio", prefix: ["trash"] },
@@ -525,26 +560,17 @@ async function moveGroupToTrash(paths: readonly string[]): Promise<{ deleted: st
   ]) {
     if (remaining.length === 0) break;
     try {
-      await execFileAsync(candidate.command, [...candidate.prefix, ...remaining]);
+      await runTrash(candidate.command, [...candidate.prefix, ...remaining]);
     } catch {
-      // Try the next recoverable trash implementation, then unlink as a fallback.
+      // Try the next recoverable trash implementation; never unlink originals.
     }
     remaining = remaining.filter((path) => existsSync(path));
   }
 
-  const unlinkErrors = new Map<string, string>();
-  await Promise.all(remaining.map(async (path) => {
-    try {
-      await unlink(path);
-    } catch (error) {
-      unlinkErrors.set(path, error instanceof Error ? error.message : String(error));
-    }
-  }));
-
   const deleted = paths.filter((path) => !existsSync(path));
   const failures = paths
     .filter((path) => existsSync(path))
-    .map((path) => `${path}: ${unlinkErrors.get(path) ?? "file still exists after trash attempt"}`);
+    .map((path) => `${path}: recoverable trash unavailable; original file preserved`);
   return { deleted, failures };
 }
 

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -170,9 +172,15 @@ test("bad JSON, bad document versions and unsupported migration markers are neve
 test("an existing-file migration write failure keeps the original and warns on every retry", (context) => {
   const path = fixture({ version: 1, roles: { explorer: { thinking: "off" } }, keep: "raw" });
   const original = readFileSync(path, "utf8");
-  // Block the atomic writer's temporary file, without relying on chmod/root behavior.
-  context.mock.method(Date, "now", () => 123456789);
-  mkdirSync(`${path}.${process.pid}.123456789.tmp`);
+  // Fail the final atomic replacement independently of its UUID temp name and
+  // without relying on chmod/root behavior. Keep the original file readable.
+  const rename = fs.renameSync;
+  context.mock.method(fs, "renameSync", (source, destination) => {
+    if (destination === path) throw new Error("synthetic replacement failure");
+    return rename(source, destination);
+  });
+  syncBuiltinESMExports();
+  context.after(() => { context.mock.restoreAll(); syncBuiltinESMExports(); });
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const loaded = loadSettings(path);
     assert.deepEqual(loaded.settings.roles, { ...legacy, explorer: { ...legacy.explorer, thinking: "off" } });

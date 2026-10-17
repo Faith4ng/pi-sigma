@@ -65,6 +65,7 @@ function harness(t: TestContext, runner: Runner) {
   const manager = new TaskManager(managerOptions);
   t.after(() => {
     manager.disposeWatch();
+    manager.releaseOwnership();
     for (const task of manager.list()) {
       if (task.scratchRoot) removeTaskScratchRoot(task.scratchRoot);
     }
@@ -120,8 +121,9 @@ test("partial/blocked delivery and failed/passed verification do not change comp
     assert.deepEqual(loaded.attempts.at(-1)?.selfReport, selfReport);
     assert.equal("selfReport" in loaded, false);
     assert.equal(loaded.attempts.at(-1)?.report, undefined, "only metadata remains in the ledger");
+    h.manager.releaseOwnership();
     const restored = new TaskManager(h.managerOptions);
-    t.after(() => restored.disposeWatch());
+    t.after(() => { restored.disposeWatch(); restored.releaseOwnership(); });
     assert.deepEqual(restored.status(settled.task.taskId).selfReport, selfReport);
     assert.deepEqual(restored.harvest([settled.task.taskId]).items[0].selfReport, selfReport);
   }
@@ -185,8 +187,9 @@ test("a revive that fails before creating an attempt cannot re-publish its sourc
   h.store.upsert(task);
   assert.equal(h.manager.status(task.taskId).selfReport, undefined);
   assert.equal(h.manager.harvest([task.taskId]).items[0].selfReport, undefined);
+  h.manager.releaseOwnership();
   const restored = new TaskManager(h.managerOptions);
-  t.after(() => restored.disposeWatch());
+  t.after(() => { restored.disposeWatch(); restored.releaseOwnership(); });
   assert.equal(restored.status(task.taskId).selfReport, undefined);
   assert.equal(restored.harvest([task.taskId]).items[0].selfReport, undefined);
   assert.deepEqual(task.attempts.at(-1)?.selfReport, selfReport, "history is retained, not rewritten");
@@ -200,11 +203,13 @@ test("legacy and malformed saved metadata project as unknown without a ledger mi
     const attempt = state.tasks[settled.task.taskId].attempts.at(-1)!;
     if (value !== undefined) attempt.selfReport = value as never;
     h.store.save(state);
+    h.manager.releaseOwnership();
     const restored = new TaskManager(h.managerOptions);
-    t.after(() => restored.disposeWatch());
+    t.after(() => { restored.disposeWatch(); restored.releaseOwnership(); });
     assert.equal(restored.status(settled.task.taskId).selfReport, undefined);
     assert.equal(restored.harvest([settled.task.taskId]).items[0].selfReport, undefined);
     assert.deepEqual(parseSelfReport(h.store.load().tasks[settled.task.taskId].attempts.at(-1)?.selfReport) ?? UNKNOWN_SELF_REPORT, { delivery: "unknown", verification: "unknown" });
+    restored.releaseOwnership();
   }
 });
 
@@ -266,8 +271,9 @@ test("revive/continuation does not inherit completed delivery or failed verifica
     const settled = await revived;
     assert.equal(settled.task.status, "completed");
     assert.equal(h.manager.harvest([settled.task.taskId]).items[0].selfReport, undefined);
+    h.manager.releaseOwnership();
     const restored = new TaskManager(h.managerOptions);
-    t.after(() => restored.disposeWatch());
+    t.after(() => { restored.disposeWatch(); restored.releaseOwnership(); });
     assert.equal(restored.status(settled.task.taskId).selfReport, undefined);
     assert.deepEqual(h.store.load().tasks[settled.task.taskId].attempts[0].selfReport, prior);
   }

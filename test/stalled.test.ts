@@ -1093,13 +1093,10 @@ test("the supervision tick raises the stall marker with no caller and disarms wh
 });
 
 /**
- * The hole this closes: the parent session reloads (pi restart, `/resume`,
- * another agent tab) while a child is still alive. `recoverStaleTasks` keeps a
- * record whose pid is alive, and *no runner exists in this process* to emit
- * progress, so without arming supervision on construction a silently-dead
- * child would be reported healthy forever.
+ * A fresh host has no controller for the persisted PID. It must not pretend
+ * to supervise or redispatch it. Same-process reload is covered separately.
  */
-test("a reloaded manager supervises a live child it did not start", async () => {
+test("a fresh host orphans inherited children even when the saved PID is alive", async () => {
   const root = tempDir("pi-sigma-stalled-reload-");
   const workspace = join(root, "workspace");
   const sessionDir = join(root, "sessions");
@@ -1158,25 +1155,13 @@ test("a reloaded manager supervises a live child it did not start", async () => 
   });
 
   try {
-    const raised = await until(() => manager.get(silentId)?.stalled === true);
-    assert.ok(raised, "the tick must watch children inherited from the previous parent");
-    assert.equal(manager.get(silentId)?.status, "running", "reported, not cancelled");
-    assert.notEqual(manager.get(writingId)?.stalled, true,
-      "a child whose transcript is being written is alive even with zero progress events");
-
-    const status = manager.status(silentId);
-    assert.equal(status.stalled, true);
-    assert.equal(status.status, "running");
-    assert.match(status.currentPhase ?? "", /stalled/);
-    assert.deepEqual(reports, [silentId], "reported once, through the same callback the live path uses");
-
-    // Transcript activity only postpones the verdict: real silence is still
-    // reported once the budget passes.
+    assert.equal(manager.get(silentId)?.status, "orphaned");
+    assert.equal(manager.get(writingId)?.status, "orphaned");
     manager.refreshStalled(Date.now() + 5_000);
-    assert.equal(manager.get(writingId)?.stalled, true);
-    assert.deepEqual(reports, [silentId, writingId]);
-    assert.equal(manager.board(Date.now() + 5_000).active.filter((entry) => entry.stalled).length, 2);
+    assert.deepEqual(reports, [], "there is no live controller in the new host");
+    assert.equal(manager.board().active.length, 0);
   } finally {
+    manager.disposeWatch();
     rmSync(root, { recursive: true, force: true });
   }
 });

@@ -20,6 +20,7 @@ import { parseSelfReport } from "./self-report.ts";
 import { findSessionFile, GENERATION_PHASE, newestSessionFile, PANE_LIVENESS_PHASE, runPaneChild, TOOL_PHASE, transcriptToolInFlightMs } from "./pane-runner.ts";
 import { toolInFlightEnabled, toolInFlightMaxMs } from "./child/generation-bridge.ts";
 import { reportSuppressed, runGuarded } from "./timer-guard.ts";
+import { FileLease, ownerAlive, processStartTime } from "./file-lease.ts";
 import type {
   AttemptRecord,
   BlockedEpisodeRef,
@@ -240,6 +241,7 @@ export class TaskManager {
   private readonly records = new Map<string, TaskRecord>();
   private readonly queue: string[] = [];
   private readonly active = new Map<string, AbortController>();
+  private readonly executions = new Map<string, Promise<void>>();
   private readonly taskOptions = new Map<string, SubmitOptions>();
   private readonly waiters = new Map<string, Waiter[]>();
   private readonly followUpChannels = new Map<string, ActiveFollowUpChannel>();
@@ -253,23 +255,38 @@ export class TaskManager {
   private pumping = false;
   /** F1 supervision tick; armed only while a child is live. */
   private stalledTimer: NodeJS.Timeout | undefined;
+  private parentLease: FileLease | undefined;
 
   constructor(options: TaskManagerOptions) {
     this.options = { reuse: reuseConfig(), ...options };
+    // Real stores require one supervisor per parent across processes. Test
+    // memory stores intentionally have no on-disk ownership surface.
+    if (options.store instanceof StateStore) {
+      this.parentLease = FileLease.acquire("parent session", options.parentSessionPath);
+    }
+    try {
     for (const task of options.store.list(options.parentSessionPath)) this.records.set(task.taskId, task);
     this.initializePersistedRecords();
     this.recoverStaleTasks();
     this.cleanupExpiredScratchRoots();
-    // F1: `pump` only arms supervision for children *this* process starts. A
-    // parent that reloads on top of a live child (`recoverStaleTasks` kept the
-    // record because its pid is alive, so there is no runner here to report
-    // through) would otherwise never be watched unless new work were dispatched.
+    // A genuine in-process reload rebinds the existing manager instead. This
+    // constructor never claims control of a child based only on a saved PID.
     if ([...this.records.values()].some((task) => isChildActive(task.status))) this.watchActivity();
     // A reload/restore can begin with a persisted live wait on the record; give
     // the notifier that authoritative set before its first `notifyWaiting`.
     this.publishBlockedEpisodes();
     void this.pump();
+    } catch (error) { this.parentLease?.release(); throw error; }
   }
+
+  /** A new extension generation takes over the existing live manager. */
+  rebind(options: Partial<TaskManagerOptions>): void {
+    Object.assign(this.options, options);
+    if (this.list().some((task) => isChildActive(task.status))) this.watchActivity();
+    this.publishBlockedEpisodes();
+  }
+
+  releaseOwnership(): void { this.parentLease?.release(); this.parentLease = undefined; }
 
   list(): TaskRecord[] {
     return [...this.records.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -993,13 +1010,21 @@ export class TaskManager {
     signal: AbortSignal,
     reviveOptions: ReviveOptions = {},
   ): Promise<TaskResult> {
+    return this.startRevive(request, signal, reviveOptions).completion;
+  }
+
+  startRevive(
+    request: ReviveRequest,
+    signal: AbortSignal,
+    reviveOptions: ReviveOptions = {},
+  ): { task: TaskRecord; completion: Promise<TaskResult> } {
     const task = this.resolveTask(request.taskId);
     if (!task) throw new Error(`Pi Sigma task not found: ${request.taskId}`);
     const isContinuation = task.status === "completed";
     if (!isContinuation && task.status !== "failed" && task.status !== "cancelled" && task.status !== "orphaned") {
       throw new Error(`task ${task.taskId} is ${task.status}; only failed, cancelled, orphaned, or completed tasks can be revived or continued`);
     }
-    if (this.active.has(task.taskId)) {
+    if (this.active.has(task.taskId) || this.executions.has(task.taskId)) {
       throw new Error(`task ${task.taskId} is still shutting down its previous child process; wait for terminal settlement before reviving`);
     }
     const reviveLimit = maxRevives();
@@ -1173,9 +1198,7 @@ export class TaskManager {
       this.failQueuedTasks(error instanceof Error ? error.message : String(error));
     });
 
-    const completed = await result;
-    signal.removeEventListener("abort", abortHandler);
-    return completed;
+    return { task, completion: result.finally(() => signal.removeEventListener("abort", abortHandler)) };
   }
 
   async cancel(taskId: string, reason = "cancelled by user"): Promise<boolean> {
@@ -1195,14 +1218,15 @@ export class TaskManager {
     task.updatedAt = task.finishedAt;
     task.pendingRevive = undefined;
     task.finalReport = cancellationReport(task, reason);
-    this.writeReportArtifact(task, task.finalReport);
     if (controller) {
       controller.abort();
     } else {
-      if (task.pid) terminatePid(task.pid);
+      if (task.pid && task.pidStartTime && ownerAlive({ pid: task.pid, startTime: task.pidStartTime })) terminatePid(task.pid);
       this.scheduleScratchCleanup(task);
     }
-    this.persist(task);
+    // Stopping execution is unconditional, even if diagnostics cannot be saved.
+    runGuarded("cancel report persistence", () => this.writeReportArtifact(task, task.finalReport!));
+    runGuarded("cancel state persistence", () => this.persist(task));
 
     if (!controller) this.resolveWaiter(task, this.resultFor(task));
     this.emitChange();
@@ -1213,10 +1237,12 @@ export class TaskManager {
   async cancelForSessions(sessionPaths: readonly string[], reason: string): Promise<void> {
     const targets = new Set(sessionPaths.map(normalizeSessionPath));
     const tasks = this.list().filter((task) => {
+      if (targets.has(normalizeSessionPath(task.parentSessionPath))) return true;
       if (task.childSessionPath && targets.has(normalizeSessionPath(task.childSessionPath))) return true;
       return task.attempts.some((attempt) => attempt.sessionPath && targets.has(normalizeSessionPath(attempt.sessionPath)));
     });
     await Promise.all(tasks.map((task) => this.cancel(task.taskId, reason)));
+    await Promise.all(tasks.map((task) => this.executions.get(task.taskId)));
   }
 
   async cancelAll(reason: string): Promise<void> {
@@ -1227,7 +1253,7 @@ export class TaskManager {
     const targets = new Set(sessionPaths.map(normalizeSessionPath));
     for (const task of this.list()) {
       const owned = [task.childSessionPath, ...task.attempts.map((attempt) => attempt.sessionPath)].filter(Boolean) as string[];
-      if (owned.some((path) => targets.has(normalizeSessionPath(path))) && !this.active.has(task.taskId)) {
+      if (owned.some((path) => targets.has(normalizeSessionPath(path))) && isTaskTerminal(task.status) && !this.executions.has(task.taskId)) {
         const reportPaths = [task.reportPath, ...task.attempts.map((attempt) => attempt.reportPath)].filter(Boolean) as string[];
         for (const reportPath of reportPaths) {
           try {
@@ -1379,15 +1405,17 @@ export class TaskManager {
         this.watchActivity();
         const submitOptions = this.taskOptions.get(taskId) ?? {};
         const pendingRevive = task.pendingRevive ? { ...task.pendingRevive } : undefined;
-        void this.runTask(task, controller.signal, submitOptions, pendingRevive)
+        const execution = this.runTask(task, controller.signal, submitOptions, pendingRevive)
           .catch((error) => this.markUnexpectedFailure(task, error))
           .finally(() => {
-            this.active.delete(taskId);
+            if (this.active.get(taskId) === controller) this.active.delete(taskId);
+            if (this.executions.get(taskId) === execution) this.executions.delete(taskId);
             this.taskOptions.delete(taskId);
             this.stopActivityWatch();
             this.emitChange();
             void this.pump();
           });
+        this.executions.set(taskId, execution);
       }
     } finally {
       this.pumping = false;
@@ -1550,6 +1578,7 @@ export class TaskManager {
         signal,
         onStarted: (pid, sessionPath) => {
           task.pid = pid;
+          task.pidStartTime = pid ? processStartTime(pid) : undefined;
           if (sessionPath) {
             task.childSessionPath = sessionPath;
             attempt.sessionPath = sessionPath;
@@ -1635,6 +1664,7 @@ export class TaskManager {
       attempt.sessionPath = result.sessionPath ?? attempt.sessionPath;
       task.childSessionPath = result.sessionPath ?? task.childSessionPath;
       task.pid = undefined;
+      task.pidStartTime = undefined;
       attempt.finishedAt = result.finishedAt;
       attempt.exitCode = result.exitCode;
       attempt.failureKind = result.failureKind;
@@ -1806,7 +1836,7 @@ export class TaskManager {
     if (task.status === "cancelled") {
       task.error ??= message;
       task.updatedAt = new Date().toISOString();
-      this.persist(task);
+      runGuarded("cancelled task failure persistence", () => this.persist(task));
       this.resolveWaiter(task, this.resultFor(task));
       return;
     }
@@ -1817,16 +1847,19 @@ export class TaskManager {
     task.finishedAt = new Date().toISOString();
     task.currentPhase = "manager failure";
     task.finalReport = failureReport(task);
-    this.writeReportArtifact(task, task.finalReport);
+    runGuarded("failed task report persistence", () => this.writeReportArtifact(task, task.finalReport!));
     this.scheduleScratchCleanup(task);
-    this.persist(task);
+    runGuarded("failed task state persistence", () => this.persist(task));
     this.resolveWaiter(task, this.resultFor(task));
   }
 
   private recoverStaleTasks(): void {
     for (const task of this.records.values()) {
       if (task.status === "queued") this.queue.push(task.taskId);
-      else if ((task.status === "starting" || task.status === "running" || task.status === "retrying") && !isPidAlive(task.pid)) {
+      else if (task.status === "starting" || task.status === "running" || task.status === "retrying") {
+        // Live in-process runs survive reload via host-runtime, never here.
+        // A new host must not pretend to own a previous process's controllers
+        // or automatically re-execute its unknown side effects.
         this.followUpChannels.delete(task.taskId);
         task.pendingRevive = undefined;
         task.status = "orphaned";
@@ -1838,7 +1871,9 @@ export class TaskManager {
         task.reconciledAt = undefined;
         task.finalReport = failureReport(task);
         this.writeReportArtifact(task, task.finalReport);
-        this.scheduleScratchCleanup(task);
+        // The old child may still be using this directory. Only a later
+        // explicit, owned run can establish that it is safe to reclaim it.
+        task.scratchExpiresAt = undefined;
         this.persist(task);
       }
     }
@@ -1864,7 +1899,7 @@ export class TaskManager {
     // wait ends instead of by a FIFO cap. Published *before* `onChange` so a
     // throwing UI hook can never leave the notifier's set stale.
     this.publishBlockedEpisodes();
-    this.options.onChange?.(this.list());
+    runGuarded("task change notification", () => this.options.onChange?.(this.list()));
   }
 
   /**
@@ -1883,7 +1918,7 @@ export class TaskManager {
   }
 
   private emitProgress(task: TaskRecord, update: ProgressUpdate, submitOptions: SubmitOptions): void {
-    submitOptions.onUpdate?.(task, update);
+    runGuarded("task progress notification", () => submitOptions.onUpdate?.(task, update));
   }
 
   private resultFor(task: TaskRecord): TaskResult {
@@ -1964,7 +1999,7 @@ export class TaskManager {
       const current = this.records.get(task.taskId);
       if (
         !current
-        || isTaskActive(current.status)
+        || isTaskActive(current.status) || current.status === "orphaned"
         || current.scratchExpiresAt !== scheduledExpiry
         || current.scratchRoot !== scheduledScratchRoot
       ) return;
@@ -1980,7 +2015,7 @@ export class TaskManager {
   private cleanupExpiredScratchRoots(): void {
     const now = Date.now();
     for (const task of this.records.values()) {
-      if (!task.scratchRoot || !task.scratchExpiresAt || isTaskActive(task.status)) continue;
+      if (!task.scratchRoot || !task.scratchExpiresAt || isTaskActive(task.status) || task.status === "orphaned") continue;
       if (Date.parse(task.scratchExpiresAt) <= now) removeTaskScratchRoot(task.scratchRoot);
     }
   }

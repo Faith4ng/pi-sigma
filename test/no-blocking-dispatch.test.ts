@@ -57,7 +57,7 @@ test("main.ts keeps exactly one awaitTerminal call site, inside pushTerminalResu
     "the only awaitTerminal call must live inside pushTerminalResult (a detached `void …then()`, never a tool's return path)",
   );
   // It must still be detached: the push promise is fired, not returned.
-  const pushBody = MAIN_TS.slice(pushAt, pushAt + 400);
+  const pushBody = MAIN_TS.slice(pushAt, MAIN_TS.indexOf("const openPicker =", pushAt));
   assert.match(pushBody, /void runtime\.manager\s*\n?\s*\.awaitTerminal\(/, "pushTerminalResult must not await inline");
 });
 
