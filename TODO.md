@@ -109,7 +109,7 @@
 1. V4b：通过私有 Unix relay 仅切断本次客户端，确认真实 Herdr 自动重连并恢复订阅，收到精确测试 tab 的关闭事件，独立权威快照仍可读取。未重启用户服务；断线期间的状态仍由生产轮询兜底，不宣称无损事件重放。
 2. V11：真实 Pi TUI / 生产 pane runner 的 188,422 字节中文、emoji、首尾空白报告，与完整可解析 JSONL 及返回报告 SHA-256 一致；同文件续跑只新增一条 user 消息。这是明确大小的样本，不是任意长度或渲染帧率保证。
 3. V12：真实 `confirm/select/input/editor/custom` 全部观察到 child-owned 等待标签、SDK start/end 配对及 Escape 取消；测试组件无真实权限或模型调用。上游 `custom()` 不带 title，因此仍归 `sigma:prompt`。
-4. 可复跑：`node scripts/probe-local-acceptance.ts`，私有配置 + 仅 loopback 的确定性 provider，不读写用户认证/设置，不调用付费模型，不注入生产扩展白名单。最新成功证据位于 `/tmp/pi-sigma/local-acceptance-HeRiHA/result.json`（24 项通过，含真实写入后的 provider fallback 与三角色 self_report）；每次独立 claim 目录，只回收本次创建的精确 tab/workspace。
+4. 可复跑：`node scripts/probe-local-acceptance.ts`，私有配置 + 仅 loopback 的确定性 provider，不读写用户认证/设置，不调用付费模型，不注入生产扩展白名单。最新成功证据位于 `/tmp/pi-sigma/local-acceptance-egUanI/result.json`（25 项通过，含真实工具守卫、写入后的 provider fallback 与三角色 self_report）；每次独立 claim 目录，只回收本次创建的精确 tab/workspace。
 5. 真机发现 Herdr 把已订阅连接切为事件专用流，再发 RPC 或订阅会直接断开。订阅现在串行合并，并在新连接发送完整 union，重连只订阅一次；误用 RPC 在本地明确拒绝，不破坏活动流。真实客户端两次订阅均确认；socket/协议/验收保护共 49 项回归及 typecheck 通过。
 6. 真实生产 TaskManager + pane runner + Pi 流式进程取消验收通过：取消前登记 terminal waiter，确认实际 attempt 收尾为 cancelled，等待额外重试窗口后仍仅一个 attempt、没有第二次 provider 请求。fixture scratch 只有在已知 writer 收尾后才删除；父会话 abort 的显示/唤醒策略仍由既有隔离集成回归证明，不把这里的显式 cancel 冒充 native 父 ESC 全链路。
 7. `/live` 内嵌转录视图仍曾每 500ms 同步全读 JSONL，且渲染时重复扫描目录。现为异步有界显示读取（尾部 2 MiB / 最多 4000 渲染行，超限明确提示）、已知路径/未变文件缓存、单次在飞与最新选择合并；切换/重试/关闭不接受旧读取结果。JSON 标量不再使视图抛错；权威监督、原始 transcript 与报告 artifact 不改写。新增 8 项读取/竞态回归，连同 live 选择/等待测试共 21/21 通过，typecheck 通过。真实 Pi TUI 使用 3 MiB JSONL 验证尾部/限长提示、prompt 切换与关闭；这条夹具的 manager record 是明确模拟的 terminal 展示记录，不冒充真实任务生命周期。
@@ -117,6 +117,7 @@
 9. `node scripts/probe-native-abort.ts` 通过完整父 main + 实际 subagent 工具 + 真实父/子 Pi 流式进程验收：原生父 ESC 持久化停止状态；子原生 ESC 后保持暂停，父 reload 保留停止策略和一个 attempt；由属主关闭已中断子 pane 后只取消/交付一次，无父新回合或 sibling 重启。3 项成功证据位于 `/tmp/pi-sigma/native-abort-4Hk5GR/result.json`。每次使用独立 claim 命名空间、仅 loopback provider、私有配置与精确创建身份；未重启服务、未操作用户现有 pane。
 10. explorer/librarian/fixer 真实调用 `self_report` 后分别交回原始 JSON/整数/自由格式正文；TaskManager 与 attempt artifact 原文一致，状态 completed 与自报 verification=not_run 明确分离。真实同文件续跑不调用 self_report 时不继承旧声明，第一 attempt artifact 保留；冷加载真实台账后 get/harvest 与最新声明一致。fixture 只在已知 writer 和所属表面关闭后删除自己的 scratch。完整 908 项曾全绿，但并行活探针新建的一个全局 claim 触发泄漏门禁；该探针随后已回收，现探针及其子进程均独立 claim 命名空间，不把并行活资源当成测试通过或 runtime 泄漏修复证据，最终零泄漏门禁另行重跑。
 11. 真实 fixer 使用受守卫的 `write` 写入授权 fixture 文件后收到 HTTP 429；生产 TaskManager 将 quota failure 推进到备用模型，新的 session sibling 保留文件原文、Task 与权限，收到“副作用/归属未知、不得自动回滚”的交接。只有两个 attempt、一次模型推进；Pi 的回合自动重试仅在私有 fixture 配置中关闭，未改生产策略。该项包含在上方 24 项实测；9 项验收工具保护与 typecheck 通过。
+12. 真实 explorer 的 `read` 拒绝 fixture `.env`，无 glob 目录 `grep` 返回窄查询诊断，按诊断提供安全文件 glob 后正常读回证据；三次工具响应均不泄露虚构秘密，原文件不变。fixture workspace 独立于 `/tmp/pi-sigma` 私有 scratch 命名空间，未放宽守卫或读取用户秘密。25 项真实验收、10 项验收工具保护及 typecheck 通过。
 
 ### 2.3 已知边界（不是待修，但也别当成"已加固"）
 1. **fixer 的 `run` = 本用户的全部权限**：`node <自造脚本>` 以完整 OS 用户权限运行，删写根外的路径、读 `auth.json`/`.ssh` 都不受 read/write roots 约束（`npm`/`git`/`herdr` 走 argv 白名单，其中 `npm` 已注入 `--ignore-scripts` 关掉 `pre*`/`post*` 生命周期钩子——hook 串由 shell 解释，这是 2026-09 收紧的一处）。

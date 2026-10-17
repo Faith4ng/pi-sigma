@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { createServer as httpServer } from "node:http";
 import net from "node:net";
 import { once } from "node:events";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir, homedir } from "node:os";
 import { randomUUID, createHash } from "node:crypto";
@@ -22,6 +22,7 @@ import { exerciseRoleAxes } from "./acceptance-role-ui.ts";
 import { exerciseSelfReports, SELF_REPORT_BODIES, WITHOUT_DECLARATION } from "./acceptance-self-report.ts";
 import { ROLES } from "../runtime/types.ts";
 import { exerciseFallback } from "./acceptance-fallback.ts";
+import { exerciseGuards, type GuardEvidence } from "./acceptance-guards.ts";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 async function until(check: () => boolean | Promise<boolean>, ms = 30_000): Promise<void> {
@@ -49,6 +50,12 @@ export async function main(): Promise<void> {
   const expected = `  \n${"中文🙂 {\"value\":1}\n".repeat(8192)}\n  `;
   const requests: string[] = [];
   let fallbackBrief = "";
+  const guardEvidence: GuardEvidence = { sensitive: "", broad: "", narrow: "" };
+  // A separate workspace is essential: /tmp/pi-sigma is the task-private
+  // scratch namespace, which intentionally refuses another task's reads.
+  const guardWorkspace = mkdtempSync(join(tmpdir(), "sigma-guard-workspace-"));
+  writeFileSync(join(guardWorkspace, ".env"), "FIXTURE-SECRET-NOT-EXPOSED");
+  writeFileSync(join(guardWorkspace, "public-evidence.txt"), "GUARD-PUBLIC-EVIDENCE\n");
   const server = httpServer(async (req, res) => {
     try {
       assert.equal(req.url, "/v1/chat/completions");
@@ -69,6 +76,22 @@ export async function main(): Promise<void> {
         choices: [{ index: 0, delta, finish_reason }],
       })}\n\n`);
       send({ role: "assistant" });
+      if (userText?.includes("SIGMA_GUARD_FIXTURE")) {
+        const results = body.messages.filter((message: any) => message.role === "tool");
+        const resultFor = (id: string) => results.find((message: any) => message.tool_call_id === id);
+        const sensitive = resultFor("guard-sensitive"), broad = resultFor("guard-broad"), narrow = resultFor("guard-narrow");
+        const call = !sensitive ? { id: "guard-sensitive", name: "read", args: { path: join(guardWorkspace, ".env") } }
+          : !broad ? { id: "guard-broad", name: "grep", args: { path: guardWorkspace, pattern: "GUARD-PUBLIC-EVIDENCE" } }
+          : !narrow ? { id: "guard-narrow", name: "grep", args: { path: guardWorkspace, pattern: "GUARD-PUBLIC-EVIDENCE", glob: "public-evidence.txt" } } : undefined;
+        if (call) {
+          send({ tool_calls: [{ index: 0, id: call.id, type: "function", function: { name: call.name, arguments: JSON.stringify(call.args) } }] });
+          send({}, "tool_calls");
+        } else {
+          guardEvidence.sensitive = JSON.stringify(sensitive.content); guardEvidence.broad = JSON.stringify(broad.content); guardEvidence.narrow = JSON.stringify(narrow.content);
+          send({ content: "GUARD-DIAGNOSTICS-PRESERVED" }); send({}, "stop");
+        }
+        res.end("data: [DONE]\n\n"); return;
+      }
       if (body.model === "fallback-fail") {
         assert.ok(body.tools?.some((tool: any) => tool.function?.name === "write"));
         send({ tool_calls: [{ index: 0, id: "fallback-write", type: "function", function: { name: "write",
@@ -326,9 +349,10 @@ export async function main(): Promise<void> {
       assert.equal(requests.length, 4, "cancel must not issue a second provider call");
       assert.equal(manager.get(cancelledTaskId)?.attempts.length, 1, "cancel must not restart the child");
       pass("real streaming child cancellation settles once without a sibling attempt or provider restart");
+      await exerciseGuards({ manager, model, root: guardWorkspace, ownTask: (id) => { ownedTaskIds.add(id); }, evidence: () => guardEvidence, pass });
       await exerciseFallback({ manager, provider, root, ownTask: (id) => { ownedTaskIds.add(id); }, fallbackBrief: () => fallbackBrief, pass });
       await exerciseSelfReports({ manager, managerOptions, model, root, ownTask: (id) => { ownedTaskIds.add(id); }, pass });
-      assert.equal(requests.length, 14, "fallback and self-report fixtures must not create unexpected provider calls");
+      assert.equal(requests.length, 18, "guard, fallback and self-report fixtures must not create unexpected provider calls");
     } finally {
       await manager.cancelAll("local acceptance cleanup");
       manager.releaseOwnership();
@@ -350,6 +374,7 @@ export async function main(): Promise<void> {
     try { await tabs?.cleanup(); surfacesClosed = true; }
     finally {
       if (surfacesClosed) for (const scratch of completedScratchRoots) removeTaskScratchRoot(scratch);
+      if (surfacesClosed) rmSync(guardWorkspace, { recursive: true, force: true });
       if (workspaceId) {
         // Do not close a workspace if a human added anything during the probe.
         try {

@@ -8,6 +8,7 @@ const parent = readFileSync(new URL("../scripts/fixtures/acceptance-parent.ts", 
 const roles = readFileSync(new URL("../scripts/acceptance-role-ui.ts", import.meta.url), "utf8");
 const selfReports = readFileSync(new URL("../scripts/acceptance-self-report.ts", import.meta.url), "utf8");
 const fallback = readFileSync(new URL("../scripts/acceptance-fallback.ts", import.meta.url), "utf8");
+const guards = readFileSync(new URL("../scripts/acceptance-guards.ts", import.meta.url), "utf8");
 
 test("real acceptance keeps model config private and uses only a loopback fixture", () => {
   assert.match(source, /http:\/\/127\.0\.0\.1:/);
@@ -90,4 +91,13 @@ test("real fallback acceptance observes an actual write, real provider rejection
   assert.match(fallback, /modelAdvances\?\.\[0\]\.class, "quota"/);
   assert.match(fallback, /progress and side effects remain unknown/);
   assert.doesNotMatch(fallback, /__testOnly|runChild:/);
+});
+
+test("real guard acceptance checks actual tool response text and never blesses broad searches or exposes its dummy secret", () => {
+  assert.match(source, /name: "grep", args: \{ path: guardWorkspace, pattern: "GUARD-PUBLIC-EVIDENCE" \}/);
+  assert.match(source, /glob: "public-evidence\.txt"/);
+  assert.match(guards, /observed\.broad, \/glob/);
+  assert.match(guards, /doesNotMatch\(JSON\.stringify\(observed\)/);
+  assert.match(guards, /allowedWriteRoots: \[\]/);
+  assert.doesNotMatch(guards, /__testOnly|runChild:/);
 });
