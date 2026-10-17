@@ -1348,7 +1348,7 @@ export class TaskManager {
   private reportBody(task: TaskRecord): string | undefined {
     return task.finalReport
       ?? task.partialReport
-      ?? (task.reportPath ? readTextIfExists(task.reportPath)?.trimEnd() : undefined);
+      ?? (task.reportPath ? readTextIfExists(task.reportPath) : undefined);
   }
 
   private createTask(request: TaskRequest, fingerprint: DuplicateFingerprint): TaskRecord {
@@ -1960,13 +1960,13 @@ export class TaskManager {
 
   private writeReportArtifact(task: TaskRecord, report: string): void {
     const reportPath = join(this.options.store.dir, "reports", `${task.taskId}.md`);
-    writeTextAtomically(reportPath, report.endsWith("\n") ? report : `${report}\n`);
+    writeTextAtomically(reportPath, report);
     task.reportPath = reportPath;
   }
 
   private writeAttemptReportArtifact(task: TaskRecord, attempt: AttemptRecord, report: string): void {
     const reportPath = join(this.options.store.dir, "reports", task.taskId, `${attempt.attemptId}.md`);
-    writeTextAtomically(reportPath, report.endsWith("\n") ? report : `${report}\n`);
+    writeTextAtomically(reportPath, report);
     attempt.reportPath = reportPath;
   }
 

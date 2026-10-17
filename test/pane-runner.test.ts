@@ -277,6 +277,13 @@ test("multiple text blocks are joined", () => {
   assert.equal(lastSettledReport([assistant(text("part one"), text("part two"))]), "part one\n\npart two");
 });
 
+test("settled report extraction preserves raw text whitespace and only uses trim to reject an empty report", () => {
+  const body = " \r\n\t42  \r\n\r\n";
+  assert.equal(lastSettledReport([assistant(text(body))]), body);
+  assert.equal(lastSettledReport([assistant(text("  "), text("42"), text("\n"))]), "  \n\n42\n\n\n");
+  assert.equal(lastSettledReport([assistant(text("  \r\n\t"))]), null);
+});
+
 // The tab handle is never stored anywhere; `/live` reconstructs it from these
 // two fields, so the label format is a contract, not a cosmetic choice.
 test("a child tab is addressable from role + taskId alone", () => {

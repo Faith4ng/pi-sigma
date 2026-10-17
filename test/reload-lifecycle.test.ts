@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { tempDir, test } from "./temp-dir.ts";
@@ -9,15 +9,17 @@ import { TaskManager } from "../runtime/task-manager.ts";
 import { StateStore } from "../runtime/storage.ts";
 import { BlockedWaitNotifier } from "../runtime/push-notify.ts";
 import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
-import type { ChildRunOptions, ChildRunResult } from "../runtime/types.ts";
+import type { ChildRunOptions, ChildRunResult, TaskRecord } from "../runtime/types.ts";
+import { PARENT_STOP_CUSTOM_TYPE, parentStoppedFromSession } from "../runtime/parent-push-policy.ts";
 
-function api() {
+function api(entries: any[] = []) {
   const handlers = new Map<string, Function[]>(), tools = new Map<string, any>();
   const messages: Array<{ message: any; options: any }> = [];
   const pi: any = {
     on(name: string, handler: Function) { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
     registerTool(tool: any) { tools.set(tool.name, tool); },
-    registerCommand() {}, registerMessageRenderer() {}, appendEntry() {}, getSessionName: () => "fixture",
+    registerCommand() {}, registerMessageRenderer() {},
+    appendEntry(customType: string, data: any) { entries.push({ type: "custom", customType, data }); }, getSessionName: () => "fixture",
     sendMessage(message: any, options: any) { messages.push({ message, options }); },
   };
   return { pi, tools, messages,
@@ -59,16 +61,33 @@ function fixture(t: Parameters<Parameters<typeof test>[1]>[0]) {
   });
   const runtimes = hostState(`runtimes:${join(import.meta.dirname, "..", "runtime")}`, () => new Map<string, any>());
   runtimes.set(parent, { key: parent, manager, store, blockedNotifier: new BlockedWaitNotifier(() => {}), delivered: new Set() });
+  const entries: any[] = [];
   const ctx: any = { cwd: root, hasUI: false, ui: { notify() {}, setStatus() {} },
-    sessionManager: { getSessionFile: () => parent, getSessionDir: () => join(root, "sessions"), getEntries: () => [] } };
+    sessionManager: { getSessionId: () => parent, getSessionFile: () => parent, getSessionDir: () => join(root, "sessions"), getEntries: () => entries } };
   t.after(async () => {
     finish.resolve(); await nextTurn(); manager.disposeWatch(); manager.releaseOwnership(); runtimes.delete(parent);
     for (const task of manager.list()) if (task.scratchRoot) removeTaskScratchRoot(task.scratchRoot);
     for (const [key, value] of previous) if (value === undefined) delete process.env[key]; else process.env[key] = value;
   });
   const spawned = manager.spawn({ role: "explorer", task: "reload fixture", workspaceRoot: root });
-  return { root, parent, manager, entered, finish, ctx, spawned, followUps, runs: () => runs, runtimes };
+  return { root, parent, manager, entered, finish, ctx, spawned, followUps, runs: () => runs, runtimes, entries };
 }
+
+test("parent stop decisions persist once and only a real user turn clears them", async (t) => {
+  const h = fixture(t), extension = api(h.entries);
+  await h.entered.promise;
+  registerPiSigma(extension.pi); await extension.emit("session_start", {}, h.ctx);
+  await extension.emit("agent_settled", { aborted: true }, h.ctx);
+  await extension.emit("message_end", { message: { role: "assistant", stopReason: "aborted" } }, h.ctx);
+  assert.equal(h.entries.filter((entry) => entry.customType === PARENT_STOP_CUSTOM_TYPE).length, 1);
+  assert.equal(parentStoppedFromSession(h.ctx.sessionManager), true);
+  await extension.emit("before_agent_start", { messageType: "custom" }, h.ctx);
+  assert.equal(parentStoppedFromSession(h.ctx.sessionManager), true);
+  await extension.emit("before_agent_start", { messageType: "user" }, h.ctx);
+  assert.equal(parentStoppedFromSession(h.ctx.sessionManager), false);
+  assert.equal(h.entries.length, 2);
+  await extension.emit("session_shutdown", { reason: "reload" }, h.ctx);
+});
 
 test("extension reload preserves the live supervisor, follow-up channel, report and parent's abort latch", async (t) => {
   const h = fixture(t), original = api();
@@ -115,4 +134,33 @@ test("after reload cancel still aborts the original controller, not an invented 
   assert.equal(second.messages.length, 1);
   assert.equal(second.messages[0].options.triggerTurn, false, "cancelled results do not restart work");
   await second.emit("session_shutdown", { reason: "reload" }, h.ctx);
+});
+
+test("a cold extension restores persisted abort before attaching an unreconciled result", async (t) => {
+  const root = tempDir("sigma-cold-parent-stop-"), parent = join(root, "parent.jsonl");
+  const previous = new Map(["HERDR_ENV", "HERDR_SOCKET_PATH", "PI_SIGMA_TMP_ROOT"].map((key) => [key, process.env[key]]));
+  process.env.HERDR_ENV = "0"; delete process.env.HERDR_SOCKET_PATH; process.env.PI_SIGMA_TMP_ROOT = root;
+  const store = new StateStore(root), reportPath = join(root, "report.md");
+  writeFileSync(reportPath, "preserved report");
+  const now = new Date().toISOString();
+  store.upsert({ taskId: "cold-task", parentSessionPath: parent, parentCwd: root, role: "explorer", taskTitle: "fixture",
+    prompt: "fixture", status: "completed", createdAt: now, updatedAt: now, finishedAt: now, attemptNumber: 0,
+    attempts: [], timeoutSeconds: 60, authorizedPaths: [], reconciled: false, reportPath } satisfies TaskRecord);
+  const entries = [{ type: "custom", customType: PARENT_STOP_CUSTOM_TYPE, data: { version: 1, ownerSessionId: "cold-parent", stopped: true } }];
+  const extension = api(entries);
+  const runtimes = hostState(`runtimes:${join(import.meta.dirname, "..", "runtime")}`, () => new Map<string, any>());
+  t.after(async () => {
+    await extension.emit("session_shutdown", { reason: "reload" });
+    runtimes.get(parent)?.manager.releaseOwnership(); runtimes.delete(parent);
+    rmSync(store.dir, { recursive: true, force: true });
+    for (const [key, value] of previous) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  });
+  registerPiSigma(extension.pi);
+  const ctx: any = { cwd: root, hasUI: false, ui: { notify() {}, setStatus() {} }, sessionManager: {
+    getSessionId: () => "cold-parent", getSessionFile: () => parent, getSessionDir: () => root, getEntries: () => entries,
+  } };
+  await extension.emit("session_start", {}, ctx); await nextTurn();
+  assert.equal(extension.messages.length, 1);
+  assert.match(extension.messages[0].message.content, /preserved report/);
+  assert.equal(extension.messages[0].options.triggerTurn, false, "a process restart must not undo abort");
 });

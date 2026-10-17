@@ -17,8 +17,9 @@
  *    `runtime/blocked-policy.ts`).
  */
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -50,7 +51,7 @@ import { FileLease } from "./file-lease.ts";
 import { hostState } from "./host-runtime.ts";
 import { abortable, checkRunning } from "./run-lifecycle.ts";
 import { canonicalExistingAncestor, ensureDirectoryWithoutSymlinks, safeTempRoot } from "./path-policy.ts";
-import { ChildTranscriptReader, findSessionFile, type TranscriptEntry } from "./transcript-reader.ts";
+import { ChildTranscriptReader, findSessionFile, readTranscriptTail, type TranscriptEntry } from "./transcript-reader.ts";
 export { findSessionFile, newestSessionFile } from "./transcript-reader.ts";
 export type { TranscriptEntry } from "./transcript-reader.ts";
 import {
@@ -396,20 +397,6 @@ function interruptEvidenceRecordCount(entries: TranscriptEntry[]): number {
   }).length;
 }
 
-function readEntries(sessionPath: string | undefined): TranscriptEntry[] {
-  if (!sessionPath || !existsSync(sessionPath)) return [];
-  const entries: TranscriptEntry[] = [];
-  for (const line of readFileSync(sessionPath, "utf8").split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      entries.push(JSON.parse(line) as TranscriptEntry);
-    } catch {
-      // A partially written tail line is normal while the child streams.
-    }
-  }
-  return entries;
-}
-
 /** Text of the last assistant message, but only when nothing is unresolved. */
 export function lastSettledReport(entries: TranscriptEntry[]): string | null {
   // Walk back to the newest *message* entry. If that newest entry is a user
@@ -427,11 +414,10 @@ export function lastSettledReport(entries: TranscriptEntry[]): string | null {
   // `pendingToolCallEntry`.
   if (pendingToolCallEntry(entries) !== undefined) return null;
   const text = blocks
-    .filter((block: any) => block?.type === "text" && String(block.text ?? "").trim())
+    .filter((block: any) => block?.type === "text" && typeof block.text === "string")
     .map((block: any) => String(block.text))
-    .join("\n\n")
-    .trim();
-  return text || null;
+    .join("\n\n");
+  return text.trim() ? text : null;
 }
 
 /**
@@ -448,7 +434,7 @@ export function transcriptToolInFlightMs(sessionPath: string | undefined): numbe
   if (!sessionPath) return undefined;
   let entries: TranscriptEntry[];
   try {
-    entries = readEntries(sessionPath);
+    entries = readTranscriptTail(sessionPath);
   } catch {
     return undefined;
   }
@@ -716,7 +702,7 @@ export async function waitForPaneAgent(
     checkRunning(signal);
     let agent: Awaited<ReturnType<Herdr["getAsync"]>> | null = null;
     try {
-      agent = await abortable(herdr.getAsync(paneId), signal);
+      agent = await abortable(herdr.getAsync(paneId, signal), signal);
     } catch {
       /* detection races our poll; keep polling */
     }
@@ -728,7 +714,7 @@ export async function waitForPaneAgent(
       if (stableIdleRun(samples)) return { agent, ready: true, observed };
     }
     if (Date.now() >= deadline) break;
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await delay(300, undefined, { signal });
   }
   // Returning the record anyway: the delivery loop confirms against the
   // transcript and re-sends, so a slow-but-alive child is not lost here.
@@ -1530,7 +1516,7 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
       checkRunning(options.signal);
       // (b) launch pi ourselves: there is no readiness gate to time out on.
       const command = paneRunCommand(childArgs);
-      herdr.runInPane(paneId!, command);
+      await abortable(herdr.runInPaneAsync(paneId!, command, options.signal), options.signal);
       note(`pane run: ${command}`);
       // (c) wait for herdr's own detection, which is what makes the pane a
       // promptable/readable target and what lights the lamp.
@@ -1709,10 +1695,9 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
     try {
     if (data?.pane_id !== paneId) return;
     // Never trust the event alone — the server replays backlogs (measured).
-    if (!herdr.isPaneLive(paneId!)) {
-      note("pane process exited");
-      wake();
-    }
+    void abortable(herdr.isPaneLiveAsync(paneId!, options.signal), options.signal).then((live) => {
+      if (!live) { note("pane process exited"); wake(); }
+    }).catch((error) => { note(`exit event could not be confirmed: ${String(error)}`); wake(); });
     } catch (error) { note(`exit event could not be confirmed: ${String(error)}`); wake(); }
   });
   socket.on("reconnected", () => note("herdr socket reconnected"));
@@ -2016,7 +2001,7 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
     // Level-triggered just like status: this catches both the registered parent
     // tool and a human pressing ESC directly in the child's tab.
     await detectInterruptEvidence();
-    if (!herdr.isPaneLive(paneId!)) {
+    if (!await abortable(herdr.isPaneLiveAsync(paneId!, options.signal), options.signal)) {
       note("pane disappeared while the child was running");
       report = await settledTranscript();
       if (!report && (interruptedAt !== null || confirmedInterrupt)) {
@@ -2030,7 +2015,7 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
       break;
     }
 
-    const current = await abortable(herdr.getAsync(agentTarget), options.signal);
+    const current = await abortable(herdr.getAsync(agentTarget, options.signal), options.signal);
     const statusName = current?.agent_status ?? "unknown";
     sessionPath = current?.agent_session?.value ?? sessionPath;
     await detectInterruptEvidence();
@@ -2054,7 +2039,7 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
     const livenessAfterMs = paneLivenessAfterMs();
     if (livenessAfterMs > 0 && Date.now() - lastProgressAt >= livenessAfterMs) {
       try {
-        const screen = herdr.readPane(paneId!, 8, "recent-unwrapped");
+        const screen = await abortable(herdr.readPaneAsync(paneId!, 8, "recent-unwrapped", options.signal), options.signal);
         paneLivenessReadFailureNoted = false;
         const sample = paneLivenessEvidence(lastPaneLivenessSignature, paneLivenessSignature(screen));
         if (sample.signature === undefined && !paneLivenessAbsentNoted) {
@@ -2105,7 +2090,7 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
         exitCode = 0;
         break;
       }
-      if ((interruptedAt !== null || confirmedInterrupt) && herdr.isPaneLive(paneId!)) {
+      if ((interruptedAt !== null || confirmedInterrupt) && await abortable(herdr.isPaneLiveAsync(paneId!, options.signal), options.signal)) {
         // ESC commonly leaves herdr at idle or inserts done. Once this run owns
         // that edge, neither state is a terminal verdict without a newer report.
         // Keep the original wall deadline and pane-death checks above as the
@@ -2129,13 +2114,13 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
         }
         // `done` means the tab settled unseen; give the transcript one more beat
         // (transcript writes can lag a status transition) and then re-check.
-        await new Promise((resolve) => setTimeout(resolve, 2000));
+        await delay(2000, undefined, { signal: options.signal });
         report = await settledTranscript();
         if (report !== null) {
           exitCode = 0;
           break;
         }
-        const verdict = doneVerdict(doneWindow, herdr.isPaneLive(paneId!));
+        const verdict = doneVerdict(doneWindow, await abortable(herdr.isPaneLiveAsync(paneId!, options.signal), options.signal));
         if (verdict.kind === "grace") {
           // Not terminal: keep polling. The wall clock (`wallDeadline`) and
           // `isPaneLive` remain the backstops underneath this.

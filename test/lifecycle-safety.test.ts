@@ -302,7 +302,7 @@ for (const stage of ["startup", "delivery", "wall budget"] as const) {
       createChildTab: () => ({ tab: { tab_id: "wTest:tCancel" }, pane: { pane_id: "wTest:pCancel" } }),
       closeTab: () => { closed++; }, renamePane() {}, processInfo: () => ({}),
       runInPaneUntil: async () => { if (stage !== "delivery") { entered.resolve(); return hold.promise; } return true; },
-      runInPane: () => { launched++; }, getAsync: async () => ({ name: "fake", agent_status: "idle" }),
+      runInPaneAsync: async () => { launched++; }, getAsync: async () => ({ name: "fake", agent_status: "idle" }),
       promptAsync: async () => { prompts++; entered.resolve(); await hold.promise; },
     };
     __testOnly.herdrFactory = () => herdr;

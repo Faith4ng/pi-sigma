@@ -147,6 +147,7 @@ function makeFake(
     }),
     runInPaneUntil: async () => true,
     runInPane: () => {},
+    runInPaneAsync: async () => {},
     renamePane: (_paneId: string, label: string) => {
       notes.push(`rename ${label}`);
     },
@@ -167,6 +168,7 @@ function makeFake(
       return {};
     },
     isPaneLive: () => live,
+    isPaneLiveAsync: async () => live,
     get: () => agentFor(interruptIssued ? nextStep().status : (statuses[statuses.length - 1] ?? "idle")),
     getAsync: async () => agentFor(delivered ? nextStep().status : "idle"),
   };

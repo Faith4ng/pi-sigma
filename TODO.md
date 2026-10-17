@@ -32,6 +32,16 @@
 - 首次升级须结束旧版活动任务并重启；之后的 reload 可保留监督器，但改监督器类方法应在任务结束后重启。尚未进行真实 Herdr/TUI probe，本轮只用隔离测试验证，不把模拟后端当作真机验收。
 - 本批验证：全量 812 项通过（0 fail / 0 skip，约 112 秒），另有 typecheck、角色生成无漂移、`git diff --check` 通过。仓库 Pi 类型 symlink 仍指向已移除的 1.1.0；此次仅在临时目录用类型 paths 与 Node resolve hook 指向已安装的 1.3.0，没有修改用户依赖或真实会话。新增 `test/lifecycle-safety.test.ts`、`test/reload-lifecycle.test.ts` 覆盖多进程并发台账、损坏保护、单 writer、reload 交付与取消、启动/投递取消及回收边界。
 
+### 1.2b 2026-10-17 后续加固
+
+- 上批已提交 `6dd4e41`（Codex <codex@openai.com>），本批从干净工作区继续。
+- stall fallback 的整份同步读改为有界尾读（最多 64 KiB）；监督的 pane 存活/页脚读取及启动探针改为异步 CLI，传递 AbortSignal。
+- socket 合并并发拨号、流式 UTF-8 解码、连接代际隔离、重连清空旧帧，并按 event + pane 保留订阅；旧连接只结算自己的 pending RPC。
+- 父 stop entry 按 session owner 持久化，冷启动挂报告前恢复；原生 assistant abort 可兼容旧会话，坏记录/读失败不唤醒工作。只有新 user 回合重新允许唤醒。
+- 报告提取、task/attempt 写入、恢复读取均不再修剪首尾或补换行；不改写已有历史 artifact。
+- 本轮验证只使用隔离会话、伪 Herdr 与临时子进程，不启动真实孩子、不操作用户正在运行的会话。
+- 本批全量 830 项通过（0 fail / 0 skip，约 116 秒）；typecheck、角色生成无漂移与 diff 检查通过。慢 CLI 回归在沙箱外复核：沙箱内普通 Node 子进程 stdout 也会为空，不能把该环境症状误归为协议 BUG。
+
 ### 1.3 闸门命令（仅用户明确要求验证后执行）
 - 常规：`npm test`（生成角色 fallback + typecheck + 全部单测）· `npm run verify:test-temp-clean`（真实 `/tmp` 台账零泄漏）·
   `npm run verify:install`（path source 包登记无重复加载）。
@@ -80,6 +90,12 @@
 生命周期异常规律（≈5m20s）；attempt 1 还留下一条 22:02:44 的 ESC 中断证据，而那条不是我发的。
 若是真人手动关的/按了 ESC，这条直接删；若不是，说明有东西在关**活孩子**的 pane（嫌疑：跨进程 claim 清扫把 `owned-live`
 误判，或别的 pi 会话 sweep 越界），要用 `probe:pane` 的“别人家活 tab”分区复现后再单开一条。
+
+### 2.6 扫描后尚待处理的网络与低频阻塞问题
+
+1. `librarian-tools.ts` 的 `web_fetch` 在 `arrayBuffer()` 完整接收后才限长，provider 的 `text()` 也未做流式字节上限；超大/持续响应仍可能耗尽内存。后续应把大小限制前移到读取阶段，并验证停止读取和取消响应体。
+2. `fetchSafeUrl` 的 DNS 校验与实际 fetch 连接不是同一次解析，且没有独立于父 wall budget 的完整请求期限；DNS 挂起、慢 body、重定向响应体回收仍需专门回归。代理/fake-IP 的显式信任语义不能被修复顺手改变。
+3. 本批移除了监督/启动的高频同步 CLI，但 TTL/quit、续跑交接、少数显式中断及 UI 入口仍有同步 Herdr 调用；Herdr 慢响应时仍可能产生低频卡顿。未宣称所有同步路径已消除。
 
 ## 3. 未做的 Feature
 
@@ -220,7 +236,7 @@ git show $D^:doc/pi-agent-constraints-hardening-report.md  # 硬约束固化报�
 **尚未执行本轮 tests / typecheck / lint / 构建 / 真机 probes**，也未跑真实 TUI / reload / session 恢复验收。
 角色页已按紧凑行数预算收敛；实际显示与交互仍待用户要求验收，不把静态阅读或测试代码当成通过证据。
 
-既有 runner/报告 artifact 对首尾空白仍有规范化；此前正文逐字保持用例限于内存/envelope，不宣称持久化恢复后的全链路字节一致。
+2026-10-17 后续回归已覆盖 runner 报告首尾空白、task/attempt artifact 的原始字节及恢复后的 status/harvest；历史旧 artifact 不改写。
 历史上曾有一轮已授权的 `npm test` 在修复旧 Pi 类型 symlink 后通过 typecheck 与 696 单测（0 fail 0 skip，约 93s）——
 那是**本轮角色改动之前的基线**，**不是**本次角色 TUI 改动的验证，不得当作本轮通过。
 

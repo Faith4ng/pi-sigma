@@ -286,6 +286,13 @@ test("raw JSON, integers and whitespace-rich bodies survive manager result surfa
     assert.equal(settled.report, report);
     assert.equal(h.manager.status(settled.task.taskId, true).report, report);
     assert.equal(h.manager.harvest([settled.task.taskId]).items[0].report, report);
+    assert.equal(readFileSync(settled.task.reportPath!, "utf8"), report);
+    assert.equal(readFileSync(settled.task.attempts.at(-1)!.reportPath!, "utf8"), report);
+    h.manager.releaseOwnership();
+    const restored = new TaskManager(h.managerOptions);
+    t.after(() => { restored.disposeWatch(); restored.releaseOwnership(); });
+    assert.equal(restored.status(settled.task.taskId, true).report, report, "restoring cannot trim or append bytes");
+    assert.equal(restored.harvest([settled.task.taskId]).items[0].report, report);
   }
 });
 

@@ -13,6 +13,8 @@
 import { execFile, execFileSync } from "node:child_process";
 import net from "node:net";
 import { EventEmitter } from "node:events";
+import { StringDecoder } from "node:string_decoder";
+import { setTimeout as delay } from "node:timers/promises";
 import { classifyClaim, readTabClaim } from "./tab-claims.ts";
 
 /**
@@ -339,7 +341,7 @@ export function herdrCliText(
 }
 
 /** Async transport. Use this for anything that waits on child progress. */
-export async function herdrCliAsync(args: string[], opts: { timeoutMs?: number } = {}): Promise<any> {
+export async function herdrCliAsync(args: string[], opts: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<any> {
   let stdout = "";
   let stderr = "";
   let exitCode = 0;
@@ -348,13 +350,14 @@ export async function herdrCliAsync(args: string[], opts: { timeoutMs?: number }
       execFile(
         herdrBinary(),
         args,
-        { encoding: "utf8", timeout: opts.timeoutMs ?? 30_000, maxBuffer: 32 * 1024 * 1024 },
+        { encoding: "utf8", timeout: opts.timeoutMs ?? 30_000, signal: opts.signal, maxBuffer: 32 * 1024 * 1024 },
         (error, out, err) => (error ? reject(Object.assign(error, { stdout: out, stderr: err })) : resolve({ stdout: out, stderr: err })),
       );
     });
     stdout = result.stdout;
     stderr = result.stderr;
   } catch (error: any) {
+    if (opts.signal?.aborted) throw opts.signal.reason ?? error;
     exitCode = typeof error?.code === "number" ? error.code : 1;
     stdout = typeof error?.stdout === "string" ? error.stdout : "";
     stderr = typeof error?.stderr === "string" ? error.stderr : "";
@@ -363,6 +366,24 @@ export async function herdrCliAsync(args: string[], opts: { timeoutMs?: number }
     }
   }
   return decodeHerdrOutput(args, exitCode, stdout, stderr);
+}
+
+/** Plain-text equivalent for repeated screen reads; never execFileSync. */
+export async function herdrCliTextAsync(args: string[], opts: { timeoutMs?: number; trim?: boolean; signal?: AbortSignal } = {}): Promise<string> {
+  try {
+    const stdout = await new Promise<string>((resolve, reject) => {
+      execFile(herdrBinary(), args, {
+        encoding: "utf8", timeout: opts.timeoutMs ?? 20_000, signal: opts.signal, maxBuffer: 32 * 1024 * 1024,
+      }, (error, out, err) => error ? reject(Object.assign(error, { stderr: err })) : resolve(out));
+    });
+    return opts.trim === false ? stdout : stdout.replace(/\s+$/, "");
+  } catch (error: any) {
+    if (opts.signal?.aborted) throw opts.signal.reason ?? error;
+    const stderr = typeof error?.stderr === "string" ? error.stderr : "";
+    const payload = stderr.trim() ? parseJsonLine(stderr, args) : null;
+    throw new HerdrError(payload?.error?.message ?? `herdr ${args.slice(0, 2).join(" ")} failed: ${String(error?.message).slice(0, 160)}`,
+      String(payload?.error?.code ?? (error?.killed ? "timeout" : "cli_failed")));
+  }
 }
 
 /** Protocol support is a set membership test, never a bare equality check. */
@@ -801,10 +822,10 @@ export class Herdr {
     }
   }
 
-  async getAsync(target: string): Promise<AgentInfo | null> {
+  async getAsync(target: string, signal?: AbortSignal): Promise<AgentInfo | null> {
     this.requireAvailable();
     try {
-      const result = await herdrCliAsync(["agent", "get", target]);
+      const result = await herdrCliAsync(["agent", "get", target], { signal });
       return (result?.agent as AgentInfo) ?? null;
     } catch (error: any) {
       if (isHerdrNotFoundError(error)) return null;
@@ -821,6 +842,11 @@ export class Herdr {
   snapshot(): Snapshot {
     this.requireAvailable();
     return herdrCli(["api", "snapshot"])?.snapshot ?? {};
+  }
+
+  async snapshotAsync(signal?: AbortSignal): Promise<Snapshot> {
+    this.requireAvailable();
+    return (await herdrCliAsync(["api", "snapshot"], { signal }))?.snapshot ?? {};
   }
 
   /**
@@ -845,6 +871,10 @@ export class Herdr {
     this.requireAvailable();
     const snapshot = this.snapshot();
     return (snapshot.panes ?? []).some((pane) => pane.pane_id === paneId);
+  }
+
+  async isPaneLiveAsync(paneId: string, signal?: AbortSignal): Promise<boolean> {
+    return ((await this.snapshotAsync(signal)).panes ?? []).some((pane) => pane.pane_id === paneId);
   }
 
   /** Where the human is actually looking (the only trustworthy focus signal). */
@@ -872,6 +902,23 @@ export class Herdr {
     this.requireAvailable();
     this.owned.assertPane(paneId);
     herdrCli(["pane", "run", paneId, command]);
+  }
+
+  async runInPaneAsync(paneId: string, command: string, signal?: AbortSignal): Promise<void> {
+    this.requireAvailable(); this.owned.assertPane(paneId);
+    await herdrCliAsync(["pane", "run", paneId, command], { signal });
+  }
+
+  async waitPaneOutputAsync(paneId: string, match: string, timeoutMs = 8_000, signal?: AbortSignal): Promise<boolean> {
+    this.requireAvailable(); this.owned.assertPane(paneId);
+    try {
+      await herdrCliAsync(["pane", "wait-output", paneId, "--match", match, "--timeout", String(timeoutMs)], { timeoutMs: timeoutMs + 5_000, signal });
+      return true;
+    } catch (error: any) {
+      if (signal?.aborted) throw signal.reason ?? error;
+      if (/timeout|not_found|no_match/i.test(String(error?.message))) return false;
+      throw error;
+    }
   }
 
   /** Wait until the pane buffer contains `match`. */
@@ -906,9 +953,9 @@ export class Herdr {
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("Operation aborted");
       const joined = `SIGMA_DONE${attempt}`;
-      this.runInPane(paneId, `${command}; echo SIG""MA_DONE${attempt}`);
-      if (this.waitPaneOutput(paneId, joined, timeoutMs)) return true;
-      await new Promise((resolve) => setTimeout(resolve, 700));
+      await this.runInPaneAsync(paneId, `${command}; echo SIG""MA_DONE${attempt}`, opts.signal);
+      if (await this.waitPaneOutputAsync(paneId, joined, timeoutMs, opts.signal)) return true;
+      await delay(700, undefined, { signal: opts.signal });
     }
     return false;
   }
@@ -918,6 +965,11 @@ export class Herdr {
     this.requireAvailable();
     this.owned.assertPane(paneId);
     return herdrCliText(["pane", "read", paneId, "--source", source, "--lines", String(lines)]);
+  }
+
+  async readPaneAsync(paneId: string, lines = 30, source = "visible", signal?: AbortSignal): Promise<string> {
+    this.requireAvailable(); this.owned.assertPane(paneId);
+    return herdrCliTextAsync(["pane", "read", paneId, "--source", source, "--lines", String(lines)], { signal });
   }
 
   /** Reclaim a child tab created by an earlier process (registry-driven path). */
@@ -1087,6 +1139,7 @@ interface Pending {
   resolve: (value: any) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
+  socket?: net.Socket;
 }
 
 const MAX_RECONNECT_ATTEMPTS = 8 as const;
@@ -1110,6 +1163,10 @@ const MAX_RECONNECT_ATTEMPTS = 8 as const;
 export class HerdrSocket extends EventEmitter {
   private readonly socketPath: string;
   private socket: net.Socket | null = null;
+  private connecting: Promise<void> | null = null;
+  private connectingSocket: net.Socket | null = null;
+  private decoder = new StringDecoder("utf8");
+  private everConnected = false;
   private buffer = "";
   private seq = 0;
   private nextRequestId = 0;
@@ -1135,33 +1192,55 @@ export class HerdrSocket extends EventEmitter {
   connect(): Promise<void> {
     if (this.closed) return Promise.reject(new HerdrError("herdr socket is closed", "socket_closed"));
     if (this.socket && !this.socket.destroyed) return Promise.resolve();
-    return new Promise((resolve, reject) => {
+    if (this.connecting) return this.connecting;
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+    const work = new Promise<void>((resolve, reject) => {
       const socket = net.createConnection(this.socketPath);
+      this.connectingSocket = socket;
+      const cleanup = () => {
+        socket.removeListener("error", onConnectError);
+        socket.removeListener("close", onEarlyClose);
+      };
       const onConnectError = (error: Error) => {
+        cleanup();
         socket.destroy();
         reject(new HerdrError(`herdr socket connect failed: ${error.message}`, "connect_failed"));
       };
+      const onEarlyClose = () => {
+        cleanup();
+        reject(new HerdrError("herdr socket closed during connect", "socket_closed"));
+      };
       socket.once("error", onConnectError);
+      socket.once("close", onEarlyClose);
       socket.once("connect", () => {
-        socket.removeListener("error", onConnectError);
+        cleanup();
         if (this.closed) { socket.destroy(); reject(new HerdrError("herdr socket was closed during connect", "socket_closed")); return; }
         this.socket = socket;
-        this.closed = false;
-        // No encoding is set on the socket, so flowing-mode chunks are Buffers;
-        // the cast only says so (node's types widen it to string | Buffer).
-        socket.on("data", (chunk) => this.consume(chunk as Buffer));
-        socket.on("error", (error) => this.emit("socket_error", error));
-        socket.on("close", () => this.handleClose());
-        if (this.subscriptions.length) {
+        this.buffer = "";
+        this.decoder = new StringDecoder("utf8");
+        if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+        this.reconnectAttempts = 0;
+        this.reconnectDelayMs = 1_000;
+        socket.on("data", (chunk) => { if (this.socket === socket) this.consume(chunk as Buffer); });
+        socket.on("error", (error) => { if (this.socket === socket) this.emit("socket_error", error); });
+        socket.on("close", () => this.handleClose(socket));
+        const restoreSubscriptions = this.everConnected;
+        this.everConnected = true;
+        if (restoreSubscriptions && this.subscriptions.length) {
           this.request("events.subscribe", { subscriptions: this.subscriptions }).catch(() => {});
         }
         resolve();
       });
     });
+    const connecting = work.finally(() => {
+      if (this.connecting === connecting) { this.connecting = null; this.connectingSocket = null; }
+    });
+    this.connecting = connecting;
+    return connecting;
   }
 
   private consume(chunk: Buffer): void {
-    this.buffer += chunk.toString("utf8");
+    this.buffer += this.decoder.write(chunk);
     let index = this.buffer.indexOf("\n");
     while (index >= 0) {
       const line = this.buffer.slice(0, index).trim();
@@ -1280,11 +1359,11 @@ export class HerdrSocket extends EventEmitter {
 
   subscribe(subscriptions: Subscription[]): Promise<any> {
     for (const subscription of subscriptions) {
-      if (!this.subscriptions.some((existing) => existing.type === subscription.type)) {
-        this.subscriptions.push(subscription);
+      if (!this.subscriptions.some((existing) => existing.type === subscription.type && existing.pane_id === subscription.pane_id)) {
+        this.subscriptions.push({ ...subscription });
       }
     }
-    return this.request("events.subscribe", { subscriptions });
+    return this.request("events.subscribe", { subscriptions: this.subscriptions.map((subscription) => ({ ...subscription })) });
   }
 
   request(method: string, params: Record<string, unknown> = {}, timeoutMs = 30_000): Promise<any> {
@@ -1307,7 +1386,7 @@ export class HerdrSocket extends EventEmitter {
         reject(new HerdrError(`${method} timed out after ${timeoutMs}ms`, "request_timeout"));
       }, timeoutMs);
       timer.unref?.();
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, timer, socket });
       socket.write(`${payload}\n`, (error) => {
         if (error) {
           clearTimeout(timer);
@@ -1318,14 +1397,26 @@ export class HerdrSocket extends EventEmitter {
     });
   }
 
-  private handleClose(): void {
-    for (const pending of this.pending.values()) {
+  private handleClose(socket: net.Socket): void {
+    // A destroyed connection can deliver close after its replacement opened.
+    // Its late events cannot reject the replacement's requests or schedule dials.
+    for (const [id, pending] of this.pending) {
+      if (pending.socket !== socket) continue;
       clearTimeout(pending.timer);
+      this.pending.delete(id);
       pending.reject(new HerdrError("herdr socket closed", "socket_closed"));
     }
-    this.pending.clear();
+    if (this.socket !== socket) return;
+    this.socket = null;
+    this.buffer = "";
+    this.decoder = new StringDecoder("utf8");
     if (this.closed) return;
     this.emit("disconnected");
+    this.scheduleReconnect();
+  }
+
+  private scheduleReconnect(): void {
+    if (this.closed || this.reconnectTimer) return;
     // Exponential backoff with a hard cap: a permanently dead server must not
     // turn into an infinite 2s retry loop. After giving up, callers fall back
     // to CLI polling (`Herdr.snapshot`) — degraded but never silent.
@@ -1337,14 +1428,14 @@ export class HerdrSocket extends EventEmitter {
     const delay = this.reconnectDelayMs;
     this.reconnectDelayMs = Math.min(this.reconnectDelayMs * 2, 30_000);
     this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.closed || (this.socket && !this.socket.destroyed)) return;
       this.connect().then(
         () => {
-          this.reconnectAttempts = 0;
-          this.reconnectDelayMs = 1_000;
           // Listeners MUST re-prime per-pane seq after this fires.
           this.emit("reconnected");
         },
-        () => this.handleClose(),
+        () => this.scheduleReconnect(),
       );
     }, delay);
     this.reconnectTimer.unref?.();
@@ -1353,13 +1444,17 @@ export class HerdrSocket extends EventEmitter {
   close(): void {
     this.closed = true;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);
       pending.reject(new HerdrError("herdr socket closed", "socket_closed"));
     }
     this.pending.clear();
     this.socket?.destroy();
+    this.connectingSocket?.destroy();
     this.socket = null;
+    this.buffer = "";
+    this.decoder = new StringDecoder("utf8");
   }
 }
 

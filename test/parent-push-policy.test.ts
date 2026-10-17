@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { ParentPushPolicy } from "../runtime/parent-push-policy.ts";
+import { ParentPushPolicy, PARENT_STOP_CUSTOM_TYPE, parentStoppedFromSession } from "../runtime/parent-push-policy.ts";
 
 test("a parent abort suppresses every later background wakeup until a new user turn", () => {
   const policy = new ParentPushPolicy();
@@ -58,8 +58,32 @@ test("an interrupted child's later wall-timeout failure must not restart unatten
 test("all parent pushes use the stop policy and only a user turn rearms it", () => {
   const source = readFileSync(new URL("../runtime/main.ts", import.meta.url), "utf8");
   assert.equal((source.match(/pushPolicy\.deliveryOptions\(/g) ?? []).length, 3);
-  assert.match(source, /event\.messageType === "user"\) pushPolicy\.startUserTurn/);
-  assert.match(source, /event\.message\.stopReason === "aborted"\)\s*\{\s*pushPolicy\.stopParent/);
-  assert.match(source, /event\.aborted\) pushPolicy\.stopParent/);
+  assert.match(source, /event\.messageType === "user"\)\s*\{\s*if \(pushPolicy\.startUserTurn/);
+  assert.match(source, /event\.message\.stopReason === "aborted"\)\s*\{\s*if \(pushPolicy\.stopParent/);
+  assert.match(source, /event\.aborted\)\s*\{\s*if \(pushPolicy\.stopParent/);
   assert.doesNotMatch(source, /triggerTurn:\s*true/);
+});
+
+test("a fresh process restores abort from persisted native messages or an explicit stop marker", () => {
+  const user = { type: "message", message: { role: "user" } };
+  const abort = { type: "message", message: { role: "assistant", stopReason: "aborted" } };
+  const result = { type: "custom_message", customType: "pi-sigma-result" };
+  const marker = (stopped: boolean, ownerSessionId = "parent") => ({
+    type: "custom", customType: PARENT_STOP_CUSTOM_TYPE, data: { version: 1, ownerSessionId, stopped },
+  });
+  const restore = (entries: unknown[]) => parentStoppedFromSession({ getSessionId: () => "parent", getEntries: () => entries });
+  assert.equal(restore([user, abort, result]), true);
+  assert.equal(restore([user, marker(true), result]), true, "an abort without a new assistant message is durable too");
+  assert.equal(restore([abort, user]), false, "only a new native user turn rearms");
+  assert.equal(restore([marker(true), marker(false)]), false);
+  assert.equal(restore([marker(true, "fork-source")]), false, "a fork does not inherit another session's stop marker");
+  assert.equal(restore([]), false);
+});
+
+test("invalid stop markers and unavailable ownership fail toward not restarting work", () => {
+  for (const data of [null, {}, { version: 99, ownerSessionId: "parent", stopped: false }, { version: 1, ownerSessionId: "parent", stopped: "false" }]) {
+    assert.equal(parentStoppedFromSession({ getSessionId: () => "parent", getEntries: () => [{ type: "custom", customType: PARENT_STOP_CUSTOM_TYPE, data }] }), true);
+  }
+  assert.equal(parentStoppedFromSession({ getSessionId: () => "", getEntries: () => [] }), true);
+  assert.equal(parentStoppedFromSession({ getSessionId: () => "parent", getEntries: () => { throw new Error("unavailable"); } }), true);
 });

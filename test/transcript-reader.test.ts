@@ -3,7 +3,8 @@ import fs from "node:fs";
 import fsPromises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-import { ChildTranscriptReader, findSessionFile, newestSessionFile } from "../runtime/transcript-reader.ts";
+import { ChildTranscriptReader, findSessionFile, newestSessionFile, readTranscriptTail, TRANSCRIPT_TAIL_BYTES } from "../runtime/transcript-reader.ts";
+import { transcriptToolInFlightMs } from "../runtime/pane-runner.ts";
 import { tempDir, test } from "./temp-dir.ts";
 
 const sessionId = "12345678-1234-1234-1234-123456789abc";
@@ -14,6 +15,38 @@ const write = (dir: string, name: string, content = header()) => {
   fs.writeFileSync(path, content);
   return path;
 };
+
+test("stall fallback reads at most 64 KiB of a giant transcript and still detects its final tool call", (t) => {
+  const dir = tempDir("pi-sigma-stall-tail-");
+  const path = write(dir, "giant.jsonl");
+  fs.truncateSync(path, 256 * 1024 * 1024);
+  const startedAt = "2026-10-17T12:00:00.000Z";
+  fs.appendFileSync(path, "\n" + JSON.stringify({ type: "message", timestamp: startedAt,
+    message: { role: "assistant", content: [{ type: "toolCall", name: "run" }] } }) + "\n");
+  const original = fs.readSync;
+  let bytes = 0;
+  t.mock.method(fs, "readSync", ((...args: any[]) => {
+    const count = (original as any)(...args); bytes += count; return count;
+  }) as typeof fs.readSync);
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  assert.equal(transcriptToolInFlightMs(path), Date.parse(startedAt));
+  assert.ok(bytes > 0 && bytes <= TRANSCRIPT_TAIL_BYTES, `read ${bytes} bytes`);
+  fs.appendFileSync(path, JSON.stringify({ type: "message", message: { role: "toolResult", content: [] } }) + "\n");
+  assert.equal(transcriptToolInFlightMs(path), undefined);
+});
+
+test("bounded tails discard truncated records and preserve UTF-8 without manufacturing tool evidence", () => {
+  const dir = tempDir("pi-sigma-stall-tail-");
+  const path = write(dir, "large.jsonl", header() + message("中文🙂".repeat(20_000)) + message("tail 中文🙂"));
+  assert.equal(readTranscriptTail(path).length, 1);
+  assert.equal(readTranscriptTail(path)[0].message.content, "tail 中文🙂");
+  assert.equal(transcriptToolInFlightMs(path), undefined);
+  fs.writeFileSync(path, "x".repeat(TRANSCRIPT_TAIL_BYTES * 2));
+  assert.deepEqual(readTranscriptTail(path), []);
+  fs.writeFileSync(path, "null\n[]\n{bad\n" + message("complete") + '{"type":');
+  assert.equal(readTranscriptTail(path).length, 1);
+});
 
 test("session discovery reads bounded headers even for giant unrelated files", (t) => {
   const dir = tempDir("pi-sigma-transcript-");

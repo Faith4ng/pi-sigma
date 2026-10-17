@@ -1,4 +1,4 @@
-import { closeSync, openSync, readSync, readdirSync, statSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readSync, readdirSync, statSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { resolve } from "node:path";
 
@@ -11,6 +11,38 @@ export interface TranscriptEntry {
 }
 
 const CHUNK_BYTES = 64 * 1024;
+export const TRANSCRIPT_TAIL_BYTES = CHUNK_BYTES;
+
+/** Best-effort metadata fallback: never synchronously parse an entire session. */
+export function readTranscriptTail(path: string): TranscriptEntry[] {
+  const fd = openSync(path, "r");
+  try {
+    const size = fstatSync(fd).size;
+    const start = Math.max(0, size - TRANSCRIPT_TAIL_BYTES);
+    const bytes = Buffer.allocUnsafe(Math.min(size, TRANSCRIPT_TAIL_BYTES));
+    let count = 0;
+    while (count < bytes.length) {
+      const n = readSync(fd, bytes, count, bytes.length - count, start + count);
+      if (!n) break;
+      count += n;
+    }
+    let tail = bytes.subarray(0, count);
+    if (start > 0) {
+      const boundary = tail.indexOf(10);
+      if (boundary < 0) return [];
+      tail = tail.subarray(boundary + 1); // Discard the possibly truncated first record.
+    }
+    const entries: TranscriptEntry[] = [];
+    for (const line of tail.toString("utf8").split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const value = JSON.parse(line);
+        if (value && typeof value === "object" && !Array.isArray(value)) entries.push(value);
+      } catch { /* An incomplete last record is normal while streaming. */ }
+    }
+    return entries;
+  } finally { closeSync(fd); }
+}
 
 /** Read at most one bounded chunk, never the body of a historical transcript. */
 function headerMatches(path: string, sessionId: string): boolean {

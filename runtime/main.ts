@@ -28,7 +28,7 @@ import {
   renderCard,
 } from "./report-card.ts";
 import { reportSuppressed } from "./timer-guard.ts";
-import { ParentPushPolicy } from "./parent-push-policy.ts";
+import { ParentPushPolicy, PARENT_STOP_CUSTOM_TYPE, parentStoppedFromSession } from "./parent-push-policy.ts";
 import { hostState } from "./host-runtime.ts";
 import {
   automaticReadRoots,
@@ -367,6 +367,12 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
   let activeSessionFile: string | undefined;
   let activePi: ExtensionAPI | undefined = pi;
   const pushPolicy = hostState(`push-policy:${import.meta.dirname}`, () => new ParentPushPolicy());
+  const persistParentStop = (ctx: ExtensionContext, stopped: boolean): void => {
+    try {
+      const ownerSessionId = ctx.sessionManager.getSessionId();
+      if (ownerSessionId) activePi?.appendEntry(PARENT_STOP_CUSTOM_TYPE, { version: 1, ownerSessionId, stopped });
+    } catch (error) { reportSuppressed("parent stop-state persistence", error); }
+  };
 
   type PiMessagePayload = Parameters<ExtensionAPI["sendMessage"]>;
 
@@ -435,6 +441,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
     if (!parent) return undefined;
     const key = resolve(parent);
     const existing = runtimes.get(key);
+    if (!existing && parentStoppedFromSession(ctx.sessionManager)) pushPolicy.stopParent(key);
     // H5: one notifier per runtime (per parent session), so a session's waits
     // can never borrow another session's budget and finishing one session's wait
     // releases only its own ledger. Built *before* the manager: the manager's
@@ -1170,17 +1177,21 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
   // wakeups. Clearing this on agent_start would let a push clear its own stop.
   pi.on("before_agent_start", (event, ctx) => {
     const parent = ctx.sessionManager.getSessionFile();
-    if (parent && event.messageType === "user") pushPolicy.startUserTurn(resolve(parent));
+    if (parent && event.messageType === "user") {
+      if (pushPolicy.startUserTurn(resolve(parent))) persistParentStop(ctx, false);
+    }
   });
   pi.on("message_end", (event, ctx) => {
     const parent = ctx.sessionManager.getSessionFile();
     if (parent && event.message.role === "assistant" && event.message.stopReason === "aborted") {
-      pushPolicy.stopParent(resolve(parent));
+      if (pushPolicy.stopParent(resolve(parent))) persistParentStop(ctx, true);
     }
   });
   pi.on("agent_settled", (event, ctx) => {
     const parent = ctx.sessionManager.getSessionFile();
-    if (parent && event.aborted) pushPolicy.stopParent(resolve(parent));
+    if (parent && event.aborted) {
+      if (pushPolicy.stopParent(resolve(parent))) persistParentStop(ctx, true);
+    }
   });
 
   pi.on("session_shutdown", (event) => {

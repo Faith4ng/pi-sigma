@@ -120,6 +120,14 @@ npm test                    # typecheck + 全部单测，不调模型
 
 首次升级到本版本时，先结束旧版本仍运行的父/子任务再重启 Pi，让进程内注册表生效。此后 reload 可保留运行中的监督器；修改监督器类本身的代码仍建议在任务结束后重启，避免旧实例继续使用旧方法。
 
+后续加固：stall 的工具兜底最多同步读取 transcript 尾部 64 KiB，超大/不完整尾记录不能作为隐藏 stall 的证据；正常监督仍用异步增量 reader。
+监督循环的 pane 存活检查、页脚读取及启动确认改走可取消的异步 Herdr CLI，不再在这些高频路径等待同步 CLI。
+socket 共享连接中的一次拨号、逐字节保留 UTF-8 状态，重连丢弃旧帧碎片；旧连接的晚到 close/data 不能影响新连接的请求，订阅按事件与 pane 完整恢复。
+
+父回合的 stop 决定还写入本会话的 `pi-sigma-parent-stop` entry（带 session owner），冷启动在挂报告推送前恢复；旧会话的原生 assistant abort 也作为保守兜底。
+只有新的 user 回合清除 stop，后台报告不会清除。记录写入失败会诊断，但内存里的停止决定仍生效。
+新报告从 transcript 提取、task/attempt artifact 写入到恢复读取均保留首尾空白，不再补换行或 trim；旧 artifact 保留现有字节，不改写历史。
+
 ### 三种角色，工具边界写在档案里
 
 角色档案在 [`runtime/agents/`](./runtime/agents/)（`explorer.md` / `librarian.md` / `fixer.md`），
