@@ -109,8 +109,9 @@
 1. V4b：通过私有 Unix relay 仅切断本次客户端，确认真实 Herdr 自动重连并恢复订阅，收到精确测试 tab 的关闭事件，独立权威快照仍可读取。未重启用户服务；断线期间的状态仍由生产轮询兜底，不宣称无损事件重放。
 2. V11：真实 Pi TUI / 生产 pane runner 的 188,422 字节中文、emoji、首尾空白报告，与完整可解析 JSONL 及返回报告 SHA-256 一致；同文件续跑只新增一条 user 消息。这是明确大小的样本，不是任意长度或渲染帧率保证。
 3. V12：真实 `confirm/select/input/editor/custom` 全部观察到 child-owned 等待标签、SDK start/end 配对及 Escape 取消；测试组件无真实权限或模型调用。上游 `custom()` 不带 title，因此仍归 `sigma:prompt`。
-4. 可复跑：`node scripts/probe-local-acceptance.ts`，私有配置 + 仅 loopback 的确定性 provider，不读写用户认证/设置，不调用付费模型，不注入生产扩展白名单。最新成功证据位于 `/tmp/pi-sigma/local-acceptance-olt1C0/result.json`（11 项通过，含下方角色 TUI 生命周期）；只回收本次创建的精确 tab/workspace。
+4. 可复跑：`node scripts/probe-local-acceptance.ts`，私有配置 + 仅 loopback 的确定性 provider，不读写用户认证/设置，不调用付费模型，不注入生产扩展白名单。最新成功证据位于 `/tmp/pi-sigma/local-acceptance-mCc6xh/result.json`（13 项通过，含下方角色 TUI 生命周期与真实流式取消）；只回收本次创建的精确 tab/workspace。
 5. 真机发现 Herdr 把已订阅连接切为事件专用流，再发 RPC 或订阅会直接断开。订阅现在串行合并，并在新连接发送完整 union，重连只订阅一次；误用 RPC 在本地明确拒绝，不破坏活动流。真实客户端两次订阅均确认；socket/协议/验收保护共 49 项回归及 typecheck 通过。
+6. 真实生产 TaskManager + pane runner + Pi 流式进程取消验收通过：取消前登记 terminal waiter，确认实际 attempt 收尾为 cancelled，等待额外重试窗口后仍仅一个 attempt、没有第二次 provider 请求。fixture scratch 只有在已知 writer 收尾后才删除；父会话 abort 的显示/唤醒策略仍由既有隔离集成回归证明，不把这里的显式 cancel 冒充 native 父 ESC 全链路。
 
 ### 2.3 已知边界（不是待修，但也别当成"已加固"）
 1. **fixer 的 `run` = 本用户的全部权限**：`node <自造脚本>` 以完整 OS 用户权限运行，删写根外的路径、读 `auth.json`/`.ssh` 都不受 read/write roots 约束（`npm`/`git`/`herdr` 走 argv 白名单，其中 `npm` 已注入 `--ignore-scripts` 关掉 `pre*`/`post*` 生命周期钩子——hook 串由 shell 解释，这是 2026-09 收紧的一处）。

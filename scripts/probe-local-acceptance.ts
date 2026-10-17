@@ -15,6 +15,9 @@ import { Herdr, HerdrSocket, herdrCliAsync, isHerdrNotFoundError } from "../runt
 import { runPaneChild, paneRunCommand, herdrStateIntegration, shellQuote, closeRetainedChildTabsForSessionShutdown } from "../runtime/pane-runner.ts";
 import { ProbeTabs } from "./probe-tabs.ts";
 import type { ChildRunOptions } from "../runtime/types.ts";
+import { TaskManager } from "../runtime/task-manager.ts";
+import { StateStore } from "../runtime/storage.ts";
+import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 async function until(check: () => boolean | Promise<boolean>, ms = 30_000): Promise<void> {
@@ -52,6 +55,13 @@ export async function main(): Promise<void> {
         choices: [{ index: 0, delta, finish_reason }],
       })}\n\n`);
       send({ role: "assistant" });
+      if (requests.at(-1)?.includes("SIGMA_ABORT_FIXTURE")) {
+        send({ content: "Fixture generation is running; this is not a final report.\n" });
+        const deadline = Date.now() + 30_000;
+        while (!res.destroyed && Date.now() < deadline) { await sleep(100); send({ content: "." }); }
+        if (!res.destroyed) { send({}, "stop"); res.end("data: [DONE]\n\n"); }
+        return;
+      }
       const output = requests.length === 1 ? expected : "\tcontinued report\n\n";
       // Code point boundaries keep the fixture itself from corrupting emoji.
       const points = Array.from(output);
@@ -110,7 +120,10 @@ export async function main(): Promise<void> {
     const eventTab = await herdr.createChildTabAsync({ label: "sigma reconnect fixture", cwd: root });
     tabs.record(eventTab.tab.tab_id, eventTab.pane.pane_id);
     client.watch(eventTab.pane.pane_id, eventTab.tab.tab_id);
+    await client.subscribe([{ type: "pane.exited" }]);
     await client.subscribe([{ type: "tab.closed" }]);
+    await assert.rejects(client.request("session.snapshot"), (error: any) => error.code === "event_stream_only");
+    pass("real subscription updates use a fresh stream; accidental RPC cannot break the subscription");
     const recovered = once(client, "reconnected");
     for (const socket of connections) socket.destroy();
     let recoveryDeadline: NodeJS.Timeout | undefined;
@@ -241,6 +254,36 @@ export async function main(): Promise<void> {
     assert.notEqual(forked.sessionId, original.sessionId); assert.deepEqual(forked.roles, {});
     assert.equal(requests.length, 3, "only the explicit local fixture bootstrap may call a model");
     pass("real new/fork sessions do not inherit temporary roles; restoring the original session does");
+
+    // Production TaskManager + production runner + real streaming Pi process.
+    // A cancelled attempt must not silently turn into a new sibling/provider call.
+    const managerParent = join(root, "manager-parent.jsonl"); writeFileSync(managerParent, "{}\n");
+    const manager = new TaskManager({ parentSessionPath: managerParent, parentCwd: root, sessionDir: sessions,
+      store: new StateStore(join(root, "manager-state")), runChild: runPaneChild });
+    let cancelledTaskId: string | undefined;
+    try {
+      const spawned = manager.spawn({ role: "explorer", task: "SIGMA_ABORT_FIXTURE: keep streaming until this local acceptance run cancels you. Do not use tools.",
+        workspaceRoot: root, model, timeoutSeconds: 60 }, { allowedReadRoots: [root], allowedWriteRoots: [] });
+      cancelledTaskId = spawned.task.taskId;
+      await until(() => requests.length === 4);
+      const terminal = manager.awaitTerminal(cancelledTaskId, AbortSignal.timeout(20_000));
+      assert.equal(await manager.cancel(cancelledTaskId, "local acceptance cancellation"), true);
+      const cancelled = await terminal;
+      assert.equal(cancelled?.task.status, "cancelled");
+      assert.equal(cancelled?.task.attempts.length, 1);
+      assert.equal(cancelled?.task.attempts[0]?.status, "cancelled", "wait for actual runner teardown, not just the cancel marker");
+      await sleep(2000);
+      assert.equal(requests.length, 4, "cancel must not issue a second provider call");
+      assert.equal(manager.get(cancelledTaskId)?.attempts.length, 1, "cancel must not restart the child");
+      pass("real streaming child cancellation settles once without a sibling attempt or provider restart");
+    } finally {
+      await manager.cancelAll("local acceptance cleanup");
+      manager.releaseOwnership();
+      if (cancelledTaskId) {
+        const scratch = manager.get(cancelledTaskId)?.scratchRoot;
+        if (scratch && manager.get(cancelledTaskId)?.attempts.every((attempt) => attempt.finishedAt)) removeTaskScratchRoot(scratch);
+      }
+    }
     writeFileSync(join(root, "result.json"), JSON.stringify({ checks, bytes: Buffer.byteLength(expected), sha256: hash(expected), requests: requests.length }, null, 2));
   } catch (error) {
     console.error("ACCEPTANCE FAILED", error);

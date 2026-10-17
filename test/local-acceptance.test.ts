@@ -39,3 +39,12 @@ test("parent acceptance uses the production role command and replacement-session
   assert.match(source, /forked\.roles, \{\}/);
   assert.match(source, /global config/);
 });
+
+test("real cancellation acceptance waits for teardown and guards against sibling and provider restarts", () => {
+  assert.match(source, /new TaskManager\(/);
+  assert.match(source, /const terminal = manager\.awaitTerminal/);
+  assert.ok(source.indexOf("const terminal = manager.awaitTerminal") < source.indexOf("await manager.cancel(cancelledTaskId"));
+  assert.match(source, /attempts\[0\]\?\.status, "cancelled"/);
+  assert.match(source, /requests\.length, 4/);
+  assert.match(source, /attempts\.every\(\(attempt\) => attempt\.finishedAt\)/);
+});
