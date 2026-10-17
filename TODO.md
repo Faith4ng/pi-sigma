@@ -147,7 +147,7 @@
 - 历史归因边界：这次 focus continuation 回归来自上游 `898f733f9`（2026-09-29），**不能用它解释更早的 2026-09-13 三次消失**。Herdr 关闭链路中未发现通用的约五分钟活 pane 回收器；agent 启动期限仅更新托管元数据，不能等同于 pane 自动关闭。现有回归证明当前输入缺陷已修，不补造历史关闭原因。
 - **2026-10-18 已授权安装**：用户明确同意切换后，以 `just build` 编译正式 release 优化版（3m43s），原子替换 `/home/oyxl/.local/bin/herdr`；未安装 debug 版、改配置或重启后台。旧版备份 `/home/oyxl/.local/share/herdr/local-backups/focus-20261018-b3ta27/herdr`，SHA-256 `14d9e8bc8b4a9e0118d77c32266f76d461f09b40342eb23752960bd89f59929d`；安装版 SHA-256 `1e7bec0e22d147ff337c1afd17f283b82204a57c8f0aebc7b1cc8a4181bb05b7`，与 release 产物一致。版本号仍为 0.9.5，此为本地补丁，不冒充上游发布。
 - 安装验收：备份旧版在独立 server/client PTY 中重现多发 `Esc [ I`（expected `[113,122]`，actual `[113,27,91,73,122]`）；release 产物及**实际安装客户端 + 备份旧版后台**均通过四项检查：split focus 不漏 Esc、真人 Esc 有效、精确关闭仅影响指定 pane、detach 不结束后台或剩余 pane。可复跑本机 `.local/verify-installed-focus.py <客户端路径> [--server-binary <后台路径>]`，新/旧混用证据目录 `/tmp/hfi-x5b_46bq`；只操作独立 socket 和测试自建表面，测试进程均已退出。安装后真实 `herdr status` 协议 22 / endpoint generation 1 兼容，原后台 PID 1064 与原客户端 PID 1063 未变，后台 executable hash 仍为备份旧版。
-- **仍待用户重新连接界面**：已运行的客户端不会因文件替换自动换代码；通常在 Herdr 按 `Ctrl+B`，松开后按 `q`（detach，不是关 pane），回到 Ubuntu shell 后运行 `herdr` 即使用新客户端并保留原后台与任务。收尾复核时旧客户端 PID 1063 已自行退出（未由本次工具终止），后台 PID 1064 及旧 executable hash 未变，因此当前只需重新运行 `herdr`。此 detach 保活流程已在上述隔离混用测试中验证，但尚未代替用户操作真实终端，不把“安装完成”当作用户当前窗口已生效；历史三次关闭也仍未唯一归因。
+- **修复版已在真实客户端生效**：安装后旧客户端 PID 1063 退出，后续只读复核发现新的交互客户端 PID 174076（`pts/2`）；`/proc/174076/exe` 的 SHA-256 与上述安装版完全一致，确认不是仅替换磁盘文件。原后台 PID 1064 及旧 executable hash 未变，无需重启后台即可应用客户端输入修复。尚待用户反馈 Working/输出时打字与滚轮的实际体验，不把进程 hash 或隔离回归当作主观流畅度证明；历史三次关闭也仍未唯一归因。以后换客户端可用 `Ctrl+B` 松开后按 `q` detach，再运行 `herdr`，不是关闭 pane。
 
 ## 3. 未做的 Feature
 
