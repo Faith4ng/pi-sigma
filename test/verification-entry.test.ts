@@ -8,6 +8,12 @@ import { tempDir, test } from "./temp-dir.ts";
 const exec = promisify(execFile);
 const sourceScripts = join(import.meta.dirname, "../scripts");
 
+test("verification has no npm test alias or package install lifecycle hook", () => {
+  const { scripts } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  assert.equal(Object.hasOwn(scripts, "test"), false, "use bash scripts/test.sh directly");
+  assert.equal(Object.hasOwn(scripts, "install"), false, "package registration must remain explicit");
+});
+
 async function run(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv) {
   try {
     return { status: 0, ...await exec(command, args, { cwd, env, timeout: 15_000 }) };

@@ -19,8 +19,9 @@ bash scripts/check-install.sh   # 校验登记生效且无旧部署残留
 bash scripts/test.sh            # 角色漂移检查 + typecheck + 全部单测
 ```
 
-`package.json` 里保留了同名 npm scripts（`npm test`、`npm run typecheck` 等），它们只是**别名**，
-内部调用的就是上面这些 shell/node 入口；验证本身不经过 npm，也不触发它的 `pre*`/`post*` 钩子。
+`package.json` 里**没有 `test` 脚本**：`npm test` 会直接报 Missing script，唯一的测试入口是
+`bash scripts/test.sh`。其余 npm scripts（`typecheck`、`generate:roles`、`probe:*` 等）只是转发到同名
+shell/node 入口；验证本身不经过 npm，也不触发它的 `pre*`/`post*` 钩子。
 
 然后在当前 pi 会话里执行 `/reload`（改 `runtime/` 任何文件都只需 `/reload`，入口也在其中）。
 新增工具同时修改代码白名单与角色档案后，必须先 reload 再派发；旧父进程会把档案里的新工具名拒为 unknown tool。

@@ -2,7 +2,7 @@
 
 唯一活文档（已删除的设计/审计原文取法见 §6）。**当前待办、历史未查实、已知风险、暂缓功能和已完成证据分开记录；修好一条就移出待办，不删除证据，也不把未知原因写成已结案。**
 
-代码现实优先；测试数字、进程 PID、安装 hash 均是注明日期的验收快照，不能冒充当前状态。本文 2026-10-18 仅做文档整理，未重新执行运行时或全量验收。
+代码现实优先；测试数字、进程 PID、安装 hash 均是注明日期的验收快照，不能冒充当前状态。2026-10-18 的文档重排本身未重新执行运行时或全量验收；后续代码改动及其验证单独记录在 §7，不继承旧批次的通过结论。
 
 导航：§2 当前待办与验收缺口 · §8 历史原因未查实 · §9 已知风险与取舍 · §3 暂缓功能 · §7 已完成与验证证据。
 
@@ -214,7 +214,7 @@ git show $D^:doc/pi-agent-constraints-hardening-report.md  # 硬约束固化报�
 
 ## 7. 已完成与验证证据
 
-这里归档已完成的修复和验收，不属于当前待办。最近一次代码验证为 `2237567` 批次：934/934、0 fail / 0 skip，新增临时目录与共享 claim 残留均 0；详见 §7.1h。以下更早的数字、类型链接、进程和环境描述只代表各批次当时的状态，不能混用为最新结论。
+这里归档已完成的修复和验收，不属于当前待办。最近一次为移除 `npm test` 别名的独立批次：935/935、0 fail / 0 skip，新增临时目录与共享 claim 残留均 0，见 §7.1i。`2237567` 的 934/934 与零泄漏结果只适用于之前的批次，见 §7.1h。以下数字、类型链接、进程和环境描述只代表各批次当时的状态，不能跨批次混用。
 
 ### 7.1 历史修复批次（2026-10-17 至 10-18）
 
@@ -277,12 +277,20 @@ git show $D^:doc/pi-agent-constraints-hardening-report.md  # 硬约束固化报�
 - 共同清理器在清单失败时仍回收已知 id；失败不冒充成功。环境保真探针只导出三个测试变量，不再把整份环境（可能含凭据）写到 `/tmp`。每次 pane 探针使用独立 session 根。
 - 3 项隔离回归与 typecheck 通过，覆盖相同标签的外部 claim / unclaimed tab、清单失败和探针入口约束。此缺陷是历史 pane 消失的可行机制，但没有当时逐条关闭日志，不能断言是 §8.2 三次事故的唯一根因。
 
-#### 7.1h 2026-10-18 验证入口脱离 npm
+#### 7.1h 2026-10-18 验证入口脱离 npm（`2237567`，保留 npm test 别名）
 
-- `bash scripts/test.sh` 依次执行只读角色漂移检查、类型检查、单测；支持定向参数透传。npm scripts 只保留别名，安装登记改为显式 `pi install .` / `npm run register`，不再占用 install 生命周期钩子。依赖安装仍使用 npm，运行期依赖 `undici` 没有移除。
+- `bash scripts/test.sh` 依次执行只读角色漂移检查、类型检查、单测；支持定向参数透传。该批次保留 `npm test` 等 npm scripts 作为别名；后来删除 `test` 脚本的改动不属于此提交，见 §7.1i。安装登记改为显式 `pi install .` / `npm run register`，不再占用 install 生命周期钩子。依赖安装仍使用 npm，运行期依赖 `undici` 没有移除。
 - 修复零泄漏验证从子目录启动时找不到 `scripts/test.sh`；类型链接使用 `cd` + `pwd -P` 解析，不再依赖 `readlink -f`。managed 版本不符、指针缺失或损坏均明确失败，不能静默跳过。CLI 与角色测试共用 `checkRoleFallbacks()`，保留确定性检查；新增 `__pycache__/` 忽略规则。
 - 新增 10 项回归，覆盖子目录调用和失败码、缺少 `readlink -f`、版本指针异常、编译器异常退出、只读漂移检查、入口顺序及参数透传；修复前复现 6 项失败，修复后定向 33/33 通过。缺少 `readlink -f` 用隔离 shim 模拟，未声称在 macOS 真机验证。
 - 从 `test/` 执行 `node ../scripts/verify-test-temp-clean.ts`：934/934 通过，失败/跳过均 0，单测耗时 159.3s，新增临时目录和共享 claim 残留均 0；角色漂移、typecheck、安装登记检查通过。未删除已有临时目录，未操作用户现有 pane 或重启服务。
+
+#### 7.1i 2026-10-18 移除 npm test 别名（后续独立批次）
+
+- 检查并纳入原有四项修改：`package.json` 移除 `test` 脚本，README 和生成器注释同步入口说明；TODO 恢复 §7.1h 的历史事实，在本节记录新改动，避免沿用旧批次验证结果。其余 npm scripts、依赖安装及运行期 `undici` 不变。
+- 补充配置回归，确保不重新引入 `test` 别名或 `install` 生命周期钩子；既有入口回归继续检查不调用 npm、参数透传、执行顺序和漂移失败短路。测试本身不新增 npm 依赖。
+- 本批定向验证 31/31 通过；另行负向核对 `npm --ignore-scripts --loglevel=error --logs-max=0 test`，退出 1 且报告 `Missing script: "test"`。这是入口行为核对，不向正式测试链路引入 npm 依赖。
+- 从 `/tmp` 执行 `node /home/oyxl/Projects/pi-sigma/scripts/verify-test-temp-clean.ts`：完整执行角色漂移检查、typecheck 和 935/935 单测，0 fail / 0 skip，单测耗时 132.5s；测试临时目录前后均为 686，新增泄漏 0，共享 claim 新增残留 0。安装登记与 `git diff --check` 通过。此前 §7.1h 的 934/934 原样保留，不作为本批通过的证据。
+- 本批没有重跑真实 Herdr/TUI 或 Windows 验收，也未修改用户设置、重启服务或删除已有临时目录；§2 的验收缺口、§8 的历史归因及 §9 的风险边界不因本次回归通过而关闭。
 
 ### 7.2 真实环境验收证据与边界（2026-10-17 至 10-18）
 
@@ -295,7 +303,7 @@ git show $D^:doc/pi-agent-constraints-hardening-report.md  # 硬约束固化报�
 7. `/live` 内嵌转录视图仍曾每 500ms 同步全读 JSONL，且渲染时重复扫描目录。现为异步有界显示读取（尾部 2 MiB / 最多 4000 渲染行，超限明确提示）、已知路径/未变文件缓存、单次在飞与最新选择合并；切换/重试/关闭不接受旧读取结果。JSON 标量不再使视图抛错；权威监督、原始 transcript 与报告 artifact 不改写。新增 8 项读取/竞态回归，连同 live 选择/等待测试共 21/21 通过，typecheck 通过。真实 Pi TUI 使用 3 MiB JSONL 验证尾部/限长提示、prompt 切换与关闭；这条夹具的 manager record 是明确模拟的 terminal 展示记录，不冒充真实任务生命周期。
 8. 完整生产父扩展的原生中断验收发现：Pi 的 `stopReason: aborted` 会保留非空部分正文，旧 runner 会误收为 completed；投递期间快速中断还可能落进过晚建立的扫描基线。现拒绝 aborted/error 正文作为完成报告，扫描从投递前基线开始；中断 epoch 定位到实际记录，不再吞掉同一读取批次内后续的 user/最终答复。原始部分正文仍保留在 transcript，不改写历史 artifact。6 项新增回归、监督/报告/self_report 共 119/119 与 3 项探针保护通过，typecheck 通过。
 9. `node scripts/probe-native-abort.ts` 通过完整父 main + 实际 subagent 工具 + 真实父/子 Pi 流式进程验收：原生父 ESC 持久化停止状态；子原生 ESC 后保持暂停，父 reload 保留停止策略和一个 attempt；由属主关闭已中断子 pane 后只取消/交付一次，无父新回合或 sibling 重启。3 项成功证据位于 `/tmp/pi-sigma/native-abort-4Hk5GR/result.json`。每次使用独立 claim 命名空间、仅 loopback provider、私有配置与精确创建身份；未重启服务、未操作用户现有 pane。
-10. explorer/librarian/fixer 真实调用 `self_report` 后分别交回原始 JSON/整数/自由格式正文；TaskManager 与 attempt artifact 原文一致，状态 completed 与自报 verification=not_run 明确分离。真实同文件续跑不调用 self_report 时不继承旧声明，第一 attempt artifact 保留；冷加载真实台账后 get/harvest 与最新声明一致。fixture 只在已知 writer 和所属表面关闭后删除自己的 scratch。完整 908 项曾全绿，但并行活探针新建的一个全局 claim 触发泄漏门禁；该探针随后已回收，现探针及其子进程均独立 claim 命名空间，不把并行活资源当成测试通过或 runtime 泄漏修复证据。此后已另行重跑严格零泄漏门禁，结果见 §7.4，最近一次见 §7.1h。
+10. explorer/librarian/fixer 真实调用 `self_report` 后分别交回原始 JSON/整数/自由格式正文；TaskManager 与 attempt artifact 原文一致，状态 completed 与自报 verification=not_run 明确分离。真实同文件续跑不调用 self_report 时不继承旧声明，第一 attempt artifact 保留；冷加载真实台账后 get/harvest 与最新声明一致。fixture 只在已知 writer 和所属表面关闭后删除自己的 scratch。完整 908 项曾全绿，但并行活探针新建的一个全局 claim 触发泄漏门禁；该探针随后已回收，现探针及其子进程均独立 claim 命名空间，不把并行活资源当成测试通过或 runtime 泄漏修复证据。此后已另行重跑严格零泄漏门禁，结果见 §7.4，最近一次见 §7.1i。
 11. 真实 fixer 使用受守卫的 `write` 写入授权 fixture 文件后收到 HTTP 429；生产 TaskManager 将 quota failure 推进到备用模型，新的 session sibling 保留文件原文、Task 与权限，收到“副作用/归属未知、不得自动回滚”的交接。只有两个 attempt、一次模型推进；Pi 的回合自动重试仅在私有 fixture 配置中关闭，未改生产策略。该项包含在上方 24 项实测；9 项验收工具保护与 typecheck 通过。
 12. 真实 explorer 的 `read` 拒绝 fixture `.env`，无 glob 目录 `grep` 返回窄查询诊断，按诊断提供安全文件 glob 后正常读回证据；三次工具响应均不泄露虚构秘密，原文件不变。fixture workspace 独立于 `/tmp/pi-sigma` 私有 scratch 命名空间，未放宽守卫或读取用户秘密。25 项真实验收、10 项验收工具保护及 typecheck 通过。
 13. 两个 stalled A/B npm alias 原用分号，首臂失败会被后臂成功掩盖；现用 `&&`，任一臂失败即保留非零退出。6 项纯 shell 回归验证首败短路、次败传播及双成功，兼容 npm 与直调 node 两种入口，不启动真实模型或 pane。
@@ -318,7 +326,7 @@ git show $D^:doc/pi-agent-constraints-hardening-report.md  # 硬约束固化报�
 
 ### 7.4 现有功能验收矩阵与历次门禁
 
-角色默认单源、`/pi-sigma` 角色 tab 与会话临时覆盖已实现并完成下列验收。这里保留 2026-10-17 至 10-18 的历次证据，不把旧批次数字当作最新结果；最近一次代码验证见 §7.1h。
+角色默认单源、`/pi-sigma` 角色 tab 与会话临时覆盖已实现并完成下列验收。这里保留 2026-10-17 至 10-18 的历次证据，不把旧批次数字当作最新结果；最近一次代码验证见 §7.1i。
 真实终端已覆盖生产角色面板各轴/范围/搜索/清除/遮盖提示与非角色标签，以及 Pi reload/new/resume/fork。完整生产父扩展另由 native-abort 夹具验收，不把只加载设置命令的角色夹具当作完整监督器证明。当时保留的并行测试入口改动已在 `2237567` 一并提交；不再作为未提交事项。
 
 2026-10-17 后续回归已覆盖 runner 报告首尾空白、task/attempt artifact 的原始字节及恢复后的 status/harvest；历史旧 artifact 不改写。

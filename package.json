@@ -13,7 +13,6 @@
   "scripts": {
     "generate:roles": "node scripts/generate-role-fallbacks.ts",
     "generate:roles:check": "node scripts/generate-role-fallbacks.ts --check",
-    "test": "bash scripts/test.sh",
     "probe:herdr": "node scripts/probe-herdr.ts",
     "probe:pane": "node scripts/probe-pane-runner.ts",
     "probe:stalled": "node scripts/probe-stalled.ts",

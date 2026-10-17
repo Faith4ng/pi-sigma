@@ -12,9 +12,9 @@
  *
  * `bash scripts/test.sh` runs this in `--check` mode first: a stale module fails
  * verification instead of being silently repaired, and the check reads the file
- * without writing it. `npm run generate:roles` / `npm test` remain optional npm
- * aliases for the same two shell entry points; the repository itself does not
- * need npm to generate, type-check or test.
+ * without writing it. `npm run generate:roles` remains an optional alias for the
+ * same Node entry point; the repository itself does not need npm to generate,
+ * type-check or test, and it deliberately declares no `test` script.
  *
  * No generation framework or YAML dependency: reuse the runtime parser and
  * emit plain TS literals.
