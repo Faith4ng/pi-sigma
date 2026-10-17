@@ -109,7 +109,7 @@ async function waitFor(
 }
 
 async function main(): Promise<void> {
-  const gate = paneBackendAvailable();
+  const gate = await paneBackendAvailable();
   check("pane backend gate", gate.available, gate.reason ?? "available");
   if (!gate.available) process.exit(1);
 

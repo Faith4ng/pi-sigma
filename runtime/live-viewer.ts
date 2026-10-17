@@ -583,7 +583,7 @@ export async function openLiveViewer(
   // that tab. When several children are alive the choice stays with the user —
   // the list below doubles as a tab switcher instead of guessing.
   const jumpToTab = async (target: TaskRecord): Promise<{ ok: boolean; label?: string; reason?: string }> => {
-    const focused = focusChildTab(target);
+    const focused = await focusChildTab(target);
     if (focused.ok) {
       ctx.ui.notify(
         `Focused ${focused.label}. It is a real pi session \u2014 type in it to steer, Esc to interrupt its turn. `

@@ -56,7 +56,7 @@ const toolCall = (name = "read") => ({ type: "toolCall", name, arguments: {} });
 const toolResult = (name = "read") => ({ type: "message", message: { role: "toolResult", toolName: name, content: [] } });
 const meta = () => ({ type: "model_change" });
 
-function withHermeticHerdr<T>(fn: () => T): T {
+async function withHermeticHerdr<T>(fn: () => T): Promise<T> {
   const socketPath = join(tempDir("pi-sigma-herdr-context-"), "herdr.sock");
   const previous = new Map(
     ["HERDR_ENV", "HERDR_SOCKET_PATH", "HERDR_WORKSPACE_ID"].map((name) => [name, process.env[name]]),
@@ -65,7 +65,7 @@ function withHermeticHerdr<T>(fn: () => T): T {
   process.env.HERDR_SOCKET_PATH = socketPath;
   delete process.env.HERDR_WORKSPACE_ID;
   try {
-    return fn();
+    return await fn();
   } finally {
     for (const [name, value] of previous) {
       if (value === undefined) delete process.env[name];
@@ -529,32 +529,37 @@ test("the herdr state reporter is probed across the plausible agent dirs", () =>
 });
 
 // Unknown ownership must not authorize a second writer.
-test("releaseTranscriptOwner fails closed when ownership cannot be verified", () => {
+test("releaseTranscriptOwner fails closed when ownership cannot be verified", async () => {
   const offline = { available: false } as never;
-  assert.throws(() => releaseTranscriptOwner(offline, "/tmp/sigma-unit-transcript.jsonl"), /ownership/);
+  await assert.rejects(() => releaseTranscriptOwner(offline, "/tmp/sigma-unit-transcript.jsonl"), /ownership/);
   const unreachable = {
     available: true,
-    listAgents: () => {
+    listAgentsAsync: () => {
       throw new Error("herdr is gone");
     },
   } as never;
-  assert.throws(() => releaseTranscriptOwner(unreachable, "/tmp/sigma-unit-transcript.jsonl"), /ownership/);
+  await assert.rejects(() => releaseTranscriptOwner(unreachable, "/tmp/sigma-unit-transcript.jsonl"), /ownership/);
   const online = { available: true } as never;
-  assert.deepEqual(releaseTranscriptOwner(online, ""), { closed: [] });
+  assert.deepEqual(await releaseTranscriptOwner(online, ""), { closed: [] });
 });
 
-test("focusChildTab degrades to a reason, never a throw", () => {
-  withHermeticHerdr(() => {
-    const missing = focusChildTab({
+test("focusChildTab degrades to a reason, never a throw", async (t) => {
+  await withHermeticHerdr(async () => {
+    const missing = await focusChildTab({
       role: "fixer",
       attempts: [{ sessionId: "00000000-0000-0000-0000-000000000000" }],
     } as never);
     assert.equal(missing.ok, false);
     assert.ok(missing.reason);
 
-    const unstarted = focusChildTab({ role: "explorer", attempts: [] } as never);
+    const unstarted = await focusChildTab({ role: "explorer", attempts: [] } as never);
     assert.equal(unstarted.ok, false);
     assert.match(unstarted.reason ?? "", /task id/);
+
+    t.mock.method(Herdr.prototype, "findTabByLabelAsync", async () => { throw new Error("fixture backend unavailable"); });
+    const unavailable = await focusChildTab({ role: "explorer", taskId: "fixture-task" } as never);
+    assert.equal(unavailable.ok, false);
+    assert.match(unavailable.reason ?? "", /fixture backend unavailable/);
   });
 });
 
@@ -601,7 +606,7 @@ test("/live on a finished board offers the picker, not a guess", async () => {
 // attempts — one task, one tab identity, aligned with every report. The
 // session id stays per-transcript and is no longer part of the tab identity
 // (this replaces the old per-attempt rule of D16).
-test("tab identity is per task: stable across attempts, distinct across tasks", () => {
+test("tab identity is per task: stable across attempts, distinct across tasks", async () => {
   const sid = "016c70c0-ce03-4adc-bbff-69756c5edec5";
   const taskOne = "d977bc19-dc25-454b-bd63-d530f911448a";
   const taskTwo = "9e01e26d-b7d6-4942-8d31-38cfe55308b8";
@@ -615,8 +620,8 @@ test("tab identity is per task: stable across attempts, distinct across tasks", 
   assert.notEqual(a1.agentName, b.agentName);
   assert.notEqual(a1.label, b.label);
   // focusChildTab resolves by taskId, so it follows the task, not the attempt.
-  withHermeticHerdr(() => {
-    const focus = focusChildTab({
+  await withHermeticHerdr(async () => {
+    const focus = await focusChildTab({
       role: "explorer",
       taskId: taskOne,
       attempts: [{ attemptId: attemptOne, sessionId: sid }, { attemptId: attemptTwo, sessionId: sid }],
@@ -632,17 +637,17 @@ function fakeHerdr(tabId: string) {
   const closed: string[] = [];
   const herdr: any = {
     available: true,
-    owned: { claimTab() {}, releaseTab() {} },
+    owned: { claimTab() {}, releaseTab() {}, claimPane() {}, release() {}, ownsPane() { return false; } },
     context: { workspaceId: "wA" },
-    snapshot: () => ({ panes: [{ pane_id: "wA:pF", tab_id: tabId }] }),
-    listTabs: () => [{ tab_id: tabId, workspace_id: "wA", label: "\u03c3 explorer·f00d" }],
+    snapshotAsync: () => ({ panes: [{ pane_id: "wA:pF", tab_id: tabId }] }),
+    listTabsAsync: () => [{ tab_id: tabId, workspace_id: "wA", label: "\u03c3 explorer·f00d" }],
     // The global view the claim prune is allowed to trust (same tab here;
     // tests that need a wider world override this).
-    listAllTabs: () => [{ tab_id: tabId, workspace_id: "wA" }],
+    listAllTabsAsync: () => [{ tab_id: tabId, workspace_id: "wA" }],
     // A dead child: the pane fell back to the shell, so the process test alone
     // would happily reclaim it.
-    processInfo: () => ({ pid: 4242, name: "bash" }),
-    closeTab: (id: string) => {
+    processInfoAsync: () => ({ pid: 4242, name: "bash" }),
+    closeTabAsync: (id: string) => {
       closed.push(id);
     },
   };
@@ -675,29 +680,29 @@ function isolateClaimStore(t: { after: (fn: () => void) => void }): string {
   return root;
 }
 
-test("a sweep leaves tabs that a live parent still retains", (t) => {
+test("a sweep leaves tabs that a live parent still retains", async (t) => {
   isolateClaimStore(t);
   const { herdr, closed } = fakeHerdr("wA:tLiveClaim");
   writeForeignClaim("wA:tLiveClaim", 1, new Date(Date.now() + 600_000).toISOString());
-  const result = sweepDeadChildTabs(herdr);
+  const result = await sweepDeadChildTabs(herdr);
   assert.deepEqual(closed, [], "no tab may be closed");
   assert.equal(result.closed.length, 0);
   assert.match(result.kept.join(" "), /retained by pid 1/);
 });
 
-test("an unclaimed sigma tab is left alone instead of guessed at", (t) => {
+test("an unclaimed sigma tab is left alone instead of guessed at", async (t) => {
   isolateClaimStore(t);
   const { herdr, closed } = fakeHerdr("wA:tNoClaim");
-  const result = sweepDeadChildTabs(herdr);
+  const result = await sweepDeadChildTabs(herdr);
   assert.equal(closed.length, 0);
   assert.match(result.kept.join(" "), /unclaimed/);
 });
 
-test("a tab whose owner died is reclaimed", (t) => {
+test("a tab whose owner died is reclaimed", async (t) => {
   isolateClaimStore(t);
   const { herdr, closed } = fakeHerdr("wA:tCorpse");
   writeForeignClaim("wA:tCorpse", 999_999, new Date(Date.now() + 600_000).toISOString());
-  const result = sweepDeadChildTabs(herdr);
+  const result = await sweepDeadChildTabs(herdr);
   assert.deepEqual(closed, ["wA:tCorpse"]);
   assert.equal(result.closed.length, 1);
 });
@@ -706,25 +711,25 @@ test("a tab whose owner died is reclaimed", (t) => {
 // "vanished" from the GLOBAL view: wY:tAlive still exists in herdr even though
 // the caller's workspace listing cannot see it — deleting its fence here is the
 // exact D20a disaster the workspace-scoped set once caused.
-test("a sweep never prunes a stale claim whose tab still exists in another workspace", (t) => {
+test("a sweep never prunes a stale claim whose tab still exists in another workspace", async (t) => {
   isolateClaimStore(t);
   const foreignTab = "wY:tAliveElsewhere";
   const { herdr } = fakeHerdr("wX:tLocal");
   herdr.context = { workspaceId: "wX" };
-  herdr.listTabs = () => [{ tab_id: "wX:tLocal", workspace_id: "wX", label: "\u03c3 explorer·f00d" }];
-  herdr.snapshot = () => ({ panes: [{ pane_id: "wX:pF", tab_id: "wX:tLocal" }] });
-  herdr.listAllTabs = () => [
+  herdr.listTabsAsync = () => [{ tab_id: "wX:tLocal", workspace_id: "wX", label: "\u03c3 explorer·f00d" }];
+  herdr.snapshotAsync = () => ({ panes: [{ pane_id: "wX:pF", tab_id: "wX:tLocal" }] });
+  herdr.listAllTabsAsync = () => [
     { tab_id: "wX:tLocal", workspace_id: "wX" },
     { tab_id: foreignTab, workspace_id: "wY" },
   ];
   // stale owner (pid certainly dead) → prune-eligible IF the tab looks gone;
   // the global listing says it is not, so the claim must survive.
   writeForeignClaim(foreignTab, 999_999, new Date(Date.now() + 600_000).toISOString());
-  sweepDeadChildTabs(herdr);
+  await sweepDeadChildTabs(herdr);
   assert.notEqual(readTabClaim(foreignTab), undefined, "another workspace's live tab keeps its fence");
 });
 
-test("a stale claim for a tab gone from every workspace is pruned by the sweep", (t) => {
+test("a stale claim for a tab gone from every workspace is pruned by the sweep", async (t) => {
   isolateClaimStore(t);
   const goneTab = "wX:tGoneEverywhere";
   // fakeHerdr's listAllTabs returns the one local tab: non-empty, so the
@@ -732,7 +737,7 @@ test("a stale claim for a tab gone from every workspace is pruned by the sweep",
   // pinned by the next test).
   const { herdr } = fakeHerdr("wX:tLocal");
   writeForeignClaim(goneTab, 999_999, new Date(Date.now() + 600_000).toISOString());
-  sweepDeadChildTabs(herdr);
+  await sweepDeadChildTabs(herdr);
   assert.equal(readTabClaim(goneTab), undefined, "the vanished-tab residue self-heals");
 });
 
@@ -741,26 +746,26 @@ test("a stale claim for a tab gone from every workspace is pruned by the sweep",
 // adopting workspaces, and a live session never truly has zero tabs. Pruning
 // on that blip would delete the close fence of tabs still on the user's screen
 // — exactly the accident the D20a header records.
-test("an empty global tab listing is unknown, not proven absence: the sweep prunes nothing", (t) => {
+test("an empty global tab listing is unknown, not proven absence: the sweep prunes nothing", async (t) => {
   isolateClaimStore(t);
   const { herdr } = fakeHerdr("wX:tLocal");
-  herdr.listAllTabs = () => [];
+  herdr.listAllTabsAsync = () => [];
   writeForeignClaim("wX:tStaleVictim", 999_999, new Date(Date.now() + 600_000).toISOString());
   writeForeignClaim("wX:tExpiredVictim", 1, new Date(Date.now() - 1).toISOString());
-  assert.doesNotThrow(() => sweepDeadChildTabs(herdr), "an empty listing is a completed sweep, not an error");
+  await assert.doesNotReject(() => sweepDeadChildTabs(herdr), "an empty listing is a completed sweep, not an error");
   assert.notEqual(readTabClaim("wX:tStaleVictim"), undefined, "stale claims survive an empty-listing round");
   assert.notEqual(readTabClaim("wX:tExpiredVictim"), undefined, "expired claims survive an empty-listing round");
 });
 
-test("a sweep skips the claim prune when the global listing fails", (t) => {
+test("a sweep skips the claim prune when the global listing fails", async (t) => {
   isolateClaimStore(t);
   const goneTab = "wX:tPruneBlind";
   const { herdr } = fakeHerdr("wX:tLocal");
-  herdr.listAllTabs = () => {
+  herdr.listAllTabsAsync = () => {
     throw new Error("tab list refused");
   };
   writeForeignClaim(goneTab, 999_999, new Date(Date.now() + 600_000).toISOString());
-  assert.doesNotThrow(() => sweepDeadChildTabs(herdr), "a failed global view must not fail the sweep");
+  await assert.doesNotReject(() => sweepDeadChildTabs(herdr), "a failed global view must not fail the sweep");
   assert.notEqual(readTabClaim(goneTab), undefined, "unknown existence is never proven absence");
 });
 
@@ -769,22 +774,23 @@ const runScheduledImmediately = (callback: () => void) => {
   return { unref() {} } as never;
 };
 
-test("registration queues a child-tab sweep and an unavailable herdr is a safe no-op", () => {
+test("registration queues a child-tab sweep and an unavailable herdr is a safe no-op", async () => {
   __test__.resetChildTabReaping();
   assert.doesNotThrow(() => {
     assert.equal(requestDeadChildTabSweep({
       schedule: runScheduledImmediately,
       herdrFactory: () => ({ available: false }) as never,
     }), true);
-    assert.equal(__test__.childTabsSwept(), true, "unavailable is a completed no-op, not a thrown sweep");
   });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(__test__.childTabsSwept(), true, "unavailable is a completed no-op, not a thrown sweep");
   const mainSource = readFileSync(join(import.meta.dirname, "..", "runtime", "main.ts"), "utf8");
   assert.match(mainSource, /initializeChildTabReaping\(\);/);
   assert.match(mainSource, /closeRetainedChildTabsForSessionShutdown\(event\.reason\);/);
   __test__.resetChildTabReaping();
 });
 
-test("a thrown registration sweep leaves the first-spawn fallback armed", (t) => {
+test("a thrown registration sweep leaves the first-spawn fallback armed", async (t) => {
   isolateClaimStore(t);
   __test__.resetChildTabReaping();
   let registrationAttempts = 0;
@@ -792,38 +798,40 @@ test("a thrown registration sweep leaves the first-spawn fallback armed", (t) =>
     schedule: runScheduledImmediately,
     herdrFactory: () => ({
       available: true,
-      snapshot: () => {
+      snapshotAsync: () => {
         registrationAttempts += 1;
         throw new Error("socket unavailable");
       },
     }) as never,
   });
+  await new Promise((resolve) => setImmediate(resolve));
   assert.equal(registrationAttempts, 1);
   assert.equal(__test__.childTabsSwept(), false);
 
   let spawnSweeps = 0;
   __test__.sweepChildTabsBeforeSpawn({
     available: true,
-    snapshot: () => ({ panes: [] }),
-    listTabs: () => {
+    snapshotAsync: () => ({ panes: [] }),
+    listTabsAsync: () => {
       spawnSweeps += 1;
       return [];
     },
   } as never);
+  await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(spawnSweeps, 1, "the first spawn retries after registration failed");
   assert.equal(__test__.childTabsSwept(), true);
   __test__.resetChildTabReaping();
 });
 
-test("opportunistic child-tab sweeps are throttled", (t) => {
+test("opportunistic child-tab sweeps are throttled", async (t) => {
   isolateClaimStore(t);
   __test__.resetChildTabReaping();
   let sweeps = 0;
   let now = 1_000;
   const herdr = {
     available: true,
-    snapshot: () => ({ panes: [] }),
-    listTabs: () => {
+    snapshotAsync: () => ({ panes: [] }),
+    listTabsAsync: () => {
       sweeps += 1;
       return [];
     },
@@ -836,22 +844,24 @@ test("opportunistic child-tab sweeps are throttled", (t) => {
   };
   assert.equal(requestDeadChildTabSweep(options), true);
   assert.equal(requestDeadChildTabSweep(options), false);
+  await new Promise((resolve) => setImmediate(resolve));
   assert.equal(sweeps, 1);
   now += CHILD_TAB_SWEEP_THROTTLE_MS;
   assert.equal(requestDeadChildTabSweep(options), true);
+  await new Promise((resolve) => setImmediate(resolve));
   assert.equal(sweeps, 2);
   __test__.resetChildTabReaping();
 });
 
-test("session_shutdown quit closes retained tabs, while reload and running children are untouched", () => {
+test("session_shutdown quit closes retained tabs, while reload and running children are untouched", async () => {
   __test__.resetChildTabReaping();
   const quit: string[] = [];
   const closed: string[] = [];
   const herdr = {
     available: true,
-    get: () => ({ agent_status: "idle" }),
+    getAsync: () => ({ agent_status: "idle" }),
     quit: (target: string) => quit.push(target),
-    closeTab: (tabId: string) => closed.push(tabId),
+    closeTabAsync: (tabId: string) => closed.push(tabId),
   } as never;
   __test__.retainFinishedChildTab(herdr, "finished-agent", "wA:tFinished", finishedPaneTtl());
   // This represents a claimed/running child: it has not passed teardown and is
@@ -859,25 +869,25 @@ test("session_shutdown quit closes retained tabs, while reload and running child
   const runningTab = "wA:tRunning";
   assert.equal(__test__.retainedChildTabCount(), 1);
 
-  closeRetainedChildTabsForSessionShutdown("reload");
+  await closeRetainedChildTabsForSessionShutdown("reload");
   assert.deepEqual(closed, [], "reload preserves the retention window");
   assert.equal(__test__.retainedChildTabCount(), 1);
 
-  closeRetainedChildTabsForSessionShutdown("quit");
+  await closeRetainedChildTabsForSessionShutdown("quit");
   assert.deepEqual(quit, [], "shutdown close must not type /quit into an idle child");
   assert.deepEqual(closed, ["wA:tFinished"]);
   assert.equal(closed.includes(runningTab), false);
   assert.equal(__test__.retainedChildTabCount(), 0);
-  closeRetainedChildTabsForSessionShutdown("quit");
+  await closeRetainedChildTabsForSessionShutdown("quit");
   assert.deepEqual(closed, ["wA:tFinished"], "the shutdown drain is idempotent");
 
   const offlineCalls: string[] = [];
   __test__.retainFinishedChildTab({
     available: false,
     quit: () => offlineCalls.push("quit"),
-    closeTab: () => offlineCalls.push("close"),
+    closeTabAsync: () => offlineCalls.push("close"),
   } as never, "offline-agent", "wA:tOffline", finishedPaneTtl());
-  closeRetainedChildTabsForSessionShutdown("quit");
+  await closeRetainedChildTabsForSessionShutdown("quit");
   assert.deepEqual(offlineCalls, [], "unavailable herdr is abandoned without blocking host shutdown");
 });
 
@@ -888,15 +898,15 @@ test("cleanup failures reach the task progress channel without escaping", async 
   const warnings: string[] = [];
   const broken = {
     available: true,
-    get: () => ({ agent_status: "idle" }),
+    getAsync: () => ({ agent_status: "idle" }),
     quit() {},
-    closeTab: () => {
+    closeTabAsync: () => {
       throw new Error("close RPC failed");
     },
   } as never;
 
   __test__.retainFinishedChildTab(broken, "finished-agent", "wA:tShutdownFail", finishedPaneTtl(), (message) => warnings.push(message));
-  assert.doesNotThrow(() => closeRetainedChildTabsForSessionShutdown("quit"));
+  await assert.doesNotReject(() => closeRetainedChildTabsForSessionShutdown("quit"));
   assert.match(warnings[0] ?? "", /host quit.*close RPC failed/);
 
   const closed = await __test__.closeLater(broken, "finished-agent", "wA:tTtlFail", 0, (message) => warnings.push(message));
@@ -1103,7 +1113,7 @@ test("H5: clearing the label takes the waiting state and the tab mark down toget
   // The ⏸ may never outlive the run either: teardown drops it before it renames.
   const teardown = runnerSlice("const teardown = ", "pollTimer = setTimeout(");
   assert.match(teardown, /markedWaiting = false;/);
-  assert.match(teardown, /renamePane\(paneId, toPaneLabel\(options\.role, taskId\.slice\(0, 4\), mark\)\)/);
+  assert.match(teardown, /renamePaneAsync\(paneId, toPaneLabel\(options\.role, taskId\.slice\(0, 4\), mark\), options\.signal\)/);
 });
 
 test("H5: sigma never drives herdr's blocked state machine", () => {

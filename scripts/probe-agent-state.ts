@@ -91,7 +91,7 @@ function statusOf(tab: any): string {
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-const gate = paneBackendAvailable();
+const gate = await paneBackendAvailable();
 if (!gate.available) {
   console.error(`FAIL: pane backend unavailable (${gate.reason})`);
   process.exit(1);

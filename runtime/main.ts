@@ -422,7 +422,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
    * notifier itself and never reaches the push main path.
    */
   const pushNotifier = new SuppressedPushNotifier((title, body, sound) => {
-    new Herdr(detectContext()).notify(title, body, sound);
+    void new Herdr(detectContext()).notifyAsync(title, body, sound);
   });
 
   /**
@@ -448,7 +448,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
     // constructor publishes the authoritative active-episode set through
     // `onBlockedEpisodesChanged` below, which must find a live notifier.
     const blockedNotifier = existing?.blockedNotifier ?? new BlockedWaitNotifier((title, body, sound) => {
-      new Herdr(detectContext()).notify(title, body, sound);
+      void new Herdr(detectContext()).notifyAsync(title, body, sound);
     });
     const store = existing?.store ?? new StateStore(ctx.cwd);
     const options: ConstructorParameters<typeof TaskManager>[0] = {
@@ -736,7 +736,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       // The pane backend (a real pi session in its own herdr tab) is the only
       // backend. Without a herdr environment dispatch is refused outright —
       // never a silent fallback to a headless runner.
-      const dispatchBlocker = subagentDispatchBlocker();
+      const dispatchBlocker = await subagentDispatchBlocker(signal);
       if (dispatchBlocker) {
         return {
           content: [{ type: "text", text: `Pi Sigma subagent dispatch rejected: ${dispatchBlocker}` }],
@@ -1194,13 +1194,11 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
     }
   });
 
-  pi.on("session_shutdown", (event) => {
+  pi.on("session_shutdown", async (event) => {
     // Pi's own SIGTERM handler awaits this event before draining input and
     // restoring the terminal. Never install a competing process signal handler;
     // only a real quit drains retained tabs. Reload/new/resume/fork leave their
     // live retention timers and revisit surfaces intact.
-    closeRetainedChildTabsForSessionShutdown(event.reason);
-
     // A session switch emits session_shutdown before the replacement session
     // starts. Keep the process-wide private hook installed across that
     // boundary; otherwise /resume silently falls back to native behavior
@@ -1219,6 +1217,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       // re-arms supervision without replacing its controllers or queue.
       for (const entry of runtimes.values()) entry.manager.disposeWatch();
       if (event.reason === "quit") {
+        await closeRetainedChildTabsForSessionShutdown(event.reason);
         for (const entry of runtimes.values()) entry.manager.releaseOwnership();
         runtimes.clear();
       }

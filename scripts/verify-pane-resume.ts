@@ -27,7 +27,7 @@ mkdirSync(join(root, "state", "pi-sigma"), { recursive: true });
 const parentSessionPath = join(root, "parent.jsonl");
 writeFileSync(parentSessionPath, "{}\n", "utf8");
 
-const gate = paneBackendAvailable();
+const gate = await paneBackendAvailable();
 if (!gate.available) {
   console.error(`FAIL: no usable herdr environment (${gate.reason})`);
   process.exit(1);

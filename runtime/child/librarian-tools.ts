@@ -4,8 +4,9 @@ import { Text } from "@earendil-works/pi-tui";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { decodeHtml, toReadableText } from "./readable-text.ts";
+import { abortable, checkRunning } from "../run-lifecycle.ts";
+import { boundedResponse, cancelResponse, requestBudget, WebResponseError, type WebResponseLimits } from "./web-response.ts";
 
-const MAX_FETCH_BYTES = 2 * 1024 * 1024;
 const MAX_RETURN_CHARS = 300_000;
 const MAX_REDIRECTS = 5;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
@@ -25,6 +26,7 @@ export interface SafeFetchResult {
   response: Response;
   finalUrl: string;
   redirects: number;
+  body: { bytes: number; truncated: boolean };
 }
 
 export interface SearchExecution {
@@ -162,14 +164,13 @@ function makeFetchTool(name: string, label: string, description: string) {
     },
     async execute(_toolCallId, params, signal) {
       try {
-        const fetched = await fetchSafeUrl(params.url, signal);
+        const fetched = await fetchSafeUrl(params.url, signal, fetch, resolveHostAddresses, parseEgressTrustPolicy(), {}, "any-public", { truncate: true });
         const response = fetched.response;
-        if (!response.ok) throw new WebRequestError(`web fetch returned HTTP ${response.status}`, "http");
+        if (!response.ok) { cancelResponse(response); throw new WebRequestError(`web fetch returned HTTP ${response.status}`, "http"); }
         const bytes = new Uint8Array(await response.arrayBuffer());
-        const bounded = bytes.byteLength > MAX_FETCH_BYTES ? bytes.subarray(0, MAX_FETCH_BYTES) : bytes;
-        const raw = new TextDecoder().decode(bounded);
+        const raw = new TextDecoder().decode(bytes);
         const text = toReadableText(raw);
-        const truncated = bytes.byteLength > MAX_FETCH_BYTES || text.length > MAX_RETURN_CHARS;
+        const truncated = fetched.body.truncated || text.length > MAX_RETURN_CHARS;
         const content = text.slice(0, MAX_RETURN_CHARS);
         return {
           content: [{ type: "text", text: `${content}${truncated ? "\n\n[Pi Sigma: fetched content bounded for context safety]" : ""}` }],
@@ -198,13 +199,15 @@ class DuckDuckGoProvider implements WebResearchProvider {
       this.#options.fetchImpl ?? fetch,
       this.#options.resolveHost ?? resolveHostAddresses,
       this.#options.policy ?? parseEgressTrustPolicy(),
+      {}, "any-public", { ...this.#options.requestLimits, truncate: false },
     )).response;
-    if (!response.ok) throw new WebRequestError(`web search returned HTTP ${response.status}`, "http");
+    if (!response.ok) { cancelResponse(response); throw new WebRequestError(`web search returned HTTP ${response.status}`, "http"); }
     return parseDuckDuckGo(await response.text());
   }
 }
 
 export interface WebProviderOptions {
+  requestLimits?: WebResponseLimits;
   fetchImpl?: typeof fetch;
   resolveHost?: WebHostResolver;
   policy?: EgressTrustPolicy;
@@ -214,6 +217,7 @@ export interface WebProviderOptions {
 export type ExaProviderOptions = WebProviderOptions;
 
 interface ExaMcpContext {
+  requestLimits?: WebResponseLimits;
   fetchImpl: typeof fetch;
   resolveHost: WebHostResolver;
   policy: EgressTrustPolicy;
@@ -252,6 +256,7 @@ class TavilyProvider implements WebResearchProvider {
         }),
       },
       "same-origin",
+      { ...this.#options.requestLimits, truncate: false },
     );
     const raw = await fetched.response.text();
     let payload: unknown;
@@ -294,6 +299,7 @@ class ExaProvider implements WebResearchProvider {
       policy: options.policy ?? parseEgressTrustPolicy(),
       env: options.env ?? process.env,
       initialized: false,
+      requestLimits: options.requestLimits,
     };
   }
 
@@ -457,28 +463,36 @@ export async function fetchSafeUrl(
   policy: EgressTrustPolicy = parseEgressTrustPolicy(),
   requestInit: RequestInit = {},
   redirectScope: SafeRedirectScope = "any-public",
+  limits: WebResponseLimits = {},
 ): Promise<SafeFetchResult> {
-  let current = (await assertSafeWebUrl(input, resolveHost, policy)).toString();
+  const budget = requestBudget([signal, requestInit.signal], limits.timeoutMs);
+  let current = input;
   let redirects = 0;
 
+  try {
   while (true) {
-    await assertSafeWebUrl(current, resolveHost, policy);
+    checkRunning(budget.signal);
+    current = (await abortable(assertSafeWebUrl(current, resolveHost, policy), budget.signal)).toString();
+    checkRunning(budget.signal);
     let response: Response;
     try {
       const headers = new Headers(requestInit.headers);
       if (!headers.has("user-agent")) headers.set("user-agent", "pi-sigma/0.1 (research role)");
-      response = await fetchImpl(current, {
+      const pending = fetchImpl(current, {
         ...requestInit,
         headers,
-        signal,
+        signal: budget.signal,
         redirect: "manual",
       });
+      void pending.then((late) => { if (budget.signal.aborted) cancelResponse(late, budget.signal.reason); }, () => {});
+      response = await abortable(pending, budget.signal);
     } catch (error) {
       throw normalizeWebError(error, current);
     }
-    if (!REDIRECT_STATUSES.has(response.status)) return { response, finalUrl: current, redirects };
+    if (!REDIRECT_STATUSES.has(response.status)) return { ...boundedResponse(response, budget, limits), finalUrl: current, redirects };
 
     const location = response.headers.get("location");
+    cancelResponse(response);
     if (!location) throw new WebFetchPolicyError(`web_fetch received HTTP ${response.status} without a Location header`);
     if (redirects >= MAX_REDIRECTS) throw new WebFetchPolicyError(`web_fetch stopped after ${MAX_REDIRECTS} redirects`);
 
@@ -495,6 +509,7 @@ export async function fetchSafeUrl(
     current = next.toString();
     redirects += 1;
   }
+  } catch (error) { budget.dispose(); throw error; }
 }
 
 interface ExaMcpResponse {
@@ -516,6 +531,7 @@ async function exaMcpRequest(context: ExaMcpContext, method: string, params: Rec
     context.policy,
     { method: "POST", headers, body },
     "same-origin",
+    { ...context.requestLimits, truncate: false },
   );
   assertExaHttpOk(fetched.response);
 
@@ -548,7 +564,8 @@ async function ensureExaSession(context: ExaMcpContext, signal?: AbortSignal): P
       context.sessionPromise = undefined;
     });
   }
-  await context.sessionPromise;
+  await abortable(context.sessionPromise, signal);
+  checkRunning(signal);
 }
 
 async function exaMcpRequestWithoutSession(
@@ -567,6 +584,7 @@ async function exaMcpRequestWithoutSession(
     context.policy,
     { method: "POST", headers, body },
     "same-origin",
+    { ...context.requestLimits, truncate: false },
   );
   assertExaHttpOk(fetched.response);
   const payload = parseMcpEnvelope(await fetched.response.text());
@@ -592,6 +610,7 @@ function exaMcpHeaders(env: Readonly<Record<string, string | undefined>>): Heade
 
 function assertExaHttpOk(response: Response): void {
   if (response.ok) return;
+  cancelResponse(response);
   const auth = response.status === 401 || response.status === 403;
   throw new WebRequestError(
     auth ? "Exa API key was rejected; check EXA_API_KEY" : `Exa MCP returned HTTP ${response.status}`,
@@ -820,7 +839,7 @@ function webHost(input: string): string {
 }
 
 function classifyWebError(error: unknown): WebFailureCategory {
-  if (error instanceof WebRequestError) return error.category;
+  if (error instanceof WebRequestError || error instanceof WebResponseError) return error.category;
   const value = error as { code?: unknown; name?: unknown; message?: unknown };
   const code = String(value?.code ?? "").toUpperCase();
   const name = String(value?.name ?? "").toLowerCase();

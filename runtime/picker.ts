@@ -518,13 +518,13 @@ export async function deleteSessionGroup(ctx: ExtensionCommandContext, taskManag
   if (!herdr.available) throw new Error("Cannot verify live session owners without herdr; deletion refused");
   const owned = new Set(taskManager.list().flatMap((task) => [task.childSessionPath, ...task.attempts.map((attempt) => attempt.sessionPath)])
     .filter((path): path is string => Boolean(path)).map(canonicalExistingAncestor));
-  assertNoForeignSessionWriters(paths, herdr.listAgents(), owned);
+  assertNoForeignSessionWriters(paths, await herdr.listAgentsAsync(), owned);
   await taskManager.cancelForSessions(paths, "parent/session group deleted");
   for (const path of paths) {
-    if (owned.has(canonicalExistingAncestor(path))) releaseTranscriptOwner(herdr, path);
+    if (owned.has(canonicalExistingAncestor(path))) await releaseTranscriptOwner(herdr, path);
   }
   for (const path of paths.slice().sort()) leases.push(FileLease.acquire("transcript writer", path));
-  assertNoForeignSessionWriters(paths, herdr.listAgents(), new Set());
+  assertNoForeignSessionWriters(paths, await herdr.listAgentsAsync(), new Set());
   const { deleted, failures } = await moveGroupToTrash(paths.slice().reverse());
   invalidateSessionIndex(deleted);
   await taskManager.removeFinishedForSessions(deleted);

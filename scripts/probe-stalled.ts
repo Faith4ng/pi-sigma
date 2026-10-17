@@ -495,7 +495,7 @@ async function main(): Promise<void> {
   const context = detectContext();
   const herdr = new Herdr(context);
 
-  const gate = paneBackendAvailable();
+  const gate = await paneBackendAvailable();
   check("0 pane backend gate (a real herdr child is possible)", gate.available, gate.reason ?? "available");
   if (!gate.available) process.exit(1);
 

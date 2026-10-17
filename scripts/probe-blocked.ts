@@ -115,7 +115,7 @@ async function until(predicate: () => Promise<boolean> | boolean, timeoutMs: num
 
 // ─────────────────────────────────────────────────────────────────────── main ──
 
-const gate = paneBackendAvailable();
+const gate = await paneBackendAvailable();
 if (!gate.available) {
   console.error(`FAIL: herdr is not usable for a pane child: ${gate.reason ?? "unknown"}`);
   process.exit(1);

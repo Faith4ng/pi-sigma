@@ -140,25 +140,25 @@ function makeFake(
     listAgents: () => [],
     listTabs: () => [],
     snapshot: () => ({ tabs: [], panes: [] }),
-    processInfo: () => ({ pid: 4242, name: "pi" }),
-    createChildTab: ({ label }: any) => ({
+    processInfoAsync: async () => ({ pid: 4242, name: "pi" }),
+    createChildTabAsync: async ({ label }: any) => ({
       tab: { tab_id: "wT:tFake", label, workspace_id: "wT" },
       pane: { pane_id: "wT:pFake", tab_id: "wT:tFake" },
     }),
     runInPaneUntil: async () => true,
     runInPane: () => {},
     runInPaneAsync: async () => {},
-    renamePane: (_paneId: string, label: string) => {
+    renamePaneAsync: async (_paneId: string, label: string) => {
       notes.push(`rename ${label}`);
     },
-    closeTab: () => {},
+    closeTabAsync: async () => {},
     quit: () => {},
-    interrupt: () => {
+    interruptAsync: async () => {
       notes.push("interrupt");
       interruptIssued = true;
       if (options.appendAbortedOnInterrupt !== false) append(options.interruptEntries ?? [aborted()]);
     },
-    readAgent: () => "fake pane tail",
+    readAgentAsync: async () => "fake pane tail",
     // The delivery contract is transcript-based, so a real append is what makes
     // `promptLanded()` hold — exactly the D17 rule the shipped code checks.
     promptAsync: async (_target: string, _prompt: string) => {
@@ -169,8 +169,9 @@ function makeFake(
     },
     isPaneLive: () => live,
     isPaneLiveAsync: async () => live,
-    get: () => agentFor(interruptIssued ? nextStep().status : (statuses[statuses.length - 1] ?? "idle")),
-    getAsync: async () => agentFor(delivered ? nextStep().status : "idle"),
+    getAsync: async () => agentFor(herdr.observingInterrupt
+      ? (interruptIssued ? nextStep().status : (statuses[statuses.length - 1] ?? "idle"))
+      : (delivered ? nextStep().status : "idle")),
   };
 
   const socket: any = {
@@ -269,10 +270,12 @@ async function drive(steps: Step[], env: Record<string, string> = {}, driveOptio
       }
       assert.ok(interruptSender, "interrupt channel became ready");
       assert.ok(fake.statuses.includes(interruptStatus), `runner observed ${interruptStatus}`);
-      if (driveOptions.manualInterruptAtStatus) fake.herdr.interrupt("fake-child");
+      if (driveOptions.manualInterruptAtStatus) await fake.herdr.interruptAsync("fake-child");
       else {
-        if (driveOptions.manualBeforeInterruptCall) fake.herdr.interrupt("fake-child");
-        interruptOutcome = await interruptSender!();
+        if (driveOptions.manualBeforeInterruptCall) await fake.herdr.interruptAsync("fake-child");
+        fake.herdr.observingInterrupt = true;
+        try { interruptOutcome = await interruptSender!(); }
+        finally { fake.herdr.observingInterrupt = false; }
       }
     }
     const result = await pending;

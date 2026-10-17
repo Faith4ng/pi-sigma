@@ -31,7 +31,7 @@ import {
   decodeBlockedLabel,
   detectContext,
   isSupportedProtocol,
-  status,
+  statusAsync,
   type TabInfo,
   toAgentName,
   toPaneLabel,
@@ -324,10 +324,10 @@ export interface PaneBackendAvailability {
  * The dispatcher uses it to *reject* subagent dispatch with a clear error when
  * there is no herdr environment — there is no other backend to fall back to.
  */
-export function paneBackendAvailable(): PaneBackendAvailability {
+export async function paneBackendAvailable(signal?: AbortSignal): Promise<PaneBackendAvailability> {
   const context = detectContext();
   if (!context.available) return { available: false, reason: context.reason };
-  const server = status();
+  const server = await statusAsync(undefined, signal);
   if (!server.serverRunning) return { available: false, reason: "herdr server is not running" };
   if (!isSupportedProtocol(server.serverProtocol)) {
     return {
@@ -343,8 +343,8 @@ export function paneBackendAvailable(): PaneBackendAvailability {
  * (or resume) may proceed, otherwise a clear refusal explaining that Pi Sigma
  * only dispatches children inside a herdr environment. Never a silent fallback.
  */
-export function subagentDispatchBlocker(): string | undefined {
-  const gate = paneBackendAvailable();
+export async function subagentDispatchBlocker(signal?: AbortSignal): Promise<string | undefined> {
+  const gate = await paneBackendAvailable(signal);
   if (gate.available) return undefined;
   return `subagent dispatch requires a herdr environment (the pane backend is Pi Sigma's only backend): ${gate.reason ?? "herdr unavailable"}`;
 }
@@ -840,15 +840,23 @@ export function paneRunTarget(role: ChildRunOptions["role"], taskId: string): { 
  * "Cannot tell" (herdr unavailable, socket error) is `undefined`, never
  * `false` — an infrastructure failure must not read as evidence of death.
  */
+let tabLivenessCache: { key: string; at: number; labels?: Set<string>; pending?: Promise<void> } | undefined;
 export function paneChildTabExists(role: ChildRunOptions["role"], taskId: string): boolean | undefined {
   if (!taskId) return undefined;
   const herdr = new Herdr(detectContext());
   if (!herdr.available) return undefined;
-  try {
-    return herdr.findTabByLabel(paneRunTarget(role, taskId).label) !== undefined;
-  } catch {
-    return undefined;
+  const key = `${herdr.context.socketPath}:${herdr.context.workspaceId}`;
+  if (tabLivenessCache?.key !== key) tabLivenessCache = { key, at: 0 };
+  const cache = tabLivenessCache;
+  const fresh = Date.now() - cache.at < 2_000;
+  if (!fresh && !cache.pending) {
+    cache.pending = herdr.listTabsAsync().then((tabs) => {
+      cache.labels = new Set(tabs.map((tab) => tab.label ?? "")); cache.at = Date.now();
+    }).catch(() => { cache.labels = undefined; cache.at = Date.now(); })
+      .finally(() => { cache.pending = undefined; });
   }
+  // A stale/failed observation is unknown, never evidence that a child died.
+  return fresh && cache.labels ? cache.labels.has(paneRunTarget(role, taskId).label) : undefined;
 }
 
 /**
@@ -856,23 +864,23 @@ export function paneChildTabExists(role: ChildRunOptions["role"], taskId: string
  * reconstructable from (role, taskId) — no stored handle is needed, so this
  * also works after a `/reload` wiped the in-process ownership registry.
  */
-export function focusChildTab(task: TaskRecord): { ok: boolean; label?: string; reason?: string } {
+export async function focusChildTab(task: TaskRecord): Promise<{ ok: boolean; label?: string; reason?: string }> {
   const herdr = new Herdr(detectContext());
   if (!herdr.available) return { ok: false, reason: "not running inside herdr" };
   if (!task.taskId) return { ok: false, reason: "child has no task id yet" };
   const { label } = paneRunTarget(task.role, task.taskId);
-  const tab = herdr.findTabByLabel(label);
-  if (!tab) return { ok: false, reason: `no tab labelled ${label}`, label };
-  // Claim only for the duration of this call: the fence exists to stop us from
-  // touching surfaces we do not own, and this one is ours by label convention.
-  herdr.owned.claimTab(tab.tab_id);
+  let claimedTab: string | undefined;
   try {
-    herdr.focusTab(tab.tab_id);
+    const tab = await herdr.findTabByLabelAsync(label);
+    if (!tab) return { ok: false, reason: `no tab labelled ${label}`, label };
+    // Claim only for this focus action, not for the tab's lifetime.
+    claimedTab = herdr.owned.claimTab(tab.tab_id);
+    await herdr.focusTabAsync(tab.tab_id);
     return { ok: true, label };
   } catch (error) {
     return { ok: false, label, reason: error instanceof Error ? error.message : String(error) };
   } finally {
-    herdr.owned.releaseTab(tab.tab_id);
+    if (claimedTab) herdr.owned.releaseTab(claimedTab);
   }
 }
 
@@ -888,7 +896,7 @@ export async function openSessionTab(
   task: TaskRecord,
   sessionPath: string,
 ): Promise<{ ok: boolean; label?: string; tabId?: string; reason?: string; reopened?: boolean }> {
-  const gate = paneBackendAvailable();
+  const gate = await paneBackendAvailable();
   if (!gate.available) return { ok: false, reason: gate.reason ?? "pane backend unavailable" };
   if (!existsSync(sessionPath)) return { ok: false, reason: `transcript not found: ${sessionPath}` };
 
@@ -899,11 +907,11 @@ export async function openSessionTab(
   const label = toPaneLabel(task.role, short8.slice(0, 4), "\u21ba");
 
   // Idempotent: a second `/live` focuses the view tab we already opened.
-  const existing = herdr.findTabByLabel(label);
+  const existing = await herdr.findTabByLabelAsync(label);
   if (existing) {
     herdr.owned.claimTab(existing.tab_id);
     try {
-      herdr.focusTab(existing.tab_id);
+      await herdr.focusTabAsync(existing.tab_id);
       return { ok: true, label, tabId: existing.tab_id, reopened: true };
     } finally {
       herdr.owned.releaseTab(existing.tab_id);
@@ -913,7 +921,7 @@ export async function openSessionTab(
   let tabId: string;
   let paneId: string;
   try {
-    const created = herdr.createChildTab({
+    const created = await herdr.createChildTabAsync({
       label,
       cwd: task.workspaceRoot || process.cwd(),
       env: { PI_SIGMA_CHILD: "1", PI_SIGMA_VIEW_ONLY: "1", PI_SIGMA_ROLE: task.role },
@@ -945,14 +953,14 @@ export async function openSessionTab(
     });
   } catch (error: any) {
     try {
-      herdr.closeTab(tabId);
+      await herdr.closeTabAsync(tabId);
     } catch {
       /* best effort */
     }
     return { ok: false, reason: `view start failed: ${error?.message ?? error}` };
   }
 
-  herdr.focusTab(tabId);
+  await herdr.focusTabAsync(tabId);
   return { ok: true, label, tabId };
 }
 
@@ -979,15 +987,15 @@ export async function createViewSnapshot(sessionPath: string): Promise<string> {
  * pane no longer hosts a pi agent, so a live child of another parent session —
  * or a view tab the user is reading — is never touched.
  */
-export function sweepDeadChildTabs(herdr: Herdr = new Herdr()): { closed: string[]; kept: string[] } {
+export async function sweepDeadChildTabs(herdr: Herdr = new Herdr()): Promise<{ closed: string[]; kept: string[] }> {
   const closed: string[] = [];
   const kept: string[] = [];
   if (!herdr.available) return { closed, kept };
   const rootPaneByTab = new Map<string, string>();
-  for (const pane of herdr.snapshot().panes ?? []) {
+  for (const pane of (await herdr.snapshotAsync()).panes ?? []) {
     if (!rootPaneByTab.has(pane.tab_id)) rootPaneByTab.set(pane.tab_id, pane.pane_id);
   }
-  const tabs = herdr.listTabs();
+  const tabs = await herdr.listTabsAsync();
   for (const tab of tabs) {
     const label = tab.label ?? "";
     // Marks owned by sigma: σ running, ✓ finished (retention), ↺ reopened view.
@@ -995,7 +1003,7 @@ export function sweepDeadChildTabs(herdr: Herdr = new Herdr()): { closed: string
     // D20a: a claim held by a live parent means "retained on purpose", and no
     // claim at all means "unknown" — in both cases this sweep must back off.
     const verdict = classifyClaim(readTabClaim(tab.tab_id));
-    if (verdict === "owned-live") {
+    if (verdict === "owned-live" || verdict === "mine") {
       kept.push(`${label} (retained by pid ${readTabClaim(tab.tab_id)?.pid})`);
       continue;
     }
@@ -1010,17 +1018,21 @@ export function sweepDeadChildTabs(herdr: Herdr = new Herdr()): { closed: string
     }
     let name = "";
     try {
-      name = herdr.processInfo(paneId).name ?? "";
+      const alreadyOwned = herdr.owned.ownsPane(paneId);
+      if (!alreadyOwned) herdr.owned.claimPane(paneId);
+      try { name = (await herdr.processInfoAsync(paneId)).name ?? ""; }
+      finally { if (!alreadyOwned) herdr.owned.release(paneId); }
     } catch {
-      name = "";
+      // Failure to inspect a process is not proof that the child exited.
+      kept.push(label); continue;
     }
-    if (/^(\u03c0|pi)/.test(name)) {
+    if (!name || /^(\u03c0|pi)/.test(name)) {
       kept.push(label);
       continue;
     }
     herdr.owned.claimTab(tab.tab_id);
     try {
-      herdr.closeTab(tab.tab_id);
+      await herdr.closeTabAsync(tab.tab_id);
       releaseTabClaim(tab.tab_id);
       closed.push(label);
     } catch {
@@ -1043,7 +1055,7 @@ export function sweepDeadChildTabs(herdr: Herdr = new Herdr()): { closed: string
   // global listing; a throw or an empty list defers garbage to the next sweep,
   // which is the cheap side of the trade — a wrongly deleted fence is not.
   try {
-    const globalTabs = herdr.listAllTabs();
+    const globalTabs = await herdr.listAllTabsAsync();
     if (globalTabs.length > 0) pruneTabClaims(new Set(globalTabs.map((tab) => tab.tab_id)));
   } catch {
     /* no trustworthy global view: nothing is proven absent, leave every claim alone */
@@ -1076,17 +1088,16 @@ export function requestDeadChildTabSweep(options: SweepRequestOptions = {}): boo
   const schedule = options.schedule ?? ((callback) => setTimeout(callback, 0));
   try {
     const timer = schedule(() => {
-      childTabSweepPending = false;
-      try {
+      void (async () => { try {
         // `available === false` returns normally and counts as a successful
-        // no-op. Only an exception leaves spawn's synchronous fallback armed.
-        sweepDeadChildTabs((options.herdrFactory ?? (() => new Herdr()))());
+        // no-op. An exception leaves the next spawn's deferred retry armed.
+        await sweepDeadChildTabs((options.herdrFactory ?? (() => new Herdr()))());
         childTabsSwept = true;
         lastChildTabSweepAt = nowMs();
       } catch {
         childTabsSwept = false;
         // Registration and Job Board reads must survive an absent herdr/socket.
-      }
+      } finally { childTabSweepPending = false; } })();
     });
     timer.unref?.();
     return true;
@@ -1099,15 +1110,7 @@ export function requestDeadChildTabSweep(options: SweepRequestOptions = {}): boo
 
 /** Run the spawn fallback once when registration did not get a chance to queue it. */
 function sweepChildTabsBeforeSpawn(herdr: Herdr): void {
-  if (childTabsSwept) return;
-  try {
-    sweepDeadChildTabs(herdr);
-    childTabsSwept = true;
-    lastChildTabSweepAt = Date.now();
-  } catch {
-    childTabsSwept = false;
-    /* spawning must report its own errors, not fail because cleanup did */
-  }
+  if (!childTabsSwept) requestDeadChildTabSweep({ herdrFactory: () => herdr });
 }
 
 interface RetainedChildTab {
@@ -1118,6 +1121,7 @@ interface RetainedChildTab {
   onCleanupWarning?: (message: string) => void;
   sessionPath?: string;
   releaseWriter?: () => void;
+  closing?: Promise<void>;
 }
 
 const retainedChildTabs = hostState(`retained-tabs:${import.meta.dirname}`, () => new Map<string, RetainedChildTab>());
@@ -1141,9 +1145,7 @@ function retainFinishedChildTab(
   const retained = {} as RetainedChildTab;
   const timer = setTimeout(() => {
     if (retainedChildTabs.get(tabId) !== retained) return;
-    void closeLater(herdr, agentTarget, tabId, 0, onCleanupWarning, true).then((closed) => {
-      if (closed) { releaseTabClaim(tabId); forgetRetainedChildTab(tabId, true); }
-    }).catch((error) => reportSuppressed("retained tab cleanup", error));
+    void reclaimRetainedChildTab(retained, "retention TTL").catch((error) => reportSuppressed("retained tab cleanup", error));
   }, retentionMs);
   Object.assign(retained, { herdr, agentTarget, tabId, timer, onCleanupWarning, ...writer });
   forgetRetainedChildTab(tabId);
@@ -1171,7 +1173,7 @@ function reportTabCleanupFailure(
 }
 
 /**
- * Synchronous/best-effort drain for the host's awaited session shutdown hook.
+ * Asynchronous/best-effort drain for the host's awaited session shutdown hook.
  * Running children are absent. Unlike normal TTL expiry, this deliberately only
  * closes the tab: a retained child is already idle with its report persisted,
  * so `/quit` adds no durability and would add another potentially 30s blocking
@@ -1179,36 +1181,47 @@ function reportTabCleanupFailure(
  * the claim for the next process's stale-owner sweep instead of making the tab
  * permanently unclaimed.
  */
-export function closeRetainedChildTabsOnExit(): void {
+export async function closeRetainedChildTabsOnExit(): Promise<void> {
   for (const retained of [...retainedChildTabs.values()]) {
+    await reclaimRetainedChildTab(retained, "host quit");
+  }
+}
+
+/** TTL and quit may overlap; one close and one writer release per retained epoch. */
+function reclaimRetainedChildTab(retained: RetainedChildTab, phase: "retention TTL" | "host quit"): Promise<void> {
+  if (retained.closing) return retained.closing;
+  if (retainedChildTabs.get(retained.tabId) !== retained) return Promise.resolve();
+  const forget = () => {
+    if (retainedChildTabs.get(retained.tabId) !== retained) return;
+    releaseTabClaim(retained.tabId); forgetRetainedChildTab(retained.tabId, true);
+  };
+  retained.closing = (async () => {
     try {
       if (!retained.herdr.available) {
-        reportTabCleanupFailure(retained, new Error("herdr unavailable"), "host quit");
-        continue;
+        reportTabCleanupFailure(retained, new Error("herdr unavailable"), phase);
+        return;
       }
-      const current = retained.herdr.get(retained.agentTarget);
-      if (!current || (current.agent_status !== "idle" && current.agent_status !== "done")) continue;
-      retained.herdr.closeTab(retained.tabId);
-      releaseTabClaim(retained.tabId);
-      forgetRetainedChildTab(retained.tabId, true);
+      const current = await retained.herdr.getAsync(retained.agentTarget);
+      if (retainedChildTabs.get(retained.tabId) !== retained) return;
+      if (!current || (current.agent_status !== "idle" && current.agent_status !== "done")) return;
+      if (await closeLater(retained.herdr, retained.agentTarget, retained.tabId, 0, retained.onCleanupWarning, false, phase)) forget();
     } catch (error) {
       if ((error as { code?: string })?.code === "tab_not_found") {
         // Already gone: the reclamation goal is met; release the claim so it
         // cannot strand forever (listTabs sweeps never see vanished tabs).
-        releaseTabClaim(retained.tabId);
-        forgetRetainedChildTab(retained.tabId, true);
-        continue;
+        forget(); return;
       }
-      reportTabCleanupFailure(retained, error, "host quit");
+      reportTabCleanupFailure(retained, error, phase);
       // The host must continue restoring its terminal; stale claim enables a
       // later registration/Job Board sweep to retry this tab safely.
     }
-  }
+  })().finally(() => { retained.closing = undefined; });
+  return retained.closing;
 }
 
 /** Only a real host quit ends this process; reload/new/resume/fork keep TTLs. */
-export function closeRetainedChildTabsForSessionShutdown(reason: string): void {
-  if (reason === "quit") closeRetainedChildTabsOnExit();
+export async function closeRetainedChildTabsForSessionShutdown(reason: string): Promise<void> {
+  if (reason === "quit") await closeRetainedChildTabsOnExit();
 }
 
 /** Registration entry point: herdr construction and I/O stay off this path. */
@@ -1227,10 +1240,10 @@ export function initializeChildTabReaping(): void {
  * (σ/✓/↺) idle tab whose agent reports this canonical path is released. Unknown
  * ownership or an active manually continued child refuses the handover.
  */
-export function releaseTranscriptOwner(
+export async function releaseTranscriptOwner(
   herdr: Herdr,
   resumeSessionPath: string,
-): { closed: string[] } {
+): Promise<{ closed: string[] }> {
   const closed: string[] = [];
   const closedTabs = new Set<string>();
   if (!resumeSessionPath) return { closed };
@@ -1238,8 +1251,8 @@ export function releaseTranscriptOwner(
   let agents: AgentInfo[] = [];
   let tabs: TabInfo[] = [];
   try {
-    agents = herdr.listAgents();
-    tabs = herdr.listTabs();
+    agents = await herdr.listAgentsAsync();
+    tabs = await herdr.listTabsAsync();
   } catch (error) {
     throw new Error(`Cannot verify transcript ownership: ${String(error)}`);
   }
@@ -1255,7 +1268,7 @@ export function releaseTranscriptOwner(
       // TUI, and an unrecognised slash command lands as a *user message* in the
       // very transcript we are about to continue, i.e. a third prompt nobody
       // asked for. Closing the tab kills the process and writes nothing.
-      herdr.closeTab(agent.tab_id);
+      await herdr.closeTabAsync(agent.tab_id);
       closedTabs.add(agent.tab_id);
       closed.push(tabLabel || agent.tab_id);
     } catch (error) {
@@ -1264,7 +1277,7 @@ export function releaseTranscriptOwner(
       herdr.owned.releaseTab(agent.tab_id);
     }
   }
-  if (herdr.listAgents().some((agent) => agent.agent_session?.value
+  if ((await herdr.listAgentsAsync()).some((agent) => agent.agent_session?.value
     && canonicalExistingAncestor(agent.agent_session.value) === canonicalExistingAncestor(resumeSessionPath))) {
     throw new Error("Transcript still has a live writer; resume refused");
   }
@@ -1407,19 +1420,25 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
     stderrParts.push(message);
   };
   let lastProgressAt = Date.now();
+  let paneUpdates = Promise.resolve();
+  let pendingPaneTitle: string | undefined;
+  let updatingPane = false;
+  let finishingPane = false;
   const progress = (phase: string, detail?: string, transient = false, extra?: Partial<ProgressUpdate>) => {
     const activityAt = new Date().toISOString();
     lastProgressAt = Date.parse(activityAt);
     options.onProgress?.({ phase, detail, activityAt, transient, ...extra });
   };
 
-  const teardown = (mark: string, releaseNow = false) => {
+  const teardown = async (mark: string, releaseNow = false) => {
     if (!paneId || !tabId) return;
     // A wait must not outlive the run that reported it, and the final mark wins
     // over the `⏸` (which is why this comes first, not last).
     markedWaiting = false;
+    finishingPane = true; pendingPaneTitle = undefined;
+    await paneUpdates;
     try {
-      herdr.renamePane(paneId, toPaneLabel(options.role, taskId.slice(0, 4), mark));
+      await herdr.renamePaneAsync(paneId, toPaneLabel(options.role, taskId.slice(0, 4), mark), options.signal);
     } catch (error: any) {
       note(`rename failed: ${error?.message ?? error}`);
     }
@@ -1447,14 +1466,15 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
   // run always asks `paneBackendAvailable()`.
   const gate: PaneBackendAvailability = __testOnly.herdrFactory
     ? { available: true }
-    : paneBackendAvailable();
+    : await paneBackendAvailable(options.signal);
   if (!gate.available) {
-    return finish({ failureKind: "spawn_error", error: subagentDispatchBlocker() ?? `pane backend unavailable: ${gate.reason}` });
+    return finish({ failureKind: "spawn_error", error: `subagent dispatch requires a herdr environment: ${gate.reason}` });
   }
+  checkRunning(options.signal);
 
   if (options.resumeSessionPath) {
     // One writer per transcript: retire the pane that still holds the file.
-    const released = releaseTranscriptOwner(herdr, options.resumeSessionPath);
+    const released = await releaseTranscriptOwner(herdr, options.resumeSessionPath);
     note(
       released.closed.length
         ? `retired the pane that still held the transcript to continue: ${released.closed.join(", ")}`
@@ -1478,7 +1498,7 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
 
   // ── topology: one full-screen tab per child, never stealing focus ────────
   try {
-    const created = herdr.createChildTab({
+    const created = await herdr.createChildTabAsync({
       label,
       cwd: options.workspaceRoot || options.cwd,
       env: childEnv(childOptions),
@@ -1492,6 +1512,7 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
   // garbage just because its agent exited (D20a). The TTL is derived from this
   // attempt's wall budget so the fence never lapses while the child can still run.
   claimTab(tabId!, { paneId: paneId!, label, ttlMs: childClaimTtlMs(options.timeoutSeconds) });
+  checkRunning(options.signal);
 
   // ── start the child ──────────────────────────────────────────────────────
   const readyMs = Math.min(READY_TIMEOUT_MS, options.timeoutSeconds * 1000);
@@ -1548,7 +1569,7 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
     const message = `agent start failed: ${error?.message ?? error}`;
     note(message);
     try {
-      herdr.closeTab(tabId!);
+      await herdr.closeTabAsync(tabId!);
       tabId = null;
     } catch {
       /* best effort */
@@ -1567,7 +1588,7 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
     sessionLaunchPath ?? agent.agent_session?.value ?? findSessionFile(options.sessionDir, options.sessionId);
   let pid: number | undefined;
   try {
-    pid = herdr.processInfo(paneId!).pid;
+    pid = (await herdr.processInfoAsync(paneId!)).pid;
   } catch (error: any) {
     note(`process-info failed: ${error?.message ?? error}`);
   }
@@ -1630,13 +1651,21 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
    * on the pre-flight notes), so nothing here reaches backwards.
    */
   const setWaitingMark = (on: boolean): void => {
-    if (!paneId || markedWaiting === on) return;
+    if (!paneId || finishingPane || markedWaiting === on) return;
     markedWaiting = on;
-    try {
-      herdr.renamePane(paneId, on ? withWaitingMark(label) : label);
-    } catch (error: any) {
-      note(`waiting mark failed: ${error?.message ?? error}`);
-    }
+    const target = paneId;
+    pendingPaneTitle = on ? withWaitingMark(label) : label;
+    if (updatingPane) return;
+    updatingPane = true;
+    // At most one CLI in flight and one latest display value. Repeated labels
+    // must not build a queue of obsolete 30s CLI calls in front of teardown.
+    paneUpdates = (async () => { try {
+      while (pendingPaneTitle !== undefined) {
+        const title = pendingPaneTitle; pendingPaneTitle = undefined;
+        try { await herdr.renamePaneAsync(target, title, options.signal); }
+        catch (error: any) { note(`waiting mark failed: ${error?.message ?? error}`); }
+      }
+    } finally { updatingPane = false; } })();
   };
 
   const waitingProgress = (label: unknown): void => {
@@ -1741,7 +1770,7 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
     if (!delivered) note(`prompt not visible in the transcript yet (round ${round}/${DELIVERY_ROUNDS})`);
   }
   if (!delivered) {
-    teardown("!", true);
+    await teardown("!", true);
     return finish({
       sessionPath,
       failureKind: "spawn_error",
@@ -1775,6 +1804,7 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
     }
     const deadline = Date.now() + FOLLOW_UP_ACK_TIMEOUT_MS;
     while (Date.now() < deadline) {
+      if (options.signal.aborted) break;
       const users = await transcriptUsers();
       if (users.length > before && users.some((text) => text.includes(token))) {
         const ackedAt = new Date().toISOString();
@@ -1851,7 +1881,7 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
     const evidenceAtCall = await detectInterruptEvidence();
     let before = "unreadable";
     try {
-      before = herdr.get(agentTarget)?.agent_status ?? "unknown";
+      before = (await herdr.getAsync(agentTarget, options.signal))?.agent_status ?? "unknown";
     } catch (error: any) {
       return {
         took: false,
@@ -1893,7 +1923,8 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
     try {
       // Exactly one send. Confirmation timeout never retries ESC: a second idle
       // ESC inside pi's 500ms window can open /tree.
-      herdr.interrupt(agentTarget);
+      checkRunning(options.signal);
+      await herdr.interruptAsync(agentTarget, options.signal);
     } catch (error: any) {
       interruptCallEvidenceDeadlineMs = null;
       return {
@@ -1912,8 +1943,9 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
     let sawAborted = false;
     let via: ChildInterruptOutcome["via"] = "unknown";
     while (Date.now() < deadline) {
+      if (options.signal.aborted) break;
       try {
-        after = herdr.get(agentTarget)?.agent_status ?? "unknown";
+        after = (await herdr.getAsync(agentTarget, options.signal))?.agent_status ?? "unknown";
       } catch {
         after = "unreadable";
       }
@@ -2162,14 +2194,14 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
       errorText = "cancelled by parent";
     }
     try {
-      herdr.interrupt(agentTarget);
+      await herdr.interruptAsync(agentTarget);
     } catch (error: any) {
       note(`interrupt failed: ${error?.message ?? error}`);
     }
     const interruptDeadline = Date.now() + INTERRUPT_SETTLE_MS;
     while (Date.now() < interruptDeadline) {
-      if (!herdr.isPaneLive(paneId!)) break;
-      const current = herdr.get(agentTarget)?.agent_status;
+      if (!await herdr.isPaneLiveAsync(paneId!)) break;
+      const current = (await herdr.getAsync(agentTarget))?.agent_status;
       if (current === "idle" || current === "done" || current === undefined) break;
       await new Promise((resolve) => setTimeout(resolve, POLL_MS));
     }
@@ -2180,14 +2212,14 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
   // Capture what the child actually showed — without this a timeout is opaque.
   if (!report) {
     try {
-      note(`child screen tail: ${herdr.readAgent(agentTarget, 30).slice(-1200)}`);
+      note(`child screen tail: ${(await herdr.readAgentAsync(agentTarget, 30)).slice(-1200)}`);
     } catch (error: any) {
       note(`screen capture failed: ${error?.message ?? error}`);
     }
   }
 
   if (!failureKind && !report && !cancelled && !timedOut) failureKind = "missing_report";
-  teardown(report ? "✓" : "!");
+  await teardown(report ? "✓" : "!");
   options.signal.removeEventListener("abort", onAbort);
 
   return finish({
@@ -2217,9 +2249,10 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
     try { options.onFollowUpClosed?.(); } catch (error) { reportSuppressed("runner follow-up close", error); }
     if (!writerRetained) {
       socket?.close();
+      finishingPane = true; pendingPaneTitle = undefined;
       let closed = !tabId;
       if (tabId) {
-        try { herdr.closeTab(tabId); releaseTabClaim(tabId); closed = true; }
+        try { await paneUpdates; await herdr.closeTabAsync(tabId); releaseTabClaim(tabId); closed = true; }
         catch (error) { reportSuppressed("runner emergency surface cleanup", error); }
       }
       if (closed) writerLease?.release();
@@ -2237,16 +2270,17 @@ async function closeLater(
   delayMs: number,
   onCleanupWarning?: (message: string) => void,
   onlyIfIdle = false,
+  phase: "retention TTL" | "host quit" = "retention TTL",
 ): Promise<boolean> {
   if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
   if (onlyIfIdle) {
     try {
-      const current = herdr.get(agentTarget);
+      const current = await herdr.getAsync(agentTarget);
       if (!current || (current.agent_status !== "idle" && current.agent_status !== "done")) return false;
     } catch { return false; }
   }
   try {
-    herdr.closeTab(tabId);
+    await herdr.closeTabAsync(tabId);
     return true;
   } catch (error) {
     if ((error as { code?: string })?.code === "tab_not_found") {
@@ -2256,7 +2290,7 @@ async function closeLater(
       // a tab that no longer exists, so leaving it claimed would strand it.
       return true;
     }
-    reportTabCleanupFailure({ tabId, onCleanupWarning }, error, "retention TTL");
+    reportTabCleanupFailure({ tabId, onCleanupWarning }, error, phase);
     return false;
   }
 }
@@ -2281,7 +2315,6 @@ export const __test__ = {
   childTabsSwept: () => childTabsSwept,
   retainedChildTabCount: () => retainedChildTabs.size,
   resetChildTabReaping: () => {
-    closeRetainedChildTabsOnExit();
     // Test isolation only: fake unreachable tabs must not leak into later cases.
     for (const retained of [...retainedChildTabs.values()]) forgetRetainedChildTab(retained.tabId);
     childTabsSwept = false;

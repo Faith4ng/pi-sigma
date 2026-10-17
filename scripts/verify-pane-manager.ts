@@ -22,7 +22,7 @@ mkdirSync(sessionDir, { recursive: true });
 mkdirSync(join(root, "state", "pi-sigma"), { recursive: true });
 writeFileSync(parentSessionPath, "{}\n", "utf8");
 
-const gate = paneBackendAvailable();
+const gate = await paneBackendAvailable();
 console.log(`[backend] pane — ${gate.reason ?? "available"}`);
 if (!gate.available) {
   console.error("this verification requires the pane backend (a herdr environment)");

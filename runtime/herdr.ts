@@ -2,7 +2,7 @@
  * Herdr client layer for pi-sigma v2.
  *
  * Two transports, deliberately separated by call frequency:
- *   - CLI (`execFileSync("herdr", …)`) for low-frequency, side-effecting actions.
+ *   - Asynchronous CLI for side-effecting actions (sync helpers are legacy/probe APIs).
  *     Stable across protocol changes; the JSON envelope is single-line.
  *   - Unix socket NDJSON for high-frequency reads and event push (subscribe).
  *
@@ -485,6 +485,19 @@ export function status(timeoutMs = 10_000): StatusInfo {
   return parseStatusText(readStatusRaw([], timeoutMs));
 }
 
+export async function statusAsync(timeoutMs = 10_000, signal?: AbortSignal): Promise<StatusInfo> {
+  // Status can carry a usable report on stdout/stderr even with a nonzero exit
+  // (not running / old CLI flag). Preserve the sync parser's compatibility.
+  const read = (args: string[]) => new Promise<string>((resolve, reject) => {
+    execFile(herdrBinary(), ["status", ...args], { encoding: "utf8", timeout: timeoutMs, signal }, (_error, out, err) => {
+      if (signal?.aborted) reject(signal.reason ?? new Error("Operation aborted"));
+      else resolve(out + err);
+    });
+  });
+  const structured = parseStatusJson(await read(["--json"]));
+  return structured ?? parseStatusText(await read([]));
+}
+
 // ────────────────────────────────────────────────────── owned-surface guard ──
 
 /**
@@ -598,6 +611,16 @@ export class Herdr {
    * calling pane's (`wA`), which would scatter children across sessions.
    */
   createChildTab(spec: ChildTabSpec): { tab: TabInfo; pane: PaneInfo } {
+    return this.adoptCreatedTab(herdrCli(this.createTabArgv(spec)));
+  }
+
+  async createChildTabAsync(spec: ChildTabSpec): Promise<{ tab: TabInfo; pane: PaneInfo }> {
+    // Do not race/abort a surface-creating command: await its identity so the
+    // runner can reclaim it even if cancellation arrived while it was created.
+    return this.adoptCreatedTab(await herdrCliAsync(this.createTabArgv(spec)));
+  }
+
+  private createTabArgv(spec: ChildTabSpec): string[] {
     this.requireAvailable();
     const workspaceId = spec.workspaceId ?? this.context.workspaceId;
     if (!workspaceId) throw new HerdrError("no workspace id available for tab create", "no_workspace");
@@ -605,7 +628,7 @@ export class Herdr {
       "--env",
       `${key}=${value}`,
     ]);
-    const result = herdrCli([
+    return [
       "tab",
       "create",
       "--workspace",
@@ -616,7 +639,10 @@ export class Herdr {
       spec.cwd,
       "--no-focus",
       ...envArgs,
-    ]);
+    ];
+  }
+
+  private adoptCreatedTab(result: any): { tab: TabInfo; pane: PaneInfo } {
     const tab = result?.tab as TabInfo;
     const pane = result?.root_pane as PaneInfo;
     if (!tab?.tab_id || !pane?.pane_id) {
@@ -632,6 +658,11 @@ export class Herdr {
     this.requireAvailable();
     this.owned.assertPane(paneId);
     herdrCli(["pane", "rename", paneId, label]);
+  }
+
+  async renamePaneAsync(paneId: string, label: string, signal?: AbortSignal): Promise<void> {
+    this.requireAvailable(); this.owned.assertPane(paneId);
+    await herdrCliAsync(["pane", "rename", paneId, label], { signal });
   }
 
   renameTab(tabId: string, label: string): void {
@@ -679,6 +710,11 @@ export class Herdr {
     this.requireAvailable();
     this.owned.assertTab(tabId);
     herdrCli(["tab", "focus", tabId]);
+  }
+
+  async focusTabAsync(tabId: string): Promise<void> {
+    this.requireAvailable(); this.owned.assertTab(tabId);
+    await herdrCliAsync(["tab", "focus", tabId]);
   }
 
   // ── agent lifecycle ──
@@ -802,6 +838,11 @@ export class Herdr {
     herdrCli(["agent", "send-keys", target, "esc"]);
   }
 
+  async interruptAsync(target: string, signal?: AbortSignal): Promise<void> {
+    this.requireAvailable();
+    await herdrCliAsync(["agent", "send-keys", target, "esc"], { signal });
+  }
+
   quit(target: string): void {
     this.requireAvailable();
     try {
@@ -838,6 +879,11 @@ export class Herdr {
     return herdrCli(["agent", "list"])?.agents ?? [];
   }
 
+  async listAgentsAsync(): Promise<AgentInfo[]> {
+    this.requireAvailable();
+    return (await herdrCliAsync(["agent", "list"]))?.agents ?? [];
+  }
+
   /** One call for the whole widget: agents + panes + workspaces. */
   snapshot(): Snapshot {
     this.requireAvailable();
@@ -857,6 +903,11 @@ export class Herdr {
   readAgent(target: string, lines = 80, source = "recent-unwrapped"): string {
     this.requireAvailable();
     return herdrCliText(["agent", "read", target, "--source", source, "--lines", String(lines)]);
+  }
+
+  async readAgentAsync(target: string, lines = 80, source = "recent-unwrapped"): Promise<string> {
+    this.requireAvailable();
+    return herdrCliTextAsync(["agent", "read", target, "--source", source, "--lines", String(lines)]);
   }
 
   /**
@@ -887,7 +938,16 @@ export class Herdr {
   processInfo(paneId: string): { pid?: number; name?: string; argv?: string[] } {
     this.requireAvailable();
     this.owned.assertPane(paneId);
-    const info = herdrCli(["pane", "process-info", "--pane", paneId])?.process_info;
+    return this.unwrapProcessInfo(herdrCli(["pane", "process-info", "--pane", paneId]));
+  }
+
+  async processInfoAsync(paneId: string): Promise<{ pid?: number; name?: string; argv?: string[] }> {
+    this.requireAvailable(); this.owned.assertPane(paneId);
+    return this.unwrapProcessInfo(await herdrCliAsync(["pane", "process-info", "--pane", paneId]));
+  }
+
+  private unwrapProcessInfo(result: any): { pid?: number; name?: string; argv?: string[] } {
+    const info = result?.process_info;
     const foreground = Array.isArray(info?.foreground_processes) ? info.foreground_processes[0] : undefined;
     return {
       // Prefer the group id so a cancel reaches every grandchild of the child.
@@ -982,6 +1042,22 @@ export class Herdr {
     return this.listTabs(workspaceId).find((tab) => tab.label === label);
   }
 
+  async findTabByLabelAsync(label: string, workspaceId?: string): Promise<TabInfo | undefined> {
+    return (await this.listTabsAsync(workspaceId)).find((tab) => tab.label === label);
+  }
+
+  async listTabsAsync(workspaceId?: string): Promise<TabInfo[]> {
+    this.requireAvailable();
+    const target = workspaceId ?? this.context.workspaceId;
+    if (!target) return [];
+    return (await herdrCliAsync(["tab", "list", "--workspace", target]))?.tabs ?? [];
+  }
+
+  async listAllTabsAsync(): Promise<TabInfo[]> {
+    this.requireAvailable();
+    return (await herdrCliAsync(["tab", "list"]))?.tabs ?? [];
+  }
+
   /** Tabs currently present in a workspace — used by the stale-sweep and board. */
   listTabs(workspaceId?: string): TabInfo[] {
     this.requireAvailable();
@@ -1061,6 +1137,13 @@ export class Herdr {
     } catch {
       // Notifications are best-effort; never fail a task because of one.
     }
+  }
+
+  async notifyAsync(title: string, body?: string, sound: "none" | "done" | "request" = "none"): Promise<void> {
+    if (!this.available) return;
+    const args = ["notification", "show", title, "--position", "top-right", "--sound", sound];
+    if (body) args.push("--body", body);
+    try { await herdrCliAsync(args); } catch { /* best-effort telemetry */ }
   }
 }
 

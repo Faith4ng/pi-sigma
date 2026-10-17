@@ -42,6 +42,16 @@
 - 本轮验证只使用隔离会话、伪 Herdr 与临时子进程，不启动真实孩子、不操作用户正在运行的会话。
 - 本批全量 830 项通过（0 fail / 0 skip，约 116 秒）；typecheck、角色生成无漂移与 diff 检查通过。慢 CLI 回归在沙箱外复核：沙箱内普通 Node 子进程 stdout 也会为空，不能把该环境症状误归为协议 BUG。
 
+### 1.2c 2026-10-17 网络与低频 CLI 加固
+
+- 上批已提交 `023321b`，作者和提交者均为 `Codex <codex@openai.com>`。
+- 网页与搜索响应在流式读取时按解压后的字节数限长（默认 2 MiB），不依赖 Content-Length。网页标注截断，provider 的 JSON/SSE 超限拒绝解析，并取消原响应体；不等待可能挂起的取消回调。
+- 每次 HTTP 请求独立使用 30 秒完整期限，覆盖 DNS、所有重定向、响应头和最终正文；父取消同时生效。重定向/HTTP 错误/晚到响应主动取消，超时正确进入 provider fallback；共享 Exa 初始化的其他调用者可以独立停止等待。
+- 生产路径的 Herdr gate、创建/改名/聚焦、进程检查、通知、显式中断、续跑交接、删除前检查、TTL/quit 与孤儿回收全部改为异步 CLI。同步 API 仅保留给旧探针/兼容调用，未宣称所有同步文件系统操作都已消除。
+- 存活检查合并为工作区后台探测；清扫在整个异步周期内合并，不能碰 `mine`/`owned-live`/未知进程。TTL 与 quit 共享一次关闭，旧回收 epoch 不得释放新 writer；等待标记合并最新值，终态标记不会被旧标记覆盖。创建过程中取消会等到 tab 身份返回后回收，不再启动孩子。
+- 代理/fake-IP 显式信任规则不变；连接层 DNS 绑定仍见 §2.6。仅用隔离数据、伪 Herdr 和临时进程验证，未连接真实会话或进行真实 TUI probe。最初验证借助临时 paths/resolve hook 指向本机已安装的 1.3.0；收尾检测到并行工作修改 `scripts/link-pi-types.sh` 并修复依赖 symlink，原样保留，非本轮写入。
+- 最终全量 857/857 通过（0 fail / 0 skip，约 108 秒）；类型链接恢复后再次通过标准 `npm test`（857/857，约 110 秒）。typecheck、角色生成无漂移、`git diff --check` 通过。另行复测聚焦失败降级与共享回收路径 4/4 通过。
+
 ### 1.3 闸门命令（仅用户明确要求验证后执行）
 - 常规：`npm test`（生成角色 fallback + typecheck + 全部单测）· `npm run verify:test-temp-clean`（真实 `/tmp` 台账零泄漏）·
   `npm run verify:install`（path source 包登记无重复加载）。
@@ -91,11 +101,9 @@
 若是真人手动关的/按了 ESC，这条直接删；若不是，说明有东西在关**活孩子**的 pane（嫌疑：跨进程 claim 清扫把 `owned-live`
 误判，或别的 pi 会话 sweep 越界），要用 `probe:pane` 的“别人家活 tab”分区复现后再单开一条。
 
-### 2.6 扫描后尚待处理的网络与低频阻塞问题
+### 2.6 连接层 DNS 绑定仍待处理
 
-1. `librarian-tools.ts` 的 `web_fetch` 在 `arrayBuffer()` 完整接收后才限长，provider 的 `text()` 也未做流式字节上限；超大/持续响应仍可能耗尽内存。后续应把大小限制前移到读取阶段，并验证停止读取和取消响应体。
-2. `fetchSafeUrl` 的 DNS 校验与实际 fetch 连接不是同一次解析，且没有独立于父 wall budget 的完整请求期限；DNS 挂起、慢 body、重定向响应体回收仍需专门回归。代理/fake-IP 的显式信任语义不能被修复顺手改变。
-3. 本批移除了监督/启动的高频同步 CLI，但 TTL/quit、续跑交接、少数显式中断及 UI 入口仍有同步 Herdr 调用；Herdr 慢响应时仍可能产生低频卡顿。未宣称所有同步路径已消除。
+`fetchSafeUrl` 的安全校验与原生 fetch 的实际连接仍可能分别解析 DNS，存在 rebinding 窗口；完整期限与流式限长不等于连接绑定。需要可配置 lookup 的连接层及代理路径的配套实现和回归，不能用改写 URL 到 IP（破坏 TLS/SNI），或绕开现有代理/fake-IP 显式信任语义来假装修复。本轮未更换网络传输或新增依赖，此项保留。
 
 ## 3. 未做的 Feature
 

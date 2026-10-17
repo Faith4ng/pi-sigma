@@ -155,23 +155,23 @@ test("history viewing copies the transcript to a new identity and cannot append 
   } finally { rmSync(snapshot); }
 });
 
-test("transcript handover refuses active, human, failed-close and unconfirmed writers", () => {
+test("transcript handover refuses active, human, failed-close and unconfirmed writers", async () => {
   const path = join(tempDir("sigma-writer-handover-"), "child.jsonl");
   let live = true, closes = 0, status = "working", label = "✓ explorer", fail = false, confirm = true;
   const herdr: any = { available: true, owned: { claimTab() {}, releaseTab() {} },
-    listTabs: () => [{ tab_id: "test-tab", label }],
-    listAgents: () => live ? [{ tab_id: "test-tab", agent_status: status, agent_session: { value: path } }] : [],
-    closeTab: () => { closes++; if (fail) throw new Error("close failed"); if (confirm) live = false; } };
-  assert.throws(() => releaseTranscriptOwner(herdr, path), /still active/);
+    listTabsAsync: () => [{ tab_id: "test-tab", label }],
+    listAgentsAsync: () => live ? [{ tab_id: "test-tab", agent_status: status, agent_session: { value: path } }] : [],
+    closeTabAsync: () => { closes++; if (fail) throw new Error("close failed"); if (confirm) live = false; } };
+  await assert.rejects(() => releaseTranscriptOwner(herdr, path), /still active/);
   assert.equal(closes, 0);
   status = "idle"; label = "human";
-  assert.throws(() => releaseTranscriptOwner(herdr, path), /human-owned/);
+  await assert.rejects(() => releaseTranscriptOwner(herdr, path), /human-owned/);
   label = "↺ explorer"; fail = true;
-  assert.throws(() => releaseTranscriptOwner(herdr, path), /resume refused/);
+  await assert.rejects(() => releaseTranscriptOwner(herdr, path), /resume refused/);
   fail = false; confirm = false;
-  assert.throws(() => releaseTranscriptOwner(herdr, path), /still has a live writer/);
+  await assert.rejects(() => releaseTranscriptOwner(herdr, path), /still has a live writer/);
   confirm = true;
-  assert.deepEqual(releaseTranscriptOwner(herdr, path).closed, [label]);
+  assert.deepEqual((await releaseTranscriptOwner(herdr, path)).closed, [label]);
 });
 
 test("TTL and host quit preserve a retained child manually returned to working", async () => {
@@ -179,19 +179,19 @@ test("TTL and host quit preserve a retained child manually returned to working",
   const originalTmp = process.env.PI_SIGMA_TMP_ROOT;
   process.env.PI_SIGMA_TMP_ROOT = root;
   let status = "working", closes = 0, releases = 0;
-  const herdr: any = { available: true, get: () => ({ agent_status: status }),
-    quit: () => { throw new Error("must never type /quit"); }, closeTab: () => { closes++; } };
+  const herdr: any = { available: true, getAsync: () => ({ agent_status: status }),
+    quit: () => { throw new Error("must never type /quit"); }, closeTabAsync: () => { closes++; } };
   try {
     __test__.retainFinishedChildTab(herdr, "test-agent", "test-retained", 5, undefined,
       { sessionPath: join(root, "child.jsonl"), releaseWriter: () => releases++ });
     await delay(20);
     assert.equal(closes, 0);
-    __test__.closeLater(herdr, "test-agent", "test-retained", 0, undefined, true);
+    await __test__.closeLater(herdr, "test-agent", "test-retained", 0, undefined, true);
     const { closeRetainedChildTabsOnExit } = await import("../runtime/pane-runner.ts");
-    closeRetainedChildTabsOnExit();
+    await closeRetainedChildTabsOnExit();
     assert.equal(closes, 0); assert.equal(releases, 0);
     status = "idle";
-    closeRetainedChildTabsOnExit();
+    await closeRetainedChildTabsOnExit();
     assert.equal(closes, 1); assert.equal(releases, 1);
   } finally {
     if (originalTmp === undefined) delete process.env.PI_SIGMA_TMP_ROOT; else process.env.PI_SIGMA_TMP_ROOT = originalTmp;
@@ -289,7 +289,7 @@ test("unavailable trash preserves every source file and never falls back to perm
   assert.equal(readFileSync(path, "utf8"), "original session");
 });
 
-for (const stage of ["startup", "delivery", "wall budget"] as const) {
+for (const stage of ["tab creation", "startup", "delivery", "wall budget"] as const) {
   test(`runner stops promptly during ${stage} and retires the created surface`, async (t) => {
     const root = tempDir("sigma-runner-cancel-"), entered = deferred<void>(), hold = deferred<boolean>();
     const controller = new AbortController();
@@ -297,10 +297,13 @@ for (const stage of ["startup", "delivery", "wall budget"] as const) {
     process.env.PI_SIGMA_TMP_ROOT = root;
     let launched = 0, closed = 0, prompts = 0;
     const herdr: any = { available: true, context: { socketPath: join(root, "fake.sock") },
-      snapshot: () => ({ panes: [] }), listTabs: () => [], listAgents: () => [],
+      snapshotAsync: () => ({ panes: [] }), listTabsAsync: () => [], listAgentsAsync: () => [],
       owned: { claimTab() {}, releaseTab() {} },
-      createChildTab: () => ({ tab: { tab_id: "wTest:tCancel" }, pane: { pane_id: "wTest:pCancel" } }),
-      closeTab: () => { closed++; }, renamePane() {}, processInfo: () => ({}),
+      createChildTabAsync: async () => {
+        if (stage === "tab creation") { entered.resolve(); await hold.promise; }
+        return { tab: { tab_id: "wTest:tCancel" }, pane: { pane_id: "wTest:pCancel" } };
+      },
+      closeTabAsync: () => { closed++; }, renamePaneAsync() {}, processInfoAsync: () => ({}),
       runInPaneUntil: async () => { if (stage !== "delivery") { entered.resolve(); return hold.promise; } return true; },
       runInPaneAsync: async () => { launched++; }, getAsync: async () => ({ name: "fake", agent_status: "idle" }),
       promptAsync: async () => { prompts++; entered.resolve(); await hold.promise; },
@@ -317,6 +320,10 @@ for (const stage of ["startup", "delivery", "wall budget"] as const) {
     await entered.promise;
     const started = Date.now();
     if (stage !== "wall budget") controller.abort();
+    if (stage === "tab creation") {
+      assert.equal(closed, 0, "wait for the created surface identity before retiring it");
+      hold.resolve(true);
+    }
     const settled = await running;
     assert.ok(Date.now() - started < 1_000, "does not wait for startup/delivery RPC timeout");
     assert.equal(settled.cancelled, stage !== "wall budget");
