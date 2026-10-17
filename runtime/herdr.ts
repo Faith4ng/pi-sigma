@@ -1228,7 +1228,8 @@ interface Pending {
 const MAX_RECONNECT_ATTEMPTS = 8 as const;
 
 /**
- * Long-lived NDJSON client used for subscriptions and low-latency reads.
+ * NDJSON client. A subscribed connection is an event-only stream in real
+ * Herdr; authoritative reads use separate clients or CLI calls.
  *
  * Measured gotchas encoded here (DESIGN-v2 §14 修正①②⑨⑩):
  *  - the `pane_id` field inside a subscription is **accepted but not enforced**;
@@ -1264,6 +1265,11 @@ export class HerdrSocket extends EventEmitter {
   private reconnectDelayMs = 1_000;
   private reconnectAttempts = 0;
   private readonly subscriptions: Subscription[] = [];
+  private subscriptionVersion = 0;
+  private subscribedVersion = -1;
+  private subscribedSocket: net.Socket | null = null;
+  private subscriptionReply: any;
+  private subscriptionUpdate: Promise<unknown> = Promise.resolve();
 
   constructor(socketPath: string = process.env.HERDR_SOCKET_PATH ?? "") {
     super();
@@ -1307,8 +1313,8 @@ export class HerdrSocket extends EventEmitter {
         socket.on("close", () => this.handleClose(socket));
         const restoreSubscriptions = this.everConnected;
         this.everConnected = true;
-        const ready = restoreSubscriptions && this.subscriptions.length
-          ? this.request("events.subscribe", { subscriptions: this.subscriptions.map((subscription) => ({ ...subscription })) })
+        const ready = this.subscriptions.length
+          ? this.sendSubscriptions(socket)
           : Promise.resolve();
         void ready.then(() => {
           if (this.closed || this.socket !== socket || socket.destroyed) {
@@ -1457,9 +1463,33 @@ export class HerdrSocket extends EventEmitter {
     for (const subscription of subscriptions) {
       if (!this.subscriptions.some((existing) => existing.type === subscription.type && existing.pane_id === subscription.pane_id)) {
         this.subscriptions.push({ ...subscription });
+        this.subscriptionVersion++;
       }
     }
-    return this.request("events.subscribe", { subscriptions: this.subscriptions.map((subscription) => ({ ...subscription })) });
+    const work = this.subscriptionUpdate.then(async () => {
+      await this.connect();
+      if (this.subscribedSocket === this.socket && this.subscribedVersion === this.subscriptionVersion) return this.subscriptionReply;
+      if (this.subscribedSocket === this.socket) {
+        // Real Herdr turns this connection into an event-only stream. Sending
+        // a second subscribe (or any RPC) closes it, so update the union on a
+        // fresh transport, not by issuing a second command to the stream.
+        this.socket!.destroy();
+        await this.connect();
+      } else {
+        await this.sendSubscriptions(this.socket!);
+      }
+      return this.subscriptionReply;
+    });
+    this.subscriptionUpdate = work.catch(() => {});
+    return work;
+  }
+
+  private sendSubscriptions(socket: net.Socket): Promise<any> {
+    this.subscribedSocket = socket;
+    this.subscribedVersion = this.subscriptionVersion;
+    return this.request("events.subscribe", { subscriptions: this.subscriptions.map((subscription) => ({ ...subscription })) })
+      .then((reply) => { if (this.socket === socket) this.subscriptionReply = reply; return reply; })
+      .catch((error) => { socket.destroy(); throw error; });
   }
 
   request(method: string, params: Record<string, unknown> = {}, timeoutMs = 30_000): Promise<any> {
@@ -1475,6 +1505,10 @@ export class HerdrSocket extends EventEmitter {
         this.connect()
           .then(() => this.request(method, params, timeoutMs))
           .then(resolve, reject);
+        return;
+      }
+      if (this.subscribedSocket === socket && method !== "events.subscribe") {
+        reject(new HerdrError("herdr subscription connections are event-only; use a separate client for RPC", "event_stream_only"));
         return;
       }
       const timer = setTimeout(() => {

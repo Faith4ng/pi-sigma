@@ -110,6 +110,7 @@
 2. V11：真实 Pi TUI / 生产 pane runner 的 188,422 字节中文、emoji、首尾空白报告，与完整可解析 JSONL 及返回报告 SHA-256 一致；同文件续跑只新增一条 user 消息。这是明确大小的样本，不是任意长度或渲染帧率保证。
 3. V12：真实 `confirm/select/input/editor/custom` 全部观察到 child-owned 等待标签、SDK start/end 配对及 Escape 取消；测试组件无真实权限或模型调用。上游 `custom()` 不带 title，因此仍归 `sigma:prompt`。
 4. 可复跑：`node scripts/probe-local-acceptance.ts`，私有配置 + 仅 loopback 的确定性 provider，不读写用户认证/设置，不调用付费模型，不注入生产扩展白名单。最新成功证据位于 `/tmp/pi-sigma/local-acceptance-olt1C0/result.json`（11 项通过，含下方角色 TUI 生命周期）；只回收本次创建的精确 tab/workspace。
+5. 真机发现 Herdr 把已订阅连接切为事件专用流，再发 RPC 或订阅会直接断开。订阅现在串行合并，并在新连接发送完整 union，重连只订阅一次；误用 RPC 在本地明确拒绝，不破坏活动流。真实客户端两次订阅均确认；socket/协议/验收保护共 49 项回归及 typecheck 通过。
 
 ### 2.3 已知边界（不是待修，但也别当成"已加固"）
 1. **fixer 的 `run` = 本用户的全部权限**：`node <自造脚本>` 以完整 OS 用户权限运行，删写根外的路径、读 `auth.json`/`.ssh` 都不受 read/write roots 约束（`npm`/`git`/`herdr` 走 argv 白名单，其中 `npm` 已注入 `--ignore-scripts` 关掉 `pre*`/`post*` 生命周期钩子——hook 串由 shell 解释，这是 2026-09 收紧的一处）。

@@ -10,8 +10,11 @@ class Transport extends EventEmitter {
   destroyed = false;
   writes: any[] = [];
   autoReply = true;
+  eventStream = false;
   write(raw: string, callback?: (error?: Error) => void) {
     const request = JSON.parse(raw);
+    if (this.eventStream) { this.destroy(); callback?.(); return true; }
+    if (request.method === "events.subscribe") this.eventStream = true;
     this.writes.push(request);
     if (this.autoReply) queueMicrotask(() => this.emit("data", Buffer.from(JSON.stringify({ id: request.id, result: { ok: true } }) + "\n")));
     callback?.();
@@ -23,10 +26,12 @@ class Transport extends EventEmitter {
   }
 }
 
-function setup(t: Parameters<Parameters<typeof test>[1]>[0]) {
+function setup(t: Parameters<Parameters<typeof test>[1]>[0], autoConnect = false) {
   const transports: Transport[] = [];
   t.mock.method(net, "createConnection", (() => {
-    const transport = new Transport(); transports.push(transport); return transport;
+    const transport = new Transport(); transports.push(transport);
+    if (autoConnect) queueMicrotask(() => transport.emit("connect"));
+    return transport;
   }) as unknown as typeof net.createConnection);
   const client = new HerdrSocket("/tmp/synthetic-herdr-socket");
   t.after(() => client.close());
@@ -114,7 +119,7 @@ test("late close and data from the old transport settle only its RPCs, never the
 });
 
 test("subscriptions retain every distinct pane through reconnect and are not aliased to caller objects", async (t) => {
-  const h = setup(t); await h.connect();
+  const h = setup(t, true); await h.connect();
   const first = { type: "pane.agent_status_changed" as const, pane_id: "first" };
   await h.client.subscribe([first]);
   first.pane_id = "mutated outside";
@@ -124,18 +129,49 @@ test("subscriptions retain every distinct pane through reconnect and are not ali
     { type: "pane.agent_status_changed", pane_id: "first" },
     { type: "pane.agent_status_changed", pane_id: "second" },
   ];
-  assert.deepEqual(h.transports[0].writes.at(-1).params.subscriptions, expected);
-  h.transports[0].destroy(); await nextTurn(); await h.connect();
-  assert.equal(h.transports[1].writes.length, 1, "exactly one subscription restore");
-  assert.deepEqual(h.transports[1].writes[0].params.subscriptions, expected);
+  assert.equal(h.transports.length, 2, "a changed union requires a fresh event-only connection; a duplicate needs none");
+  assert.deepEqual(h.transports.at(-1)!.writes.at(-1).params.subscriptions, expected);
+  h.transports.at(-1)!.destroy(); await nextTurn(); await h.connect();
+  assert.equal(h.transports.at(-1)!.writes.length, 1, "exactly one subscription restore");
+  assert.deepEqual(h.transports.at(-1)!.writes[0].params.subscriptions, expected);
 });
 
 test("the first subscribe on a disconnected client sends one request, not duplicate implicit subscriptions", async (t) => {
   const h = setup(t);
   const subscribing = h.client.subscribe([{ type: "pane.exited" }]);
+  await nextTurn();
   h.transports[0].emit("connect");
   await subscribing;
   assert.equal(h.transports[0].writes.length, 1);
+});
+
+test("subscribe after a previous connection died restores once, never sends a second command to the event stream", async (t) => {
+  const h = setup(t, true); await h.connect();
+  h.transports[0].destroy(); await nextTurn();
+  await h.client.subscribe([{ type: "pane.exited" }]);
+  assert.equal(h.transports.length, 2);
+  assert.equal(h.transports[1].writes.length, 1);
+  assert.equal(h.transports[1].destroyed, false);
+});
+
+test("concurrent subscription additions coalesce into one union before dialing", async (t) => {
+  const h = setup(t, true);
+  await Promise.all([
+    h.client.subscribe([{ type: "pane.exited" }]),
+    h.client.subscribe([{ type: "tab.closed" }]),
+    h.client.subscribe([{ type: "tab.closed" }]),
+  ]);
+  assert.equal(h.transports.length, 1);
+  assert.equal(h.transports[0].writes.length, 1);
+  assert.deepEqual(h.transports[0].writes[0].params.subscriptions, [{ type: "pane.exited" }, { type: "tab.closed" }]);
+});
+
+test("an RPC on an event-only stream fails locally without destroying a live subscription", async (t) => {
+  const h = setup(t, true);
+  await h.client.subscribe([{ type: "pane.exited" }]);
+  await assert.rejects(h.client.request("session.snapshot"), (error: any) => error.code === "event_stream_only");
+  assert.equal(h.transports[0].writes.length, 1);
+  assert.equal(h.transports[0].destroyed, false);
 });
 
 test("reconnect waits for subscription acknowledgement before reporting recovery, including explicit connect", async (t) => {
