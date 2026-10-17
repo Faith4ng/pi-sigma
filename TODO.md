@@ -119,6 +119,11 @@
 12. 真实 explorer 的 `read` 拒绝 fixture `.env`，无 glob 目录 `grep` 返回窄查询诊断，按诊断提供安全文件 glob 后正常读回证据；三次工具响应均不泄露虚构秘密，原文件不变。fixture workspace 独立于 `/tmp/pi-sigma` 私有 scratch 命名空间，未放宽守卫或读取用户秘密。25 项真实验收、10 项验收工具保护及 typecheck 通过。
 13. 两个 stalled A/B npm alias 原用分号，首臂失败会被后臂成功掩盖；现用 `&&`，任一臂失败即保留非零退出。6 项纯 shell 回归验证首败短路、次败传播及双成功，兼容 npm 与直调 node 两种入口，不启动真实模型或 pane。
 14. `node scripts/probe-reclaim-acceptance.ts` 使用两份新建 Herdr workspace、私有 claims 和真实独立属主进程（不启动 Pi/模型），实测 live foreign / mine / unclaimed 均保留；属主退出后只回收本地孤儿，另一 workspace 的真实 tab 仍保护其 stale claim，再由所属 workspace 回收。3 项通过：`/tmp/pi-sigma/reclaim-acceptance-PULMkV/result.json`。精确身份清理，兼容 Herdr 自动移除空 workspace；首次夹具清理失败遗留的唯一 shell 也已按已知 ID + 原始 cwd + zsh 复核后关闭，未触及用户 tab。
+15. **2026-10-18 真实输入/滚轮压力验收**：`python3 scripts/probe-responsiveness.py --server-binary /home/oyxl/.local/share/herdr/local-backups/focus-20261018-b3ta27/herdr --native-abort` 通过。使用实际安装的修复版客户端、备份旧后台、真实 Pi 1.3.0 / 生产 pi-sigma，分别覆盖原生全屏与 open-tui 全屏；每种界面均实际派发三个持续流式输出的子进程，父/子每路约 85–89 kB 输出，模型响应仅来自 loopback 确定性 provider。共 100 次按键、24 次滚轮；后者检查真实 VT 画面的编号顶行向旧消息移动，不以 raw ANSI 子串或工具状态冒充回显。最新证据 `/tmp/pi-sigma/responsiveness-9nar03xn/result.json`：并行输出时按键回显 P95 原生 109.31ms / open-tui 92.02ms，最慢 120.92ms；滚轮 P95/最慢分别 128.26ms / 118.27ms。前一轮亦通过，但不挑较快一轮代替复测结果。
+   - 同一私有服务上的完整父扩展 native-abort 三项再次通过，证据 `/tmp/pi-sigma/responsiveness-9nar03xn/tmp/pi-sigma/native-abort-qyTe6h/result.json`；原生 ESC、reload 与关闭已中断孩子后仍仅一个 attempt、一次交付，没有父/子自动重启。压力测试两种界面各自也检查了父原生 ESC 后 2.5 秒无新增编排请求。
+   - 测量保护：先建立唯一 editor 前缀并要求输入后的新画面；滚轮先退出 follow-bottom，再测逐次向上位移，避免新增输出与首个滚动相抵造成假失败。固定测试会话名排除 Pi 的自动命名请求；实际抓到的额外请求正文是 `Name this session from the transcript below`、不含工具，不是子 agent 重启。仅改 fixture，不关闭用户命名功能或削弱运行时中断策略。`test/responsiveness-probe.test.ts` 覆盖旧画面、缺回显及空/非法样本拒绝；C 观察器自测重建部分重绘。
+   - 重放需 Python 3、C 编译器，以及 `--herdr-source` 指定源码中已构建的 libghostty-vt 静态库；不安装额外 Python 包。探针的配置、台账、scratch、claims 与 provider 均隔离；私有进程退出，测试早期失败留下的 12 个自建共享 scratch 和对应空/任务台账已在确认属主退出后移入各次 evidence 的 `reclaimed/`，未删历史文件。未重启用户服务或向用户现有 pane 发测试输入。
+   - 边界：这是实际 WSL PTY → Pi → Herdr VT 输出测量，不是 Windows Terminal GPU / 中文输入法 / 任意负载的验收。computer-use 技能明确禁止自动操作终端应用，本轮未绕过它做 Windows UI 注入；不据此声称所有卡顿来源已被排除。
 
 ### 2.3 已知边界（不是待修，但也别当成"已加固"）
 1. **fixer 的 `run` = 本用户的全部权限**：`node <自造脚本>` 以完整 OS 用户权限运行，删写根外的路径、读 `auth.json`/`.ssh` 都不受 read/write roots 约束（`npm`/`git`/`herdr` 走 argv 白名单，其中 `npm` 已注入 `--ignore-scripts` 关掉 `pre*`/`post*` 生命周期钩子——hook 串由 shell 解释，这是 2026-09 收紧的一处）。
@@ -147,7 +152,7 @@
 - 历史归因边界：这次 focus continuation 回归来自上游 `898f733f9`（2026-09-29），**不能用它解释更早的 2026-09-13 三次消失**。Herdr 关闭链路中未发现通用的约五分钟活 pane 回收器；agent 启动期限仅更新托管元数据，不能等同于 pane 自动关闭。现有回归证明当前输入缺陷已修，不补造历史关闭原因。
 - **2026-10-18 已授权安装**：用户明确同意切换后，以 `just build` 编译正式 release 优化版（3m43s），原子替换 `/home/oyxl/.local/bin/herdr`；未安装 debug 版、改配置或重启后台。旧版备份 `/home/oyxl/.local/share/herdr/local-backups/focus-20261018-b3ta27/herdr`，SHA-256 `14d9e8bc8b4a9e0118d77c32266f76d461f09b40342eb23752960bd89f59929d`；安装版 SHA-256 `1e7bec0e22d147ff337c1afd17f283b82204a57c8f0aebc7b1cc8a4181bb05b7`，与 release 产物一致。版本号仍为 0.9.5，此为本地补丁，不冒充上游发布。
 - 安装验收：备份旧版在独立 server/client PTY 中重现多发 `Esc [ I`（expected `[113,122]`，actual `[113,27,91,73,122]`）；release 产物及**实际安装客户端 + 备份旧版后台**均通过四项检查：split focus 不漏 Esc、真人 Esc 有效、精确关闭仅影响指定 pane、detach 不结束后台或剩余 pane。可复跑本机 `.local/verify-installed-focus.py <客户端路径> [--server-binary <后台路径>]`，新/旧混用证据目录 `/tmp/hfi-x5b_46bq`；只操作独立 socket 和测试自建表面，测试进程均已退出。安装后真实 `herdr status` 协议 22 / endpoint generation 1 兼容，原后台 PID 1064 与原客户端 PID 1063 未变，后台 executable hash 仍为备份旧版。
-- **修复版已在真实客户端生效**：安装后旧客户端 PID 1063 退出，后续只读复核发现新的交互客户端 PID 174076（`pts/2`）；`/proc/174076/exe` 的 SHA-256 与上述安装版完全一致，确认不是仅替换磁盘文件。原后台 PID 1064 及旧 executable hash 未变，无需重启后台即可应用客户端输入修复。尚待用户反馈 Working/输出时打字与滚轮的实际体验，不把进程 hash 或隔离回归当作主观流畅度证明；历史三次关闭也仍未唯一归因。以后换客户端可用 `Ctrl+B` 松开后按 `q` detach，再运行 `herdr`，不是关闭 pane。
+- **修复版已在真实客户端生效**：安装后旧客户端 PID 1063 退出，后续只读复核发现新的交互客户端 PID 174076（`pts/2`）；`/proc/174076/exe` 的 SHA-256 与上述安装版完全一致，确认不是仅替换磁盘文件。原后台 PID 1064 及旧 executable hash 未变，无需重启后台即可应用客户端输入修复。按用户“你来测试”的要求，现已以代理实测覆盖 Working/输出时按键与滚轮链路（§2.2 第 15 项），不再把此项只留给用户手动验收；不把进程 hash 或 PTY 测量冒充 Windows GPU/输入法及主观流畅度证明。历史三次关闭也仍未唯一归因。以后换客户端可用 `Ctrl+B` 松开后按 `q` detach，再运行 `herdr`，不是关闭 pane。
 
 ## 3. 未做的 Feature
 
@@ -306,5 +311,7 @@ git show $D^:doc/pi-agent-constraints-hardening-report.md  # 硬约束固化报�
 | 角色 tab 交互 | 真实 Pi TUI provider/model 搜索、逐轴/逐范围编辑、来源与遮盖提示、只清所选角色且保留其他角色及非角色 tab；`sigma-role-ui` / `role-settings` 覆盖持久失败提示等不宜在用户终端制造的故障。 |
 
 最终门禁（2026-10-17）：`node scripts/verify-test-temp-clean.ts` 完整执行类型检查、角色生成漂移检查与 **923/923** 测试，0 fail / 0 skip，约 131 秒；新增测试目录 0、共享 claim 0。安装登记与 `git diff --check` 通过。真实验收分别为 local 25 项、完整父扩展 native-abort 3 项、跨进程回收 3 项（路径见 §2.2），其私有 claim 均已清空，创建的已知表面均回收；没有启动付费模型、重启用户服务或清理历史 evidence 目录。§2.1/§2.5 的历史唯一根因仍缺证据，不标作“全部 BUG 已彻底修复”；§3 暂缓项及 §2.3/§2.4 已知取舍原样保留。
+
+本轮复核门禁（2026-10-18）：新增输入测量防误判回归后，`node scripts/verify-test-temp-clean.ts` 再次完成 **924/924**，0 fail / 0 skip，约 161 秒；角色无漂移、typecheck、临时目录 0 新增泄漏、共享 claim 0 新增。第一次 924 项本身也全过，但资源快照与另一个实际 `node --test` runner（PID 181441）重叠，看到的三个目录随后自行消失；确认该 runner 退出后重跑得到上述严格门禁通过，没有修改忽略名单或把第一次误报当成 runtime 泄漏修复。§2.2 第 15 项真实压力/原生中断已跑通两轮；另在真实 Pi 已启动时对**私有验收控制器**发 SIGTERM，确认非零退出且自建 server/client 均退出（`/tmp/pi-sigma/responsiveness-6ig0aw5z`），测量保护单测再次 1/1。安装登记与 diff 检查通过。用户原 server/client PID 1064/174076 与各自 executable hash 保持不变。
 
 **本轮不做**：§3 暂缓功能、沙箱实现/安装/探测；也不增加自动角色路由、嵌套、模型竞赛、复杂调度、新 dashboard 或通用 stalled/blocked 框架。用户已明确授权待修 BUG 与现有功能验收，§2 环境验收不再排除。
