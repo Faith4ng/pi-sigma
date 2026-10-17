@@ -387,14 +387,12 @@ export function pendingToolCallEntry(entries: TranscriptEntry[]): TranscriptEntr
  * `fixer-exec.ts` always emits both fields together for an aborted run result,
  * so require the stable pair rather than accepting an arbitrary truthy detail.
  */
-function interruptEvidenceRecordCount(entries: TranscriptEntry[]): number {
-  return entries.filter((entry) => {
-    if (entry.type !== "message") return false;
-    if (entry.message?.role === "assistant") return entry.message.stopReason === "aborted";
-    return entry.message?.role === "toolResult"
-      && entry.message?.details?.aborted === true
-      && entry.message?.details?.status === "aborted";
-  }).length;
+function isInterruptEvidenceRecord(entry: TranscriptEntry): boolean {
+  if (entry.type !== "message") return false;
+  if (entry.message?.role === "assistant") return entry.message.stopReason === "aborted";
+  return entry.message?.role === "toolResult"
+    && entry.message?.details?.aborted === true
+    && entry.message?.details?.status === "aborted";
 }
 
 /** Text of the last assistant message, but only when nothing is unresolved. */
@@ -408,6 +406,9 @@ export function lastSettledReport(entries: TranscriptEntry[]): string | null {
   if (!newest || newest.message?.role !== "assistant") return null;
 
   const message = newest.message;
+  // Real Pi preserves already-generated text on aborted/error messages. A
+  // nonempty partial body is not a settled answer and must never complete work.
+  if (message.stopReason === "aborted" || message.stopReason === "error") return null;
   const blocks = Array.isArray(message.content) ? message.content : [];
   // An assistant message that ends in a tool call is mid-work, not a report.
   // One definition with the supervisor's fallback activity evidence — see
@@ -1751,7 +1752,8 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
     return snapshot.entries;
   };
   const transcriptUsers = async (): Promise<string[]> => userMessages(await transcriptEntries());
-  const userCountBeforeDelivery = (await transcriptUsers()).length;
+  const entriesBeforeDelivery = await transcriptEntries();
+  const userCountBeforeDelivery = userMessages(entriesBeforeDelivery).length;
   const promptLanded = async () => (await transcriptUsers()).length > userCountBeforeDelivery;
   // A *resumed* session restores its transcript before the TUI can accept input,
   // and a prompt sent during that window disappears without any error (D17).
@@ -1831,7 +1833,10 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
   // All state is per-run memory. The authority is a newly appended structured
   // interruption record (assistant-aborted or toolResult-aborted), regardless
   // of whether it came from this closure's ESC or a human pressing ESC.
-  let interruptScanEntryCount = (await transcriptEntries()).length;
+  // Start before delivery, not after its receipt: a fast native Escape can be
+  // persisted before delivery polling returns. Existing resume history is not
+  // fresh evidence; records appended during this dispatch are.
+  let interruptScanEntryCount = entriesBeforeDelivery.length;
   let interruptedAt: number | null = null;
   let confirmedInterrupt = false;
   let interruptedEntryCount = 0;
@@ -1849,10 +1854,12 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
       interruptCallEvidenceDeadlineMs = null;
     }
     const entries = await transcriptEntries();
-    const additions = entries.slice(interruptScanEntryCount);
+    const indices: number[] = [];
+    for (let index = interruptScanEntryCount; index < entries.length; index++) {
+      if (isInterruptEvidenceRecord(entries[index])) indices.push(index);
+    }
     interruptScanEntryCount = entries.length;
-    const count = interruptEvidenceRecordCount(additions);
-    if (count === 0) {
+    if (indices.length === 0) {
       // Once a newer user turn exists, an old manual ESC is no longer an
       // "already interrupted" answer to a future explicit interrupt call.
       if (unclaimedTranscriptInterrupt && userMessages(entries.slice(interruptedEntryCount)).length > 0) {
@@ -1862,7 +1869,7 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
     }
 
     let latest: "this-call" | "transcript-evidence" = "transcript-evidence";
-    for (let index = 0; index < count; index += 1) {
+    for (const index of indices) {
       // Only the first structured interruption record observed before the
       // deadline belongs to this call. Consuming it clears the claim
       // immediately; any additional records in the same scan are independent
@@ -1874,10 +1881,17 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
       // The observed timestamp is useful for progress. This physical JSONL
       // boundary is stronger for correctness: malformed/missing entry timestamps
       // cannot let pre-interrupt assistant text become the final report.
-      interruptedEntryCount = entries.length;
+      // Preserve a user/final answer already appended AFTER this abort in the
+      // same read; the end of the polling batch is not the interruption edge.
+      interruptedEntryCount = index + 1;
       interruptHoldNoted = false;
       unclaimedTranscriptInterrupt = attributedTo === "transcript-evidence";
       options.onInterrupted?.({ at: new Date(interruptedAt).toISOString(), attributedTo });
+    }
+    if (userMessages(entries.slice(interruptedEntryCount)).length > 0) {
+      unclaimedTranscriptInterrupt = false;
+      wake();
+      return null;
     }
     wake();
     return latest;

@@ -113,6 +113,8 @@
 5. 真机发现 Herdr 把已订阅连接切为事件专用流，再发 RPC 或订阅会直接断开。订阅现在串行合并，并在新连接发送完整 union，重连只订阅一次；误用 RPC 在本地明确拒绝，不破坏活动流。真实客户端两次订阅均确认；socket/协议/验收保护共 49 项回归及 typecheck 通过。
 6. 真实生产 TaskManager + pane runner + Pi 流式进程取消验收通过：取消前登记 terminal waiter，确认实际 attempt 收尾为 cancelled，等待额外重试窗口后仍仅一个 attempt、没有第二次 provider 请求。fixture scratch 只有在已知 writer 收尾后才删除；父会话 abort 的显示/唤醒策略仍由既有隔离集成回归证明，不把这里的显式 cancel 冒充 native 父 ESC 全链路。
 7. `/live` 内嵌转录视图仍曾每 500ms 同步全读 JSONL，且渲染时重复扫描目录。现为异步有界显示读取（尾部 2 MiB / 最多 4000 渲染行，超限明确提示）、已知路径/未变文件缓存、单次在飞与最新选择合并；切换/重试/关闭不接受旧读取结果。JSON 标量不再使视图抛错；权威监督、原始 transcript 与报告 artifact 不改写。新增 8 项读取/竞态回归，连同 live 选择/等待测试共 21/21 通过，typecheck 通过。真实 Pi TUI 使用 3 MiB JSONL 验证尾部/限长提示、prompt 切换与关闭；这条夹具的 manager record 是明确模拟的 terminal 展示记录，不冒充真实任务生命周期。
+8. 完整生产父扩展的原生中断验收发现：Pi 的 `stopReason: aborted` 会保留非空部分正文，旧 runner 会误收为 completed；投递期间快速中断还可能落进过晚建立的扫描基线。现拒绝 aborted/error 正文作为完成报告，扫描从投递前基线开始；中断 epoch 定位到实际记录，不再吞掉同一读取批次内后续的 user/最终答复。原始部分正文仍保留在 transcript，不改写历史 artifact。6 项新增回归、监督/报告/self_report 共 119/119 与 3 项探针保护通过，typecheck 通过。
+9. `node scripts/probe-native-abort.ts` 通过完整父 main + 实际 subagent 工具 + 真实父/子 Pi 流式进程验收：原生父 ESC 持久化停止状态；子原生 ESC 后保持暂停，父 reload 保留停止策略和一个 attempt；由属主关闭已中断子 pane 后只取消/交付一次，无父新回合或 sibling 重启。3 项成功证据位于 `/tmp/pi-sigma/native-abort-4Hk5GR/result.json`。每次使用独立 claim 命名空间、仅 loopback provider、私有配置与精确创建身份；未重启服务、未操作用户现有 pane。
 
 ### 2.3 已知边界（不是待修，但也别当成"已加固"）
 1. **fixer 的 `run` = 本用户的全部权限**：`node <自造脚本>` 以完整 OS 用户权限运行，删写根外的路径、读 `auth.json`/`.ssh` 都不受 read/write roots 约束（`npm`/`git`/`herdr` 走 argv 白名单，其中 `npm` 已注入 `--ignore-scripts` 关掉 `pre*`/`post*` 生命周期钩子——hook 串由 shell 解释，这是 2026-09 收紧的一处）。

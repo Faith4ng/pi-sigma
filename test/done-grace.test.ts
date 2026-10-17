@@ -83,7 +83,7 @@ function makeFake(
   sessionDir: string,
   sessionId: string,
   steps: Step[],
-  options: { appendAbortedOnInterrupt?: boolean; interruptEntries?: any[] } = {},
+  options: { appendAbortedOnInterrupt?: boolean; interruptEntries?: any[]; deliveryEntries?: any[]; historicalEntries?: any[] } = {},
 ): Fake {
   const statuses: string[] = [];
   const notes: string[] = [];
@@ -153,7 +153,7 @@ function makeFake(
     }),
     runInPaneUntil: async () => true,
     runInPane: () => {},
-    runInPaneAsync: async () => {},
+    runInPaneAsync: async () => { if (options.historicalEntries?.length) append(options.historicalEntries); },
     renamePaneAsync: async (_paneId: string, label: string) => {
       notes.push(`rename ${label}`);
     },
@@ -169,6 +169,7 @@ function makeFake(
     // `promptLanded()` hold — exactly the D17 rule the shipped code checks.
     promptAsync: async (_target: string, _prompt: string) => {
       append([user("the delivered task")]);
+      if (options.deliveryEntries?.length) append(options.deliveryEntries);
       delivered = true;
       cursor = -1; // the supervision loop starts at step 0
       return {};
@@ -192,6 +193,8 @@ function makeFake(
 }
 
 interface DriveOptions {
+  deliveryEntries?: any[];
+  historicalEntries?: any[];
   interruptAtStatus?: string;
   manualInterruptAtStatus?: string;
   manualBeforeInterruptCall?: boolean;
@@ -239,6 +242,8 @@ async function drive(steps: Step[], env: Record<string, string> = {}, driveOptio
   const fake = makeFake(sessionDir, sessionId, steps, {
     appendAbortedOnInterrupt: driveOptions.appendAbortedOnInterrupt,
     interruptEntries: driveOptions.interruptEntries,
+    deliveryEntries: driveOptions.deliveryEntries,
+    historicalEntries: driveOptions.historicalEntries,
   });
   __testOnly.herdrFactory = () => fake.herdr;
   __testOnly.socketFactory = () => fake.socket;
@@ -302,6 +307,46 @@ function envSnapshot(names: string[]): Record<string, string | undefined> {
 }
 
 // ── the defect ───────────────────────────────────────────────────────────────
+
+const partialAbort = () => ({ type: "message", message: { role: "assistant", stopReason: "aborted", content: [text("partial streamed answer")] } });
+
+test("native partial abort persisted during delivery is observed and cannot complete or retry the child", async () => {
+  const { result, interruptObservations } = await drive([
+    { status: "idle" }, { status: "idle", live: false },
+  ], {}, { deliveryEntries: [partialAbort()] });
+  assert.equal(result.cancelled, true, result.stderr);
+  assert.equal(result.exitCode, 130);
+  assert.equal(result.retryable, false);
+  assert.notEqual(result.report, "partial streamed answer");
+  assert.equal(interruptObservations.length, 1);
+});
+
+test("a nonempty native abort during supervision remains interrupted, not completed", async () => {
+  const { result, interruptObservations } = await drive([
+    { status: "working" }, { status: "idle", append: [partialAbort()] }, { status: "idle", live: false },
+  ]);
+  assert.equal(result.cancelled, true, result.stderr);
+  assert.equal(result.retryable, false);
+  assert.equal(interruptObservations.length, 1);
+});
+
+test("old resume interruption history is excluded while a fresh post-delivery answer still completes", async () => {
+  const { result, interruptObservations } = await drive([
+    { status: "idle", append: [assistant(text("fresh resumed answer"))] },
+  ], {}, { historicalEntries: [user("old task"), partialAbort()] });
+  assert.equal(result.report, "fresh resumed answer", result.stderr);
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(interruptObservations, []);
+});
+
+test("an abort and its fresh continuation in one polling batch preserve the later report", async () => {
+  const { result, interruptObservations } = await drive([
+    { status: "idle", append: [partialAbort(), user("continue"), assistant(text("fresh batched report"))] },
+  ], {}, { timeoutSeconds: 3 });
+  assert.equal(result.report, "fresh batched report", result.stderr);
+  assert.equal(result.exitCode, 0);
+  assert.equal(interruptObservations.length, 1);
+});
 
 test("reconnect re-primes the event watermark only from a snapshot requested after recovery", async () => {
   const { result, fake } = await drive([

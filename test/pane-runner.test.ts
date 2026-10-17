@@ -56,6 +56,14 @@ const toolCall = (name = "read") => ({ type: "toolCall", name, arguments: {} });
 const toolResult = (name = "read") => ({ type: "message", message: { role: "toolResult", toolName: name, content: [] } });
 const meta = () => ({ type: "model_change" });
 
+for (const stopReason of ["aborted", "error"]) {
+  test(`a real nonempty ${stopReason} assistant body is partial, never a settled report`, () => {
+    assert.equal(lastSettledReport([user("task"), { type: "message", message: {
+      role: "assistant", stopReason, content: [text("already streamed but unfinished")],
+    } }]), null);
+  });
+}
+
 async function withHermeticHerdr<T>(fn: () => T): Promise<T> {
   const socketPath = join(tempDir("pi-sigma-herdr-context-"), "herdr.sock");
   const previous = new Map(
