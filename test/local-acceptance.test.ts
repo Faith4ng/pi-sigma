@@ -6,10 +6,13 @@ const source = readFileSync(new URL("../scripts/probe-local-acceptance.ts", impo
 const fixture = readFileSync(new URL("../scripts/fixtures/acceptance-dialogs.ts", import.meta.url), "utf8");
 const parent = readFileSync(new URL("../scripts/fixtures/acceptance-parent.ts", import.meta.url), "utf8");
 const roles = readFileSync(new URL("../scripts/acceptance-role-ui.ts", import.meta.url), "utf8");
+const selfReports = readFileSync(new URL("../scripts/acceptance-self-report.ts", import.meta.url), "utf8");
 
 test("real acceptance keeps model config private and uses only a loopback fixture", () => {
   assert.match(source, /http:\/\/127\.0\.0\.1:/);
   assert.match(source, /PI_CODING_AGENT_DIR=.*shellQuote\(agentDir\)/);
+  assert.match(source, /process\.env\.PI_SIGMA_TMP_ROOT = join\(root, "claims"\)/);
+  assert.match(source, /export PI_SIGMA_TMP_ROOT=/);
   assert.match(source, /requests\.length, 2/);
   assert.match(source, /resumed\.sessionPath, result\.sessionPath/);
   assert.doesNotMatch(source, /__testOnly|process\.kill|\.quit\(/);
@@ -66,4 +69,14 @@ test("real live acceptance uses production rendering and explicitly labels its d
   assert.match(source, /limited to the last 2 MiB/);
   assert.match(source, /SIGMA-LIVE-LATEST/);
   assert.match(source, /phase === "live_closed"/);
+});
+
+test("real self-report acceptance covers all roles, tool-free freshness, durable raw artifacts and restored harvest", () => {
+  assert.match(selfReports, /for \(const role of ROLES\)/);
+  assert.match(source, /tool\.function\?\.name === "self_report"/);
+  assert.match(selfReports, /previous turn's declaration cannot leak/);
+  assert.match(selfReports, /readFileSync\(originalArtifact!/);
+  assert.match(selfReports, /new TaskManager\(managerOptions\)/);
+  assert.match(selfReports, /restored\.harvest\(ids\)/);
+  assert.match(source, /if \(surfacesClosed\) for \(const scratch of completedScratchRoots\)/);
 });

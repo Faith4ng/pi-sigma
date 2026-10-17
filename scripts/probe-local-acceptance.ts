@@ -19,6 +19,8 @@ import { TaskManager } from "../runtime/task-manager.ts";
 import { StateStore } from "../runtime/storage.ts";
 import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
 import { exerciseRoleAxes } from "./acceptance-role-ui.ts";
+import { exerciseSelfReports, SELF_REPORT_BODIES, WITHOUT_DECLARATION } from "./acceptance-self-report.ts";
+import { ROLES } from "../runtime/types.ts";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 async function until(check: () => boolean | Promise<boolean>, ms = 30_000): Promise<void> {
@@ -37,6 +39,7 @@ export async function main(): Promise<void> {
   const root = mkdtempSync(join(fixtureBase, "local-acceptance-"));
   const agentDir = join(root, "agent"); mkdirSync(agentDir);
   const sessions = join(root, "sessions"); mkdirSync(sessions);
+  process.env.PI_SIGMA_TMP_ROOT = join(root, "claims");
   process.env.HERDR_BIN_PATH ??= join(homedir(), ".local/bin/herdr");
   process.env.HERDR_SOCKET_PATH ??= join(homedir(), ".config/herdr/herdr.sock");
   const socketPath = process.env.HERDR_SOCKET_PATH;
@@ -50,12 +53,21 @@ export async function main(): Promise<void> {
       let raw = ""; for await (const chunk of req) raw += chunk;
       const body = JSON.parse(raw); assert.equal(body.model, "fixture");
       requests.push(String(body.messages.at(-1)?.content));
+      const userText = JSON.stringify(body.messages.filter((message: any) => message.role === "user").at(-1)?.content);
+      const skipDeclaration = userText?.includes("SIGMA_SELF_REPORT_SKIP");
+      const reportRole = skipDeclaration ? undefined : ROLES.find((role) => userText?.includes(`SIGMA_SELF_REPORT_${role}`));
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
       const send = (delta: unknown, finish_reason: string | null = null) => res.write(`data: ${JSON.stringify({
         id: "sigma-fixture", object: "chat.completion.chunk", created: 1, model: "fixture",
         choices: [{ index: 0, delta, finish_reason }],
       })}\n\n`);
       send({ role: "assistant" });
+      if (reportRole && body.messages.at(-1)?.role !== "tool") {
+        assert.ok(body.tools?.some((tool: any) => tool.function?.name === "self_report"));
+        send({ tool_calls: [{ index: 0, id: `self-${reportRole}`, type: "function", function: { name: "self_report",
+          arguments: JSON.stringify({ delivery: "completed", verification: "not_run" }) } }] });
+        send({}, "tool_calls"); res.end("data: [DONE]\n\n"); return;
+      }
       if (requests.at(-1)?.includes("SIGMA_ABORT_FIXTURE")) {
         send({ content: "Fixture generation is running; this is not a final report.\n" });
         const deadline = Date.now() + 30_000;
@@ -63,7 +75,8 @@ export async function main(): Promise<void> {
         if (!res.destroyed) { send({}, "stop"); res.end("data: [DONE]\n\n"); }
         return;
       }
-      const output = requests.length === 1 ? expected : "\tcontinued report\n\n";
+      const output = reportRole ? SELF_REPORT_BODIES[reportRole] : skipDeclaration ? WITHOUT_DECLARATION
+        : requests.length === 1 ? expected : "\tcontinued report\n\n";
       // Code point boundaries keep the fixture itself from corrupting emoji.
       const points = Array.from(output);
       for (let i = 0; i < points.length && !res.destroyed; i += 1024) {
@@ -83,7 +96,7 @@ export async function main(): Promise<void> {
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: provider, defaultModel: "fixture", packages: [] }));
   writeFileSync(join(agentDir, "auth.json"), "{}");
   const wrapper = join(root, "pi-fixture");
-  writeFileSync(wrapper, `#!/bin/sh\nexport PI_CODING_AGENT_DIR=${shellQuote(agentDir)}\nexec ${shellQuote(join(homedir(), ".local/bin/pi"))} "$@"\n`, { mode: 0o700 });
+  writeFileSync(wrapper, `#!/bin/sh\nexport PI_CODING_AGENT_DIR=${shellQuote(agentDir)}\nexport PI_SIGMA_TMP_ROOT=${shellQuote(process.env.PI_SIGMA_TMP_ROOT)}\nexec ${shellQuote(join(homedir(), ".local/bin/pi"))} "$@"\n`, { mode: 0o700 });
   process.env.PI_CODING_AGENT_DIR = agentDir;
   process.env.PI_SIGMA_PI_BIN = wrapper;
   process.env.HERDR_ENV = "1";
@@ -93,6 +106,7 @@ export async function main(): Promise<void> {
   let herdr: Herdr | undefined;
   let tabs: ProbeTabs | undefined;
   let client: HerdrSocket | undefined;
+  const completedScratchRoots = new Set<string>();
   const connections = new Set<net.Socket>();
   const relay = net.createServer((downstream) => {
     const upstream = net.createConnection(socketPath);
@@ -277,13 +291,16 @@ export async function main(): Promise<void> {
     // Production TaskManager + production runner + real streaming Pi process.
     // A cancelled attempt must not silently turn into a new sibling/provider call.
     const managerParent = join(root, "manager-parent.jsonl"); writeFileSync(managerParent, "{}\n");
-    const manager = new TaskManager({ parentSessionPath: managerParent, parentCwd: root, sessionDir: sessions,
-      store: new StateStore(join(root, "manager-state")), runChild: runPaneChild });
+    const managerOptions = { parentSessionPath: managerParent, parentCwd: root, sessionDir: sessions,
+      store: new StateStore(join(root, "manager-state")), runChild: runPaneChild };
+    const manager = new TaskManager(managerOptions);
+    const ownedTaskIds = new Set<string>();
     let cancelledTaskId: string | undefined;
     try {
       const spawned = manager.spawn({ role: "explorer", task: "SIGMA_ABORT_FIXTURE: keep streaming until this local acceptance run cancels you. Do not use tools.",
         workspaceRoot: root, model, timeoutSeconds: 60 }, { allowedReadRoots: [root], allowedWriteRoots: [] });
       cancelledTaskId = spawned.task.taskId;
+      ownedTaskIds.add(cancelledTaskId);
       await until(() => requests.length === 4);
       const terminal = manager.awaitTerminal(cancelledTaskId, AbortSignal.timeout(20_000));
       assert.equal(await manager.cancel(cancelledTaskId, "local acceptance cancellation"), true);
@@ -295,12 +312,14 @@ export async function main(): Promise<void> {
       assert.equal(requests.length, 4, "cancel must not issue a second provider call");
       assert.equal(manager.get(cancelledTaskId)?.attempts.length, 1, "cancel must not restart the child");
       pass("real streaming child cancellation settles once without a sibling attempt or provider restart");
+      await exerciseSelfReports({ manager, managerOptions, model, root, ownTask: (id) => { ownedTaskIds.add(id); }, pass });
+      assert.equal(requests.length, 11, "self-report fixture needs exactly two calls per role plus one tool-free continuation");
     } finally {
       await manager.cancelAll("local acceptance cleanup");
       manager.releaseOwnership();
-      if (cancelledTaskId) {
-        const scratch = manager.get(cancelledTaskId)?.scratchRoot;
-        if (scratch && manager.get(cancelledTaskId)?.attempts.every((attempt) => attempt.finishedAt)) removeTaskScratchRoot(scratch);
+      for (const taskId of ownedTaskIds) {
+        const task = manager.get(taskId), scratch = task?.scratchRoot;
+        if (scratch && task.attempts.every((attempt) => attempt.finishedAt)) completedScratchRoots.add(scratch);
       }
     }
     writeFileSync(join(root, "result.json"), JSON.stringify({ checks, bytes: Buffer.byteLength(expected), sha256: hash(expected), requests: requests.length }, null, 2));
@@ -312,8 +331,10 @@ export async function main(): Promise<void> {
     for (const socket of connections) socket.destroy();
     if (relay.listening) await new Promise<void>((resolve) => relay.close(() => resolve()));
     await closeRetainedChildTabsForSessionShutdown("quit");
-    try { await tabs?.cleanup(); }
+    let surfacesClosed = false;
+    try { await tabs?.cleanup(); surfacesClosed = true; }
     finally {
+      if (surfacesClosed) for (const scratch of completedScratchRoots) removeTaskScratchRoot(scratch);
       if (workspaceId) {
         // Do not close a workspace if a human added anything during the probe.
         try {
