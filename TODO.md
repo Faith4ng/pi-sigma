@@ -118,6 +118,7 @@
 10. explorer/librarian/fixer 真实调用 `self_report` 后分别交回原始 JSON/整数/自由格式正文；TaskManager 与 attempt artifact 原文一致，状态 completed 与自报 verification=not_run 明确分离。真实同文件续跑不调用 self_report 时不继承旧声明，第一 attempt artifact 保留；冷加载真实台账后 get/harvest 与最新声明一致。fixture 只在已知 writer 和所属表面关闭后删除自己的 scratch。完整 908 项曾全绿，但并行活探针新建的一个全局 claim 触发泄漏门禁；该探针随后已回收，现探针及其子进程均独立 claim 命名空间，不把并行活资源当成测试通过或 runtime 泄漏修复证据，最终零泄漏门禁另行重跑。
 11. 真实 fixer 使用受守卫的 `write` 写入授权 fixture 文件后收到 HTTP 429；生产 TaskManager 将 quota failure 推进到备用模型，新的 session sibling 保留文件原文、Task 与权限，收到“副作用/归属未知、不得自动回滚”的交接。只有两个 attempt、一次模型推进；Pi 的回合自动重试仅在私有 fixture 配置中关闭，未改生产策略。该项包含在上方 24 项实测；9 项验收工具保护与 typecheck 通过。
 12. 真实 explorer 的 `read` 拒绝 fixture `.env`，无 glob 目录 `grep` 返回窄查询诊断，按诊断提供安全文件 glob 后正常读回证据；三次工具响应均不泄露虚构秘密，原文件不变。fixture workspace 独立于 `/tmp/pi-sigma` 私有 scratch 命名空间，未放宽守卫或读取用户秘密。25 项真实验收、10 项验收工具保护及 typecheck 通过。
+13. 两个 stalled A/B npm alias 原用分号，首臂失败会被后臂成功掩盖；现用 `&&`，任一臂失败即保留非零退出。6 项纯 shell 回归验证首败短路、次败传播及双成功，兼容 npm 与直调 node 两种入口，不启动真实模型或 pane。
 
 ### 2.3 已知边界（不是待修，但也别当成"已加固"）
 1. **fixer 的 `run` = 本用户的全部权限**：`node <自造脚本>` 以完整 OS 用户权限运行，删写根外的路径、读 `auth.json`/`.ssh` 都不受 read/write roots 约束（`npm`/`git`/`herdr` 走 argv 白名单，其中 `npm` 已注入 `--ignore-scripts` 关掉 `pre*`/`post*` 生命周期钩子——hook 串由 shell 解释，这是 2026-09 收紧的一处）。
