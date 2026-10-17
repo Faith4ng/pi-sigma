@@ -21,6 +21,7 @@ import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
 import { exerciseRoleAxes } from "./acceptance-role-ui.ts";
 import { exerciseSelfReports, SELF_REPORT_BODIES, WITHOUT_DECLARATION } from "./acceptance-self-report.ts";
 import { ROLES } from "../runtime/types.ts";
+import { exerciseFallback } from "./acceptance-fallback.ts";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 async function until(check: () => boolean | Promise<boolean>, ms = 30_000): Promise<void> {
@@ -47,21 +48,33 @@ export async function main(): Promise<void> {
   const model = `${provider}/fixture`;
   const expected = `  \n${"中文🙂 {\"value\":1}\n".repeat(8192)}\n  `;
   const requests: string[] = [];
+  let fallbackBrief = "";
   const server = httpServer(async (req, res) => {
     try {
       assert.equal(req.url, "/v1/chat/completions");
       let raw = ""; for await (const chunk of req) raw += chunk;
-      const body = JSON.parse(raw); assert.equal(body.model, "fixture");
+      const body = JSON.parse(raw); assert.ok(["fixture", "fallback-fail", "fallback-pass"].includes(body.model));
       requests.push(String(body.messages.at(-1)?.content));
       const userText = JSON.stringify(body.messages.filter((message: any) => message.role === "user").at(-1)?.content);
       const skipDeclaration = userText?.includes("SIGMA_SELF_REPORT_SKIP");
       const reportRole = skipDeclaration ? undefined : ROLES.find((role) => userText?.includes(`SIGMA_SELF_REPORT_${role}`));
+      if (body.model === "fallback-fail" && body.messages.at(-1)?.role === "tool") {
+        res.writeHead(429, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { type: "rate_limit_error", message: "429 fixture quota exceeded" } })); return;
+      }
+      if (body.model === "fallback-pass") fallbackBrief = userText;
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
       const send = (delta: unknown, finish_reason: string | null = null) => res.write(`data: ${JSON.stringify({
         id: "sigma-fixture", object: "chat.completion.chunk", created: 1, model: "fixture",
         choices: [{ index: 0, delta, finish_reason }],
       })}\n\n`);
       send({ role: "assistant" });
+      if (body.model === "fallback-fail") {
+        assert.ok(body.tools?.some((tool: any) => tool.function?.name === "write"));
+        send({ tool_calls: [{ index: 0, id: "fallback-write", type: "function", function: { name: "write",
+          arguments: JSON.stringify({ path: join(root, "side-effect.txt"), content: "first attempt side effect\n" }) } }] });
+        send({}, "tool_calls"); res.end("data: [DONE]\n\n"); return;
+      }
       if (reportRole && body.messages.at(-1)?.role !== "tool") {
         assert.ok(body.tools?.some((tool: any) => tool.function?.name === "self_report"));
         send({ tool_calls: [{ index: 0, id: `self-${reportRole}`, type: "function", function: { name: "self_report",
@@ -75,7 +88,8 @@ export async function main(): Promise<void> {
         if (!res.destroyed) { send({}, "stop"); res.end("data: [DONE]\n\n"); }
         return;
       }
-      const output = reportRole ? SELF_REPORT_BODIES[reportRole] : skipDeclaration ? WITHOUT_DECLARATION
+      const output = body.model === "fallback-pass" ? "\nFALLBACK-PRESERVED-SIDE-EFFECT\n"
+        : reportRole ? SELF_REPORT_BODIES[reportRole] : skipDeclaration ? WITHOUT_DECLARATION
         : requests.length === 1 ? expected : "\tcontinued report\n\n";
       // Code point boundaries keep the fixture itself from corrupting emoji.
       const points = Array.from(output);
@@ -90,10 +104,10 @@ export async function main(): Promise<void> {
   const port = (server.address() as net.AddressInfo).port;
   writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { [provider]: {
     api: "openai-completions", baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: "fixture-not-a-secret",
-    models: [{ id: "fixture", input: ["text"], contextWindow: 1048576, maxTokens: 131072, reasoning: false,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+    models: ["fixture", "fallback-fail", "fallback-pass"].map((id) => ({ id, input: ["text"], contextWindow: 1048576, maxTokens: 131072, reasoning: false,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } })),
   } } }));
-  writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: provider, defaultModel: "fixture", packages: [] }));
+  writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: provider, defaultModel: "fixture", packages: [], retry: { enabled: false } }));
   writeFileSync(join(agentDir, "auth.json"), "{}");
   const wrapper = join(root, "pi-fixture");
   writeFileSync(wrapper, `#!/bin/sh\nexport PI_CODING_AGENT_DIR=${shellQuote(agentDir)}\nexport PI_SIGMA_TMP_ROOT=${shellQuote(process.env.PI_SIGMA_TMP_ROOT)}\nexec ${shellQuote(join(homedir(), ".local/bin/pi"))} "$@"\n`, { mode: 0o700 });
@@ -312,8 +326,9 @@ export async function main(): Promise<void> {
       assert.equal(requests.length, 4, "cancel must not issue a second provider call");
       assert.equal(manager.get(cancelledTaskId)?.attempts.length, 1, "cancel must not restart the child");
       pass("real streaming child cancellation settles once without a sibling attempt or provider restart");
+      await exerciseFallback({ manager, provider, root, ownTask: (id) => { ownedTaskIds.add(id); }, fallbackBrief: () => fallbackBrief, pass });
       await exerciseSelfReports({ manager, managerOptions, model, root, ownTask: (id) => { ownedTaskIds.add(id); }, pass });
-      assert.equal(requests.length, 11, "self-report fixture needs exactly two calls per role plus one tool-free continuation");
+      assert.equal(requests.length, 14, "fallback and self-report fixtures must not create unexpected provider calls");
     } finally {
       await manager.cancelAll("local acceptance cleanup");
       manager.releaseOwnership();

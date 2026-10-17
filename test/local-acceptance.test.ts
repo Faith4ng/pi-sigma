@@ -7,6 +7,7 @@ const fixture = readFileSync(new URL("../scripts/fixtures/acceptance-dialogs.ts"
 const parent = readFileSync(new URL("../scripts/fixtures/acceptance-parent.ts", import.meta.url), "utf8");
 const roles = readFileSync(new URL("../scripts/acceptance-role-ui.ts", import.meta.url), "utf8");
 const selfReports = readFileSync(new URL("../scripts/acceptance-self-report.ts", import.meta.url), "utf8");
+const fallback = readFileSync(new URL("../scripts/acceptance-fallback.ts", import.meta.url), "utf8");
 
 test("real acceptance keeps model config private and uses only a loopback fixture", () => {
   assert.match(source, /http:\/\/127\.0\.0\.1:/);
@@ -79,4 +80,14 @@ test("real self-report acceptance covers all roles, tool-free freshness, durable
   assert.match(selfReports, /new TaskManager\(managerOptions\)/);
   assert.match(selfReports, /restored\.harvest\(ids\)/);
   assert.match(source, /if \(surfacesClosed\) for \(const scratch of completedScratchRoots\)/);
+});
+
+test("real fallback acceptance observes an actual write, real provider rejection and unchanged side effect in a fresh sibling", () => {
+  assert.match(source, /res\.writeHead\(429/);
+  assert.match(source, /name: "write"/);
+  assert.match(fallback, /readFileSync\(join\(root, "side-effect\.txt"\)/);
+  assert.match(fallback, /attempts\[0\]\.sessionId, result\?\.task\.attempts\[1\]\.sessionId/);
+  assert.match(fallback, /modelAdvances\?\.\[0\]\.class, "quota"/);
+  assert.match(fallback, /progress and side effects remain unknown/);
+  assert.doesNotMatch(fallback, /__testOnly|runChild:/);
 });
