@@ -140,7 +140,7 @@
 若是真人手动关的/按了 ESC，这条直接删；若不是，说明有东西在关**活孩子**的 pane（嫌疑：跨进程 claim 清扫把 `owned-live`
 误判，或别的 pi 会话 sweep 越界），要用 `probe:pane` 的“别人家活 tab”分区复现后再单开一条。
 - 2026-10-17 用户更正：**没有手动中断过**，不按人为操作关闭本项。已找回任务 `0a0e4527-7acb-42a1-9e14-ad6090712920` 的原始父 `sigma_result`（home project 会话 `2026-09-12T21-32-41-849Z_01a09789-6ff9-7025-bddd-bab7b465d160.jsonl`，entry `acf4d2c0`）：对应 pane `wZ:p2T/p2V/p2W`。
-- 新证据：Herdr client log 在 `2026-09-12T22:02:44.015906Z` 起记录多次 `raw_input: flushing lone escape after input timeout`，45ms 后首子会话 `04199e4b...` 的 `run` 变为 aborted（SIGTERM，276304ms，timedOut=false）；原调用明确传了 timeoutSeconds=600，不能再归为默认 300s wall。该日志支持终端输入解析/转发链路嫌疑，但不含目标 pane ID，**不能单凭时间接近证明 ESC 唯一来源，更不能解释三次关闭**。
+- 新证据：Herdr client log 在 `2026-09-12T22:02:44.015906Z` 起记录多次 `raw_input: flushing lone escape after input timeout`，约 40ms 后首子会话 `04199e4b...` 的 `run` 变为 aborted（SIGTERM，276304ms，timedOut=false）；原调用明确传了 timeoutSeconds=600，不能再归为默认 300s wall。该日志支持终端输入解析/转发链路嫌疑，但不含目标 pane ID，**不能单凭时间接近证明 ESC 唯一来源，更不能解释三次关闭**。
 - 当前生产回收路径已通过上方真实跨进程/双工作区验收，旧探针 prefix 清理漏洞也已修复；缺少当时 server 端 tab.close/退出原因日志，仍不能把其中任一机制写成历史事故唯一根因。现有 server log 不覆盖该时段，不修改 Herdr 输入语义或假装历史问题已彻底结案。
 
 ## 3. 未做的 Feature
@@ -276,27 +276,27 @@ git show $D^:doc/pi-agent-constraints-hardening-report.md  # 硬约束固化报�
 
 更早的 `DESIGN.md` / `DESIGN-v2.md` 同理（代码注释里的 `§x` / `D-number` 是历史考古指针）。
 
-## 7. 待用户要求的验证
+## 7. 现有功能验收结果
 
 本轮（角色默认单源 + `/pi-sigma` 角色 tab + 会话临时覆盖）已实现；2026-10-17 已执行标准全量回归、typecheck、角色生成无漂移、临时目录/共享 claim 零新增泄漏与安装登记检查，最新证据见 §1.2e。
-真实终端新增验收：生产角色面板的 provider/model 搜索、model/thinking 独立编辑、当前会话/默认范围、遮盖提示、仅清除所选角色、不影响其他角色及非角色标签；真实 Pi `/reload` 保留临时值，新建/fork 不继承，同文件恢复重新生效。仅加载生产设置命令与测试记录器，不启动全局 supervisor 清扫；其余边缘组合仍按下表区分单元/集成与实际终端证据，不把局部通过写成全部验收完成。最新标准全量回归 899/899、0 fail/skip（约 128 秒），新增测试目录及共享 claim 均为 0；类型检查通过，真实验收 18 项通过，证据见 §2.2（此工作区含保留的并行测试入口改动，非全部属于本批提交）。
+真实终端已覆盖生产角色面板各轴/范围/搜索/清除/遮盖提示与非角色标签，以及 Pi reload/new/resume/fork。完整生产父扩展另由 native-abort 夹具验收，不把只加载设置命令的角色夹具当作完整监督器证明。最新全量及资源门禁见本节末尾；此工作区含保留的并行测试入口改动，非全部属于本批提交。
 
 2026-10-17 后续回归已覆盖 runner 报告首尾空白、task/attempt artifact 的原始字节及恢复后的 status/harvest；历史旧 artifact 不改写。
 历史上曾有一轮已授权的 `npm test` 在修复旧 Pi 类型 symlink 后通过 typecheck 与 696 单测（0 fail 0 skip，约 93s）——
 那是**本轮角色改动之前的基线**，**不是**本次角色 TUI 改动的验证，不得当作本轮通过。
 
-| 待验证范围 | 验收重点 |
+| 验收范围 | 已执行证据与边界 |
 |---|---|
-| 报告自由格式与 continuation | 原 Task 协议不被五段模板覆盖；JSON/整数/空白正文保持；Conclusion 优先、否则有界正文摘录 |
-| 自动 retry / fallback 交接 | 半写入后不自动回滚、不编造归属；报告片段有界且标为未验证；权限/预算不变、follow-up 不跨 attempt 重放 |
-| 可选 `self_report` | 三角色均可用但可省略；当前 branch/attempt、user/ESC/后续工具及非法声明的新鲜性；unknown ≠ not_run；自报与 run status、独立验证分开；save/load 与三出口一致 |
-| 守卫诊断 | 区分实际敏感路径与静态模式拒绝；窄查询建议可用且回显有界；原文件/工具/symlink/scratch 边界不放松。`**/{AGENTS,CLAUDE}.md` 被拒不自行定为安全误报 |
-| 角色生成与旧 API 退役 | 生成表与 md 一致、未知工具仍拒绝；缺文件仍丢 `tools`/instructions/`modelFallbacks`，但**不再丢角色默认模型**（单源在 `settings.roles`）；spawn/awaitTerminal/harvest 保留取消、duplicate、retry/revive 语义 |
-| 推荐与交互 | `/live` 只稳定前置权威等待者，不把 stalled 当 blocked；显式目标/单任务不变；池外仍可显式 resume；插话记录可见不冒充模型已处理 |
-| 异步交付回归 | ESC 后续跑、collect/push 竞态、父 reload 与报告恢复、旧参数/旧 ledger、task/attempt 审计副本保留 |
-| 角色默认单源与迁移 | `settings.roles` 是唯一持久模型源；旧 `model:` 一次性逐轴迁移（用户已有值优先，`roleDefaultsVersion=1`），清除后不复活；坏配置不自动覆盖、写失败有 warning；档案 `model:` 退役但 `tools`/正文/`modelFallbacks` 仍维护 |
-| 每轴优先级与降级 | 显式 model > 会话每轴 > 默认每轴 > 父模型/模型默认；无 profile pin 层；invalid 层派发时告警降级；只影响新任务，不改已建任务 retry/在跑孩子；resume 除非显式 model 否则沿用原模型 |
-| 会话临时覆盖生命周期 | 存于当前父 session custom entries，按 `ownerSessionId` 隔离；reload/同 session resume 保留、新建/fork 不继承、branch 导航不撤销；首条 user/assistant 前仅内存、随首条消息 flush，空会话退出无可恢复文件 |
-| 角色 tab 交互 | 选角色 → 选范围（当前会话/默认配置）→ 独立改 model/thinking；显示范围/生效/每轴来源；provider 与模型分开、可搜索、可清除临时值；默认被 session 遮盖有提示；非角色 tab 不变 |
+| 报告自由格式与 continuation | 真实 Pi 原文 hash、同文件续跑、三种正文及冷恢复通过；`child-prompt` / `task-manager.phase3` 验证 Task 保留、Conclusion 优先及有界摘录。历史 artifact 不重写。 |
+| 自动 retry / fallback 交接 | 真实 fixer write→429→新 sibling，副作用保留、权限及 Task 不变；`model-fallback` / `task-manager.phase1` 验证有界未验证摘录、总预算及 follow-up 不跨 attempt 重放。 |
+| 可选 `self_report` | 真实三角色调用、无调用续跑 freshness、save/load/harvest 通过；`self-report-transcript` / `task-self-report` 覆盖分支、ESC、user、非法/过期声明及三出口，unknown 与 not_run 不混用，自报不充当独立验证。 |
+| 守卫诊断 | 真实 `.env`/无 glob grep 拒绝及窄查询成功；`path-authorization` / `child-access-guard` / `fixer-exec` / `readable-text` / `report-card` 覆盖文件、symlink、scratch 与有界输出，未放宽禁令或将模式拒绝擅定为误报。 |
+| 角色生成与旧 API 退役 | 生成漂移检查、`role-profile` / `no-blocking-dispatch` / `task-manager.phase1/phase3` 通过，覆盖未知工具、缺档案、取消、duplicate、retry/revive；无阻塞模型等待入口。 |
+| 推荐与交互 | `live-waiting` / `live-alias` / `follow-up-presentation` / `task-manager.phase3` 验证权威等待稳定前置、显式目标、池外 resume 与“观察到≠处理过”；真实 live TUI 测试显示限长/切换/关闭，manager 展示记录明确模拟。 |
+| 异步交付回归 | 真实完整父 main 原生 ESC、reload、子中断及唯一结果；`reload-lifecycle` / `parent-push-policy` / `lifecycle-safety` / `storage` 覆盖 collect/push、冷恢复、旧参数/台账及审计副本保留。 |
+| 角色默认单源与迁移 | `role-default-migration` / `settings` 使用临时真实文件验证逐轴迁移、用户值优先、清除不复活、损坏不覆盖与写失败 warning；真实 TUI 默认设置经文件读回核对。不迁移用户真实配置作为测试。 |
+| 每轴优先级与降级 | `role-override` / `role-dispatch-settings` / `model-chain` / `revive-model` 验证各轴组合、invalid 降级告警、只影响新计划及 resume 模型继承；真实角色 TUI 分别编辑 model/thinking。 |
+| 会话临时覆盖生命周期 | 真实 Pi reload/new/resume/fork；`session-role-sdk` 直接使用已安装 Pi SessionManager 验证首 user 消息才落盘、冷恢复、持久清除、branch 导航不撤销、fork 复制旧 entry 但拒绝旧 owner、空会话无文件。异常/坏记录由 `session-role-settings` 回归覆盖。 |
+| 角色 tab 交互 | 真实 Pi TUI provider/model 搜索、逐轴/逐范围编辑、来源与遮盖提示、只清所选角色且保留其他角色及非角色 tab；`sigma-role-ui` / `role-settings` 覆盖持久失败提示等不宜在用户终端制造的故障。 |
 
 **本轮不做**：§3 暂缓功能、沙箱实现/安装/探测；也不增加自动角色路由、嵌套、模型竞赛、复杂调度、新 dashboard 或通用 stalled/blocked 框架。用户已明确授权待修 BUG 与现有功能验收，§2 环境验收不再排除。
