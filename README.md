@@ -179,7 +179,7 @@ home**；那属于单独的 sandbox 设计，而不是 `HOME` 隔离能提供的
 shell 解释 package.json 里的 `pre*`/`post*` 生命周期钩子，所以裸 `npm test` / `npm run <script>` 实际是一次
 任意 shell 执行（npm 11.8.0 实测：`npm test` 触发 `pretest`，`npm run verify` 触发 `preverify`）。注入后
 钩子被跳过而脚本主体照常运行，`-- <args>` 透传不受影响。**残余风险**：`node <workspace 内脚本>` 仍以完整
-OS 用户权限运行，不受 read/write roots 约束（见 TODO §2.3/§3.1）。
+OS 用户权限运行，不受 read/write roots 约束（见 TODO §9.1/§3.1）。
 
 `run` 会把 `HERDR_SOCKET_PATH` 转发给它自己启动的 `herdr` 命令（**只给 herdr**，`npm`/`node` 拿不到）：herdr 客户端按这个变量找
 socket，而沙箱 HOME 会让它去 `<scratch>/run-home/.config/herdr/herdr.sock` 找，于是所有 herdr 读数都报
@@ -478,7 +478,7 @@ DuckDuckGo → Exa → Tavily。Exa 与 DuckDuckGo 恒可用；Tavily 仅在非�
 
 ## 验证
 
-以下是可选验证入口；代理仅在用户明确要求后执行，不因修改代码而自动运行。当前改进的待验证范围见 TODO §7。
+以下是可选验证入口；代理仅在用户明确要求后执行，不因修改代码而自动运行。未覆盖的验收范围见 TODO §2，已完成的验证证据见 TODO §7。
 
 不调模型：
 
