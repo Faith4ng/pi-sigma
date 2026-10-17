@@ -112,6 +112,7 @@
 4. 可复跑：`node scripts/probe-local-acceptance.ts`，私有配置 + 仅 loopback 的确定性 provider，不读写用户认证/设置，不调用付费模型，不注入生产扩展白名单。最新成功证据位于 `/tmp/pi-sigma/local-acceptance-mCc6xh/result.json`（13 项通过，含下方角色 TUI 生命周期与真实流式取消）；只回收本次创建的精确 tab/workspace。
 5. 真机发现 Herdr 把已订阅连接切为事件专用流，再发 RPC 或订阅会直接断开。订阅现在串行合并，并在新连接发送完整 union，重连只订阅一次；误用 RPC 在本地明确拒绝，不破坏活动流。真实客户端两次订阅均确认；socket/协议/验收保护共 49 项回归及 typecheck 通过。
 6. 真实生产 TaskManager + pane runner + Pi 流式进程取消验收通过：取消前登记 terminal waiter，确认实际 attempt 收尾为 cancelled，等待额外重试窗口后仍仅一个 attempt、没有第二次 provider 请求。fixture scratch 只有在已知 writer 收尾后才删除；父会话 abort 的显示/唤醒策略仍由既有隔离集成回归证明，不把这里的显式 cancel 冒充 native 父 ESC 全链路。
+7. `/live` 内嵌转录视图仍曾每 500ms 同步全读 JSONL，且渲染时重复扫描目录。现为异步有界显示读取（尾部 2 MiB / 最多 4000 渲染行，超限明确提示）、已知路径/未变文件缓存、单次在飞与最新选择合并；切换/重试/关闭不接受旧读取结果。JSON 标量不再使视图抛错；权威监督、原始 transcript 与报告 artifact 不改写。新增 8 项读取/竞态回归，连同 live 选择/等待测试共 21/21 通过，typecheck 通过；真实 TUI 复验待另记。
 
 ### 2.3 已知边界（不是待修，但也别当成"已加固"）
 1. **fixer 的 `run` = 本用户的全部权限**：`node <自造脚本>` 以完整 OS 用户权限运行，删写根外的路径、读 `auth.json`/`.ssh` 都不受 read/write roots 约束（`npm`/`git`/`herdr` 走 argv 白名单，其中 `npm` 已注入 `--ignore-scripts` 关掉 `pre*`/`post*` 生命周期钩子——hook 串由 shell 解释，这是 2026-09 收紧的一处）。

@@ -6,10 +6,10 @@ import {
   truncateToWidth,
   visibleWidth,
 } from "@earendil-works/pi-tui";
-import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { findTaskById, isActiveTask, orderWaitingTasksFirst, resolveLiveJump } from "./live-policy.ts";
-import { findSessionFile, focusChildTab, openSessionTab } from "./pane-runner.ts";
+import { focusChildTab, openSessionTab } from "./pane-runner.ts";
+import { LiveTranscriptReader, liveTaskSessionPath, liveTranscriptKey, type LiveTranscriptSnapshot } from "./live-transcript.ts";
 import type { TaskManager } from "./task-manager.ts";
 import { MAX_REVIVES, type TaskRecord, type TaskStatus } from "./types.ts";
 
@@ -17,6 +17,7 @@ const REFRESH_MS = 500;
 const MAX_TRANSCRIPT_MESSAGES = 240;
 const MAX_MESSAGE_CHARS = 6_000;
 const MAX_TOOL_RESULT_CHARS = 2_000;
+export const MAX_LIVE_DISPLAY_LINES = 4_000;
 
 export interface ModelIdentity {
   provider: string;
@@ -70,7 +71,9 @@ export interface LiveViewerResult {
  */
 export function parseTranscriptLines(content: string, maxMessages = MAX_TRANSCRIPT_MESSAGES): string[] {
   const messages: string[][] = [];
-  for (const rawLine of content.split(/\r?\n/)) {
+  const records = content.split(/\r?\n/);
+  for (let index = records.length - 1; index >= 0 && messages.length < Math.max(1, maxMessages); index--) {
+    const rawLine = records[index];
     if (!rawLine.trim()) continue;
     let entry: any;
     try {
@@ -79,6 +82,7 @@ export function parseTranscriptLines(content: string, maxMessages = MAX_TRANSCRI
       // Ignore a partial JSONL line. It will be parsed on the next refresh.
       continue;
     }
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
 
     if (entry.type === "message" && entry.message) {
       const rendered = renderMessage(entry.message);
@@ -90,33 +94,25 @@ export function parseTranscriptLines(content: string, maxMessages = MAX_TRANSCRI
     }
   }
 
-  return messages
-    .slice(-Math.max(1, maxMessages))
-    .flat();
+  const lines = messages.reverse().flat();
+  return lines.length <= MAX_LIVE_DISPLAY_LINES ? lines : [
+    "system Live view omitted older rendered lines; open the child tab for full history.",
+    ...lines.slice(-MAX_LIVE_DISPLAY_LINES),
+  ];
 }
 
 /** Read a live transcript without ever mutating the child session. */
-export function readTranscript(path: string | undefined, maxMessages = MAX_TRANSCRIPT_MESSAGES): string[] {
-  if (!path || !existsSync(path)) return [];
-  try {
-    return parseTranscriptLines(readFileSync(path, "utf8"), maxMessages);
-  } catch {
-    return [];
-  }
+export async function readTranscript(path: string | undefined, maxMessages = MAX_TRANSCRIPT_MESSAGES): Promise<string[]> {
+  return snapshotLines(await new LiveTranscriptReader("").readPath(path), maxMessages);
 }
 
 /** Resolve the most recent attempt's native session file for live viewing. */
-export function taskSessionPath(task: TaskRecord, sessionDir: string): string | undefined {
-  const latestAttempt = task.attempts.at(-1);
-  const candidates = [
-    // Prefer the current attempt. During a retry, childSessionPath may still
-    // point at the previous failed sibling until the new child creates its
-    // header.
-    latestAttempt?.sessionPath,
-    latestAttempt?.sessionId ? findSessionFile(sessionDir, latestAttempt.sessionId) : undefined,
-    task.childSessionPath,
-  ];
-  return candidates.find((candidate): candidate is string => Boolean(candidate && existsSync(candidate)));
+export const taskSessionPath = liveTaskSessionPath;
+
+function snapshotLines(snapshot: LiveTranscriptSnapshot, maxMessages = MAX_TRANSCRIPT_MESSAGES): string[] {
+  const lines = parseTranscriptLines(snapshot.text, maxMessages);
+  if (snapshot.truncated) lines.unshift("system Live view is limited to the last 2 MiB; open the child tab for full history.");
+  return lines;
 }
 
 export function findTask(tasks: readonly TaskRecord[], idOrPrefix: string): TaskRecord | undefined {
@@ -146,6 +142,12 @@ export class SigmaLiveViewer implements Component, Focusable {
   private detailPane: "transcript" | "prompt" = "transcript";
   private tasks: TaskRecord[] = [];
   private transcript: string[] = [];
+  private transcriptPath: string | undefined;
+  private readonly transcriptReader: Pick<LiveTranscriptReader, "read">;
+  private transcriptSnapshot: LiveTranscriptSnapshot | undefined;
+  private transcriptKey = "";
+  private transcriptLoading = false;
+  private pendingTranscriptTask: TaskRecord | undefined;
   private selectedIndex = 0;
   private scrollOffset = 0;
   private autoScroll = true;
@@ -165,9 +167,11 @@ export class SigmaLiveViewer implements Component, Focusable {
     taskId?: string;
     onJumpToTab?: (task: TaskRecord) => Promise<{ ok: boolean; label?: string; reason?: string }>;
     chooser?: boolean;
+    transcriptReader?: Pick<LiveTranscriptReader, "read">;
   }) {
     this.manager = options.manager;
     this.sessionDir = options.manager.getSessionDir();
+    this.transcriptReader = options.transcriptReader ?? new LiveTranscriptReader(this.sessionDir);
     this.theme = options.theme;
     this.keybindings = options.keybindings;
     this.tui = options.tui;
@@ -180,7 +184,6 @@ export class SigmaLiveViewer implements Component, Focusable {
     this.chooser = options.chooser === true && options.onJumpToTab !== undefined;
     this.selectedTaskId = requested?.taskId;
     this.mode = requested ? "transcript" : "tasks";
-    if (requested) this.reloadTranscript(requested);
 
     this.refreshTimer = setInterval(() => this.refresh(), REFRESH_MS);
     this.refreshTimer.unref();
@@ -414,8 +417,34 @@ export class SigmaLiveViewer implements Component, Focusable {
 
   private reloadTranscript(task: TaskRecord): void {
     this.selectedTaskId = task.taskId;
-    const path = taskSessionPath(task, this.sessionDir);
-    this.transcript = readTranscript(path);
+    const key = liveTranscriptKey(task);
+    if (key !== this.transcriptKey) {
+      this.transcriptKey = key;
+      this.transcriptPath = undefined;
+      this.transcriptSnapshot = undefined;
+      this.transcript = [];
+    }
+    this.pendingTranscriptTask = task;
+    if (this.transcriptLoading) return;
+    this.pendingTranscriptTask = undefined;
+    this.transcriptLoading = true;
+    void this.transcriptReader.read(task).then((snapshot) => {
+      if (this.closed || this.mode !== "transcript" || this.selectedTaskId !== task.taskId || key !== this.transcriptKey
+        || key !== liveTranscriptKey(this.currentTask() ?? task)) return;
+      this.transcriptPath = snapshot.path;
+      if (snapshot !== this.transcriptSnapshot) {
+        this.transcriptSnapshot = snapshot;
+        this.transcript = snapshotLines(snapshot);
+      }
+      this.tui.requestRender();
+    }).catch(() => {
+      if (!this.closed && key === this.transcriptKey) this.transcript = ["system Native session temporarily unavailable; retrying."];
+    }).finally(() => {
+      this.transcriptLoading = false;
+      const pending = this.pendingTranscriptTask;
+      this.pendingTranscriptTask = undefined;
+      if (!this.closed && this.mode === "transcript" && pending?.taskId === this.selectedTaskId) this.reloadTranscript(pending);
+    });
   }
 
   private currentTask(): TaskRecord | undefined {
@@ -483,7 +512,7 @@ export class SigmaLiveViewer implements Component, Focusable {
   }
 
   private taskMeta(task: TaskRecord): string {
-    const session = taskSessionPath(task, this.sessionDir);
+    const session = this.transcriptPath;
     const path = session ? basename(session) : "session file pending";
     const phase = task.currentPhase ?? "unknown phase";
     const followUps = task.followUps?.length ?? 0;
@@ -525,7 +554,7 @@ export class SigmaLiveViewer implements Component, Focusable {
 
   private renderTranscriptContent(task: TaskRecord | undefined, width: number): string[] {
     if (!task) return ["Task record disappeared; press Esc to return."];
-    const path = taskSessionPath(task, this.sessionDir);
+    const path = this.transcriptPath;
     if (!path) {
       return [
         "Child process is starting; native session file is not visible yet.",
@@ -594,7 +623,7 @@ export async function openLiveViewer(
     }
     // The live tab was reclaimed, but the transcript is durable: bring the real
     // TUI back as a view-only tab rather than falling back to plain text.
-    const archived = taskSessionPath(target, manager.getSessionDir()) ?? target.childSessionPath;
+    const archived = await taskSessionPath(target, manager.getSessionDir()) ?? target.childSessionPath;
     if (!archived) return { ok: false, reason: focused.reason ?? "no transcript on disk" };
     const reopened = await openSessionTab(target, archived);
     if (reopened.ok) {
@@ -628,7 +657,7 @@ export async function openLiveViewer(
 
   if (!ctx.hasUI || ctx.mode !== "tui") {
     const selected = taskId ? findTask(tasks, taskId) : tasks[0];
-    ctx.ui.notify(selected ? formatLiveTask(selected, manager.getSessionDir()) : "No task selected", "info");
+    ctx.ui.notify(selected ? await formatLiveTask(selected, manager.getSessionDir()) : "No task selected", "info");
     return;
   }
 
@@ -743,8 +772,8 @@ function statusIcon(status: TaskStatus): string {
   }
 }
 
-function formatLiveTask(task: TaskRecord, sessionDir: string): string {
-  const path = taskSessionPath(task, sessionDir);
+async function formatLiveTask(task: TaskRecord, sessionDir: string): Promise<string> {
+  const path = await taskSessionPath(task, sessionDir);
   const model = splitModelReference(task.model);
   return [
     `${statusIcon(task.status)} ${task.role} · ${task.taskTitle}`,
