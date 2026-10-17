@@ -233,6 +233,28 @@ async function until(predicate: () => boolean, timeoutMs = 3_000): Promise<boole
   return true;
 }
 
+test("the real-timer poll cannot exhaust its budget on a forward wall-clock step", async () => {
+  const originalNow = Date.now;
+  let clockReads = 0;
+  let observations = 0;
+  // The historical deadline helper consumes its whole budget before the first
+  // timer here. Only the wall clock is substituted, never setTimeout/Interval;
+  // the production supervision test below still exercises the real interval.
+  Date.now = () => originalNow() + (clockReads++ === 0 ? 0 : 60_000);
+  let reached = false;
+  try { reached = await until(() => ++observations >= 3, 80); }
+  finally { Date.now = originalNow; }
+  assert.equal(reached, true);
+  assert.equal(observations, 3);
+  assert.equal(clockReads, 0, "the poll budget must be independent of wall time");
+});
+
+test("the real-timer poll still has a finite missed-predicate budget", async () => {
+  let observations = 0;
+  assert.equal(await until(() => { observations++; return false; }, 60), false);
+  assert.equal(observations, 4, "three real timer waits, then the final check");
+});
+
 /** The armed supervision timer, or `undefined` when it is disarmed. */
 function stalledTimerOf(manager: TaskManager): NodeJS.Timeout | undefined {
   return (manager as unknown as { stalledTimer?: NodeJS.Timeout }).stalledTimer;
