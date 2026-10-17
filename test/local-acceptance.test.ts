@@ -1,0 +1,30 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "./temp-dir.ts";
+
+const source = readFileSync(new URL("../scripts/probe-local-acceptance.ts", import.meta.url), "utf8");
+const fixture = readFileSync(new URL("../scripts/fixtures/acceptance-dialogs.ts", import.meta.url), "utf8");
+
+test("real acceptance keeps model config private and uses only a loopback fixture", () => {
+  assert.match(source, /http:\/\/127\.0\.0\.1:/);
+  assert.match(source, /PI_CODING_AGENT_DIR=.*shellQuote\(agentDir\)/);
+  assert.match(source, /requests\.length, 2/);
+  assert.match(source, /resumed\.sessionPath, result\.sessionPath/);
+  assert.doesNotMatch(source, /__testOnly|process\.kill|\.quit\(/);
+});
+
+test("real widget acceptance separates shell readiness from TUI launch and verifies cancellation", () => {
+  assert.match(source, /runInPaneUntil\(dialog\.pane\.pane_id, "true"\)/);
+  assert.match(source, /runInPaneAsync\(dialog\.pane\.pane_id, paneRunCommand\(args, wrapper\)\)/);
+  assert.doesNotMatch(source, /runInPaneUntil\([^\n]*paneRunCommand/);
+  assert.match(source, /answer\.result, kind === "confirm" \? false/);
+  assert.match(fixture, /matchesKey\(data, "escape"\)/);
+});
+
+test("real reconnect acceptance cuts only its own relay sockets and bounds the recovery wait", () => {
+  assert.match(source, /for \(const socket of connections\) socket\.destroy\(\)/);
+  assert.match(source, /socket recovery timed out/);
+  assert.doesNotMatch(source, /["'](?:restart|shutdown)["']|startsWith\("σ"\)/);
+  assert.match(source, /remaining\.length === 0/);
+  assert.match(source, /tabs\.record\(created\.tab\.tab_id, created\.root_pane\.pane_id\)/);
+});

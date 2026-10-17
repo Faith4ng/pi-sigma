@@ -1,0 +1,210 @@
+/** Real Herdr + Pi TUI acceptance, using a private local-only provider fixture.
+ * Only this run's returned workspace/tab identities are ever closed.
+ * No daemon restart, user config writes, external API calls or prefix sweeps.
+ */
+import assert from "node:assert/strict";
+import { createServer as httpServer } from "node:http";
+import net from "node:net";
+import { once } from "node:events";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir, homedir } from "node:os";
+import { randomUUID, createHash } from "node:crypto";
+import { pathToFileURL } from "node:url";
+import { Herdr, HerdrSocket, herdrCliAsync, isHerdrNotFoundError } from "../runtime/herdr.ts";
+import { runPaneChild, paneRunCommand, herdrStateIntegration, shellQuote, closeRetainedChildTabsForSessionShutdown } from "../runtime/pane-runner.ts";
+import { ProbeTabs } from "./probe-tabs.ts";
+import type { ChildRunOptions } from "../runtime/types.ts";
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+async function until(check: () => boolean | Promise<boolean>, ms = 30_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  do { if (await check()) return; await sleep(100); } while (Date.now() < deadline);
+  throw new Error(`fixture condition did not become true within ${ms}ms`);
+}
+function lines(file: string): any[] {
+  if (!existsSync(file)) return [];
+  return readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+}
+const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+
+export async function main(): Promise<void> {
+  const fixtureBase = join(tmpdir(), "pi-sigma"); mkdirSync(fixtureBase, { recursive: true });
+  const root = mkdtempSync(join(fixtureBase, "local-acceptance-"));
+  const agentDir = join(root, "agent"); mkdirSync(agentDir);
+  const sessions = join(root, "sessions"); mkdirSync(sessions);
+  process.env.HERDR_BIN_PATH ??= join(homedir(), ".local/bin/herdr");
+  process.env.HERDR_SOCKET_PATH ??= join(homedir(), ".config/herdr/herdr.sock");
+  const socketPath = process.env.HERDR_SOCKET_PATH;
+  const provider = "sigma-local-fixture";
+  const model = `${provider}/fixture`;
+  const expected = `  \n${"中文🙂 {\"value\":1}\n".repeat(8192)}\n  `;
+  const requests: string[] = [];
+  const server = httpServer(async (req, res) => {
+    try {
+      assert.equal(req.url, "/v1/chat/completions");
+      let raw = ""; for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw); assert.equal(body.model, "fixture");
+      requests.push(String(body.messages.at(-1)?.content));
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+      const send = (delta: unknown, finish_reason: string | null = null) => res.write(`data: ${JSON.stringify({
+        id: "sigma-fixture", object: "chat.completion.chunk", created: 1, model: "fixture",
+        choices: [{ index: 0, delta, finish_reason }],
+      })}\n\n`);
+      send({ role: "assistant" });
+      const output = requests.length === 1 ? expected : "\tcontinued report\n\n";
+      // Code point boundaries keep the fixture itself from corrupting emoji.
+      const points = Array.from(output);
+      for (let i = 0; i < points.length && !res.destroyed; i += 1024) {
+        send({ content: points.slice(i, i + 1024).join("") });
+        await sleep(10);
+      }
+      send({}, "stop"); res.end("data: [DONE]\n\n");
+    } catch (error) { res.destroy(error as Error); }
+  });
+  server.listen(0, "127.0.0.1"); await once(server, "listening");
+  const port = (server.address() as net.AddressInfo).port;
+  writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { [provider]: {
+    api: "openai-completions", baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: "fixture-not-a-secret",
+    models: [{ id: "fixture", input: ["text"], contextWindow: 1048576, maxTokens: 131072, reasoning: false,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+  } } }));
+  writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: provider, defaultModel: "fixture", packages: [] }));
+  writeFileSync(join(agentDir, "auth.json"), "{}");
+  const wrapper = join(root, "pi-fixture");
+  writeFileSync(wrapper, `#!/bin/sh\nexport PI_CODING_AGENT_DIR=${shellQuote(agentDir)}\nexec ${shellQuote(join(homedir(), ".local/bin/pi"))} "$@"\n`, { mode: 0o700 });
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  process.env.PI_SIGMA_PI_BIN = wrapper;
+  process.env.HERDR_ENV = "1";
+  const checks: string[] = [];
+  const pass = (name: string) => { checks.push(name); console.log(`PASS ${name}`); };
+  let workspaceId: string | undefined;
+  let herdr: Herdr | undefined;
+  let tabs: ProbeTabs | undefined;
+  let client: HerdrSocket | undefined;
+  const connections = new Set<net.Socket>();
+  const relay = net.createServer((downstream) => {
+    const upstream = net.createConnection(socketPath);
+    connections.add(upstream); connections.add(downstream);
+    for (const socket of [upstream, downstream]) {
+      socket.on("error", () => {});
+      socket.on("close", () => { connections.delete(socket); upstream.destroy(); downstream.destroy(); });
+    }
+    downstream.pipe(upstream).pipe(downstream);
+  });
+  try {
+    const created = await herdrCliAsync(["workspace", "create", "--cwd", root, "--label", `sigma acceptance ${process.pid}`, "--no-focus"]);
+    workspaceId = created.workspace.workspace_id;
+    process.env.HERDR_WORKSPACE_ID = workspaceId!;
+    process.env.HERDR_PANE_ID = created.root_pane.pane_id;
+    process.env.HERDR_TAB_ID = created.tab.tab_id;
+    herdr = new Herdr({ available: true, socketPath, workspaceId, paneId: created.root_pane.pane_id, tabId: created.tab.tab_id });
+    tabs = new ProbeTabs(herdr);
+    tabs.record(created.tab.tab_id, created.root_pane.pane_id);
+    console.log(`FIXTURE ${root} workspace=${workspaceId}`);
+
+    // A relay cuts only this client's connection, never the daemon or other clients.
+    const relayPath = join(root, "relay.sock"); relay.listen(relayPath); await once(relay, "listening");
+    client = new HerdrSocket(relayPath);
+    await client.connect();
+    const eventTab = await herdr.createChildTabAsync({ label: "sigma reconnect fixture", cwd: root });
+    tabs.record(eventTab.tab.tab_id, eventTab.pane.pane_id);
+    client.watch(eventTab.pane.pane_id, eventTab.tab.tab_id);
+    await client.subscribe([{ type: "tab.closed" }]);
+    const recovered = once(client, "reconnected");
+    for (const socket of connections) socket.destroy();
+    let recoveryDeadline: NodeJS.Timeout | undefined;
+    try { await Promise.race([recovered, new Promise<never>((_resolve, reject) => {
+      recoveryDeadline = setTimeout(() => reject(new Error("socket recovery timed out")), 15_000);
+    })]); } finally { clearTimeout(recoveryDeadline); }
+    // Herdr changes a subscribed connection into an event-only stream. Reads
+    // use an independent RPC connection, as the production CLI polling does.
+    const readClient = new HerdrSocket(relayPath);
+    try { assert.ok(await readClient.request("session.snapshot")); } finally { readClient.close(); }
+    const closed = new Promise<void>((resolve) => client!.on("tab_closed", (data) => { if (data.tab_id === eventTab.tab.tab_id) resolve(); }));
+    await herdr.closeTabAsync(eventTab.tab.tab_id);
+    await Promise.race([closed, sleep(5000).then(() => { throw new Error("restored subscription did not deliver known tab close"); })]);
+    pass("real socket reconnect restores subscriptions; independent authoritative reads remain available");
+
+    const parent = join(root, "parent.jsonl"); writeFileSync(parent, "{}\n");
+    const options: ChildRunOptions = {
+      role: "explorer", taskId: randomUUID(), sessionId: randomUUID(), name: "sigma local acceptance",
+      prompt: "Return the local fixture report. Do not use tools.", cwd: root, workspaceRoot: root, scratchRoot: root,
+      parentSessionPath: parent, sessionDir: sessions, model, timeoutSeconds: 90, signal: new AbortController().signal,
+      onProgress: (update) => { if (!update.transient) console.log(`PHASE ${update.phase}`); },
+    };
+    const result = await runPaneChild(options);
+    assert.equal(result.exitCode, 0, `${result.error}\n${result.stderr}`);
+    assert.equal(hash(result.report), hash(expected), "report must preserve all whitespace and Unicode");
+    const transcript = lines(result.sessionPath!);
+    assert.ok(transcript.length > 2);
+    assert.equal(transcript.filter((entry) => entry.type === "message" && entry.message?.role === "user").length, 1);
+    const last = transcript.filter((entry) => entry.message?.role === "assistant").at(-1);
+    assert.equal(hash(last.message.content.filter((block: any) => block.type === "text").map((block: any) => block.text).join("\n")), hash(expected));
+    pass(`real Pi TUI report ${Buffer.byteLength(expected)} bytes round-trips through complete JSONL without trimming`);
+    const resumed = await runPaneChild({ ...options, sessionId: options.sessionId, resumeSessionPath: result.sessionPath,
+      prompt: "Continue the same session with the next fixture report." });
+    assert.equal(resumed.exitCode, 0, `${resumed.error}\n${resumed.stderr}`);
+    assert.equal(resumed.sessionPath, result.sessionPath);
+    assert.equal(resumed.report, "\tcontinued report\n\n");
+    assert.equal(lines(resumed.sessionPath!).filter((entry) => entry.message?.role === "user").length, 2);
+    pass("real Pi TUI resume uses the same transcript with exactly one new user message");
+
+    const dialogLog = join(root, "dialogs.jsonl");
+    const dialog = await herdr.createChildTabAsync({ label: "sigma widget fixtures", cwd: root, env: { SIGMA_DIALOG_LOG: dialogLog } });
+    tabs.record(dialog.tab.tab_id, dialog.pane.pane_id);
+    const reporter = herdrStateIntegration(agentDir); assert.ok(reporter);
+    const args = ["--no-extensions", "--no-context-files", "--no-skills", "--no-prompt-templates", "--no-mcp", "--model", model,
+      "--session-dir", sessions, "--session-id", randomUUID(), "-e", reporter,
+      "-e", join(import.meta.dirname, "../runtime/child/blocked-bridge.ts"), "-e", join(import.meta.dirname, "fixtures/acceptance-dialogs.ts")];
+    assert.ok(await herdr.runInPaneUntil(dialog.pane.pane_id, "true"));
+    // A long-running TUI must never be the shell-marker retry command: a retry
+    // would type another launch line (and Enter) into its active dialog.
+    await herdr.runInPaneAsync(dialog.pane.pane_id, paneRunCommand(args, wrapper));
+    for (const kind of ["confirm", "select", "input", "editor", "custom"]) {
+      await until(async () => {
+        const state = await herdr!.getAsync(dialog.pane.pane_id);
+        return String(state?.state_labels?.blocked ?? "").startsWith(`sigma:prompt ${kind} `);
+      });
+      const start = lines(dialogLog).find((entry) => entry.type === "ui_prompt_start" && entry.kind === kind);
+      assert.ok(start, `${kind} must emit a real SDK prompt event`);
+      // Only the known fixture dialog receives Escape. No real permission is approved.
+      await herdrCliAsync(["agent", "send-keys", dialog.pane.pane_id, "esc"]);
+      await until(() => lines(dialogLog).some((entry) => entry.phase === "closed" && entry.kind === kind));
+      const answer = lines(dialogLog).find((entry) => entry.phase === "closed" && entry.kind === kind);
+      assert.equal(answer.result, kind === "confirm" ? false : kind === "custom" ? "cancelled" : null,
+        "fixture must be cancelled, never accidentally accepted by a shell-marker retry");
+      pass(`real ${kind} widget emits the child-owned waiting label and closes on fixture Escape`);
+    }
+    await until(() => lines(dialogLog).some((entry) => entry.phase === "complete"));
+    assert.equal(lines(dialogLog).filter((entry) => entry.type === "ui_prompt_start").length, 5);
+    assert.equal(lines(dialogLog).filter((entry) => entry.type === "ui_prompt_end").length, 5);
+    assert.equal(requests.length, 2, "widgets must not call any model");
+    writeFileSync(join(root, "result.json"), JSON.stringify({ checks, bytes: Buffer.byteLength(expected), sha256: hash(expected), requests: requests.length }, null, 2));
+  } catch (error) {
+    console.error("ACCEPTANCE FAILED", error);
+    throw error;
+  } finally {
+    client?.close();
+    for (const socket of connections) socket.destroy();
+    if (relay.listening) await new Promise<void>((resolve) => relay.close(() => resolve()));
+    await closeRetainedChildTabsForSessionShutdown("quit");
+    try { await tabs?.cleanup(); }
+    finally {
+      if (workspaceId) {
+        // Do not close a workspace if a human added anything during the probe.
+        try {
+          const remaining = await herdr!.listTabsAsync(workspaceId);
+          if (remaining.length === 0) await herdrCliAsync(["workspace", "close", workspaceId]);
+          else console.error(`fixture workspace ${workspaceId} retained: unrecorded tabs exist`);
+        } catch (error) { if (!isHerdrNotFoundError(error)) console.error("fixture cleanup", error); }
+      }
+      server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+    console.log(`EVIDENCE ${root}`);
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => { console.error(error); process.exitCode = 1; });
+}

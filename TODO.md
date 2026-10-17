@@ -105,11 +105,11 @@
 - 下次再出现：先把 `✖` 块连同 `AssertionError` / `actual` / `expected` / `at` 完整留存再动手，不要第三次"听说它抖"。
 - 2026-10-17 追加 12 次真实 interval 定向运行全部通过（与全量验收并发，无伪时钟或手动刷新 marker）；历史 `7275368` 也确认原始断言在汇总中丢失。仍未定位，不把压力测试绿灯冒充根因修复。
 
-### 2.2 未验证（环境依赖，遇到再验，不主动排期）
-1. V4b：herdr socket 断线重连与事件丢失窗口（只测过 150s 健康窗口）。
-2. V11：报告长到接近 TUI 极限时 jsonl 是否仍完整。
-3. V12：子侧等待桥只测过 `confirm`；`select/input/editor/custom` 同源但未验，且上游 `custom()` 固定不带 title
-   （`dist/core/extensions/runner.js`）→ 永远只能归 `sigma:prompt`。
+### 2.2 真实环境验收证据与边界（2026-10-17）
+1. V4b：通过私有 Unix relay 仅切断本次客户端，确认真实 Herdr 自动重连并恢复订阅，收到精确测试 tab 的关闭事件，独立权威快照仍可读取。未重启用户服务；断线期间的状态仍由生产轮询兜底，不宣称无损事件重放。
+2. V11：真实 Pi TUI / 生产 pane runner 的 188,422 字节中文、emoji、首尾空白报告，与完整可解析 JSONL 及返回报告 SHA-256 一致；同文件续跑只新增一条 user 消息。这是明确大小的样本，不是任意长度或渲染帧率保证。
+3. V12：真实 `confirm/select/input/editor/custom` 全部观察到 child-owned 等待标签、SDK start/end 配对及 Escape 取消；测试组件无真实权限或模型调用。上游 `custom()` 不带 title，因此仍归 `sigma:prompt`。
+4. 可复跑：`node scripts/probe-local-acceptance.ts`，私有配置 + 仅 loopback 的确定性 provider，不读写用户认证/设置，不调用付费模型，不注入生产扩展白名单。成功证据位于 `/tmp/pi-sigma/local-acceptance-q7AqCE/result.json`（8 项通过）；只回收本次创建的精确 tab/workspace。
 
 ### 2.3 已知边界（不是待修，但也别当成"已加固"）
 1. **fixer 的 `run` = 本用户的全部权限**：`node <自造脚本>` 以完整 OS 用户权限运行，删写根外的路径、读 `auth.json`/`.ssh` 都不受 read/write roots 约束（`npm`/`git`/`herdr` 走 argv 白名单，其中 `npm` 已注入 `--ignore-scripts` 关掉 `pre*`/`post*` 生命周期钩子——hook 串由 shell 解释，这是 2026-09 收紧的一处）。
