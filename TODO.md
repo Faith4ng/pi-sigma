@@ -141,7 +141,11 @@
 误判，或别的 pi 会话 sweep 越界），要用 `probe:pane` 的“别人家活 tab”分区复现后再单开一条。
 - 2026-10-17 用户更正：**没有手动中断过**，不按人为操作关闭本项。已找回任务 `0a0e4527-7acb-42a1-9e14-ad6090712920` 的原始父 `sigma_result`（home project 会话 `2026-09-12T21-32-41-849Z_01a09789-6ff9-7025-bddd-bab7b465d160.jsonl`，entry `acf4d2c0`）：对应 pane `wZ:p2T/p2V/p2W`。
 - 新证据：Herdr client log 在 `2026-09-12T22:02:44.015906Z` 起记录多次 `raw_input: flushing lone escape after input timeout`，约 40ms 后首子会话 `04199e4b...` 的 `run` 变为 aborted（SIGTERM，276304ms，timedOut=false）；原调用明确传了 timeoutSeconds=600，不能再归为默认 300s wall。该日志支持终端输入解析/转发链路嫌疑，但不含目标 pane ID，**不能单凭时间接近证明 ESC 唯一来源，更不能解释三次关闭**。
-- 当前生产回收路径已通过上方真实跨进程/双工作区验收，旧探针 prefix 清理漏洞也已修复；缺少当时 server 端 tab.close/退出原因日志，仍不能把其中任一机制写成历史事故唯一根因。现有 server log 不覆盖该时段，不修改 Herdr 输入语义或假装历史问题已彻底结案。
+- 当前生产回收路径已通过上方真实跨进程/双工作区验收，旧探针 prefix 清理漏洞也已修复；缺少当时 server 端 tab.close/退出原因日志，仍不能把其中任一机制写成历史事故唯一根因。现有 server log 不覆盖该时段，不能假装历史问题已彻底结案。
+- 2026-10-18 Herdr 源码修复已提交：`/home/oyxl/Projects/herdr` 的 `fix/input-forwarding-pane-close` 分支，`1ed6992b` 修复 confirmed keyboard 模式下延迟分片的 `ESC [ I/O` 焦点报告被拆成真实 Esc 与普通文本。只补齐 host report continuation 识别，不吞真人 Esc、不改 pane 关闭策略；`cd902658` 单独修正 WSL 的 OSC4 测试假设及服务尚未装好 signal handler 就发信号的测试竞态。两笔作者/提交者均为 `Codex <codex@openai.com>`。
+- 三层回归覆盖生产 framer、client shell → pane encoder 及真实隔离 server/client PTY；最后一层使用两个独立子进程，确认延迟 focus 不注入 Esc、不误关 pane，真人 Esc 仍交给正确子进程，精确关闭一个 pane 不影响另一个。生产修复反向撤回时，framer/转发/真实 PTY 均已复现失败，恢复后通过。Linux `just ci` 全量 4033 项通过（另 14 项既有忽略），strict clippy、maintenance 与集成测试通过，docs contract 7 项通过；`just check` 的 Windows cross-lint 因缺 SDK 未通过，未擅自下载 SDK 或接受许可证，不宣称全平台门禁通过。
+- 历史归因边界：这次 focus continuation 回归来自上游 `898f733f9`（2026-09-29），**不能用它解释更早的 2026-09-13 三次消失**。Herdr 关闭链路中未发现通用的约五分钟活 pane 回收器；agent 启动期限仅更新托管元数据，不能等同于 pane 自动关闭。现有回归证明当前输入缺陷已修，不补造历史关闭原因。
+- **待现用环境验收**：截至 2026-10-18，`/home/oyxl/.local/bin/herdr` 仍为未替换的 0.9.5（30285672 bytes，mtime 2026-10-17 19:00:34 +0800）；上述修复只在隔离 debug server/client 中验证，未重启用户服务或操作现有 pane。需要用户另行允许安装/切换与可能的会话中断后，再安排现用客户端验收；不得将源码提交当作现用环境已生效。
 
 ## 3. 未做的 Feature
 
