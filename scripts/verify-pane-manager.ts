@@ -11,6 +11,9 @@ import { StateStore } from "../runtime/storage.ts";
 import { Herdr, detectContext } from "../runtime/herdr.ts";
 import { paneBackendAvailable, runPaneChild } from "../runtime/pane-runner.ts";
 import { TaskManager } from "../runtime/task-manager.ts";
+import { ProbeTabs } from "./probe-tabs.ts";
+
+const probeTabs = new ProbeTabs(new Herdr(detectContext()));
 
 process.env.PI_SIGMA_CLI_ENTRY ??= realpathSync(execFileSync("which", ["pi"], { encoding: "utf8" }).trim());
 
@@ -92,6 +95,7 @@ if (!first) {
     /* already gone */
   }
   console.error("FAIL: task did not settle");
+  await probeTabs.cleanup();
   process.exit(1);
 }
 console.log(`[result] status=${first.task.status} report=${JSON.stringify(first.report.slice(0, 40))}`);
@@ -167,16 +171,6 @@ const ok =
   appended;
 console.log(`\n${ok ? "PASS" : "FAIL"} pane backend through TaskManager`);
 
-// Reclaim the σ tabs this run created (herdr agent names are released on exit,
-// so the tab is the only handle left).
-const herdr = new Herdr(detectContext());
-for (const tab of herdr.listTabs().filter((entry) => entry.label?.startsWith("\u03c3"))) {
-  herdr.adopt(tab.tab_id, tab.tab_id);
-  try {
-    herdr.closeTab(tab.tab_id);
-  } catch {
-    /* not ours */
-  }
-}
+await probeTabs.cleanup();
 
 process.exit(ok ? 0 : 1);

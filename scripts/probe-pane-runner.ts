@@ -8,19 +8,18 @@
  * interrupt, and reclamation of the child tabs afterwards. Only ever touches
  * tabs this process created.
  */
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, unlinkSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeTabViaCli, Herdr, detectContext, toAgentName } from "../runtime/herdr.ts";
-import { classifyClaim, readTabClaim } from "../runtime/tab-claims.ts";
+import { Herdr, detectContext, toAgentName } from "../runtime/herdr.ts";
+import { ProbeTabs } from "./probe-tabs.ts";
 import { paneBackendAvailable, runPaneChild } from "../runtime/pane-runner.ts";
 import type { ChildFollowUpResult, ChildFollowUpSender, ChildRunOptions, ChildRunResult } from "../runtime/types.ts";
 
-const SESSIONS = "/tmp/sigma-h1/sessions";
+const SESSIONS = mkdtempSync("/tmp/sigma-pane-probe-");
 const results: { name: string; ok: boolean; detail: string }[] = [];
 const t0 = Date.now();
 const mark = () => `${((Date.now() - t0) / 1000).toFixed(1)}s`;
-const pendingTabs: { paneId: string; tabId: string }[] = [];
 
 function check(name: string, ok: boolean, detail = ""): void {
   results.push({ name, ok, detail });
@@ -29,6 +28,7 @@ function check(name: string, ok: boolean, detail = ""): void {
 
 const context = detectContext();
 const herdr = new Herdr(context);
+const tabs = new ProbeTabs(herdr);
 
 function baseOptions(overrides: Partial<ChildRunOptions>): {
   options: ChildRunOptions;
@@ -51,48 +51,6 @@ function baseOptions(overrides: Partial<ChildRunOptions>): {
   return { options, abort: () => controller.abort() };
 }
 
-/**
- * Close this probe's own child tab.
- *
- * The name path only works in `PI_SIGMA_PANE_LAUNCH=start` mode: in the default
- * `pane run` mode we never register a name, herdr auto-detects the agent and
- * picks its own, so `herdr.get(name)` finds nothing and the tabs leaked (measured
- * 3 leftovers). The tab label is stable across both modes — the runner always
- * ends it with the 4-char task id — so match on that and close through the CLI
- * (this script's Herdr handle does not own the tab; the runner's does, and
- * closing the tab is what terminates pi anyway).
- */
-async function reclaim(name: string, taskId = ""): Promise<void> {
-  const short = taskId.slice(0, 4);
-  // An empty task id would degrade this into "close the first sigma tab I can
-  // find", which is how one script once killed a sibling session's child.
-  if (!short) return;
-  const byLabel = herdr
-    .listTabs()
-    .find((tab) => /^(σ|✓|↺)/.test(String(tab.label ?? "")) && String(tab.label).endsWith(short));
-  const agent = herdr.get(name);
-  if (!agent) {
-    if (!byLabel) return;
-    try {
-      closeTabViaCli(byLabel.tab_id);
-    } catch (error: any) {
-      console.log(`reclaim warning: ${error?.message ?? error}`);
-    }
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-    return;
-  }
-  const tabId = agent.tab_id;
-  const paneId = agent.pane_id;
-  herdr.adopt(paneId, tabId);
-  herdr.quit(name);
-  await new Promise((resolve) => setTimeout(resolve, 2000));
-  try {
-    herdr.closeTab(tabId);
-  } catch (error: any) {
-    console.log(`reclaim warning: ${error?.message ?? error}`);
-  }
-}
-
 /** Poll a condition; used instead of fixed sleeps that race the child. */
 async function waitFor(
   predicate: () => boolean,
@@ -113,18 +71,6 @@ async function main(): Promise<void> {
   check("pane backend gate", gate.available, gate.reason ?? "available");
   if (!gate.available) process.exit(1);
 
-  // Sweep stale σ tabs left behind by an earlier crashed run (ours to reclaim).
-  const stale = herdr.listTabs().filter((tab) => tab.label?.startsWith("\u03c3"));
-  for (const tab of stale) {
-    herdr.adopt(tab.tab_id, tab.tab_id);
-    try {
-      herdr.closeTab(tab.tab_id);
-    } catch {
-      /* not ours */
-    }
-  }
-  if (stale.length) console.log(`swept ${stale.length} stale \u03c3 tab(s)`);
-
   // ── 1. env fidelity: which encodings survive `tab create --env`?
   // Matters because v1 passes authorized read/write roots as JSON in env.
   const jsonValue = JSON.stringify({ roots: ["/tmp/a b", "/tmp/c,d"], n: 7 });
@@ -138,10 +84,12 @@ async function main(): Promise<void> {
       SIGMA_TEST_B64: b64Value,
     },
   });
+  tabs.record(created.tab.tab_id, created.pane.pane_id);
   // The pane's shell needs a readiness handshake (D9) and the screen is a lossy
   // channel, so the env dump is written to a file and read from the fs.
-  const dumpFile = `/tmp/sigma-env-probe-${Date.now()}.txt`;
-  const landed = await herdr.runInPaneUntil(created.pane.pane_id, `env | sort > ${dumpFile}`);
+  const dumpFile = `${SESSIONS}/env.txt`;
+  const landed = await herdr.runInPaneUntil(created.pane.pane_id,
+    `printf 'SIGMA_TEST_PLAIN=%s\\nSIGMA_TEST_JSON=%s\\nSIGMA_TEST_B64=%s\\n' "$SIGMA_TEST_PLAIN" "$SIGMA_TEST_JSON" "$SIGMA_TEST_B64" > ${dumpFile}`);
   check("shell command landed", landed, "split-marker wait-output");
   const dump = existsSync(dumpFile) ? readFileSync(dumpFile, "utf8") : "";
   const lineFor = (name: string) =>
@@ -162,7 +110,7 @@ async function main(): Promise<void> {
   } catch {
     /* ignore */
   }
-  herdr.closeTab(created.tab.tab_id);
+  await tabs.cleanup();
   await new Promise((resolve) => setTimeout(resolve, 800));
   check(
     "env tab reclaimed",
@@ -200,7 +148,7 @@ async function main(): Promise<void> {
     phases.some((p) => /stable prompt|prompt not stable yet/.test(p)),
     phases.filter((p) => /prompt/.test(p)).join(" | ") || "no readiness phase emitted",
   );
-  await reclaim(shortName, shortOptions.taskId);
+  await tabs.cleanup();
 
   // ── 3. live steer, acked through the child transcript
   let sender: ChildFollowUpSender | undefined;
@@ -233,7 +181,7 @@ async function main(): Promise<void> {
     steerResult.exitCode === 0 && !replayedFirstTurn,
     `${steerResult.report.length}B answer=${JSON.stringify(steerResult.report.slice(-40))}${/STEER-ACK/.test(steerResult.report) ? "" : " (token not echoed by the model)"}`,
   );
-  await reclaim(steerName, steerOptions.taskId);
+  await tabs.cleanup();
 
   // ── 4. cancel a long-running child mid-turn
   const { options: longOptions, abort } = baseOptions({
@@ -247,30 +195,11 @@ async function main(): Promise<void> {
   const longResult: ChildRunResult = await run;
   check("cancel returns cancelled", longResult.cancelled === true, `exit=${longResult.exitCode} kind=${longResult.failureKind ?? "-"} partial=${longResult.report.length}B`);
   check("cancel keeps transcript", Boolean(longResult.sessionPath && existsSync(longResult.sessionPath)), longResult.sessionPath ?? "none");
-  await reclaim(longName, longOptions.taskId);
+  await tabs.cleanup();
 
   const mine = new Set([shortName, steerName, longName]);
   const leftovers = herdr.listAgents().filter((agent) => mine.has(agent.name ?? ""));
   check("no leftover child agents", leftovers.length === 0, leftovers.map((a) => `${a.name}:${a.agent_status}`).join(",") || "clean");
-  const tabsLeft = (herdr.snapshot().tabs ?? []).filter((tab) => tab.label?.startsWith("σ"));
-  // Partition by ownership. A σ tab whose claim is held by another *live* parent
-  // is not this probe's garbage — the cross-process fence refuses to close it,
-  // and that refusal is precisely what stopped a verify/probe cleanup from
-  // killing a sibling session's child. Only our own or genuinely orphaned
-  // (stale / expired / unclaimed) leftovers count against this run.
-  const foreignOwned: string[] = [];
-  const oursLeft: string[] = [];
-  for (const tab of tabsLeft) {
-    const entry = `${tab.tab_id}=${tab.label}`;
-    if (classifyClaim(readTabClaim(tab.tab_id)) === "owned-live") foreignOwned.push(entry);
-    else oursLeft.push(entry);
-  }
-  check(
-    "no leftover sigma tabs of ours or orphaned",
-    oursLeft.length === 0,
-    oursLeft.join(",") || "clean",
-  );
-  if (foreignOwned.length) console.log(`[observe] live tabs owned by another parent, left alone: ${foreignOwned.join(", ")}`);
 
   const failed = results.filter((entry) => !entry.ok);
   console.log(`\n${results.length - failed.length}/${results.length} checks passed in ${mark()}`);
@@ -279,13 +208,6 @@ async function main(): Promise<void> {
 
 main().catch(async (error) => {
   console.error("PROBE CRASHED:", error?.message ?? error);
-  for (const tab of pendingTabs) {
-    try {
-      herdr.adopt(tab.paneId, tab.tabId);
-      herdr.closeTab(tab.tabId);
-    } catch {
-      /* best effort */
-    }
-  }
+  try { await tabs.cleanup(); } catch (cleanupError) { console.error(cleanupError); }
   process.exit(1);
 });

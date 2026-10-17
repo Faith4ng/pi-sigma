@@ -19,6 +19,9 @@ import { StateStore } from "../runtime/storage.ts";
 import { TaskManager } from "../runtime/task-manager.ts";
 import { Herdr, detectContext } from "../runtime/herdr.ts";
 import { paneBackendAvailable, runPaneChild } from "../runtime/pane-runner.ts";
+import { ProbeTabs } from "./probe-tabs.ts";
+
+const probeTabs = new ProbeTabs(new Herdr(detectContext()));
 
 const root = join("/tmp", `sigma-resume-${randomUUID().slice(0, 8)}`);
 const workspace = realpathSync(join(import.meta.dirname, ".."));
@@ -83,6 +86,7 @@ const settled = await manager.awaitTerminal(first.task.taskId, signal);
 if (!settled || settled.task.status !== "completed") {
   console.error(`FAIL: first run did not complete (status=${settled?.task.status ?? "no terminal result"} error=${JSON.stringify(settled?.task.error ?? null)})`);
   console.error("report >>>\n" + (settled?.report ?? "").slice(0, 1200));
+  await probeTabs.cleanup();
   process.exit(1);
 }
 const sessionOne = settled.task.childSessionPath;
@@ -135,15 +139,5 @@ const ok =
   && users.raw === 2;
 console.log(`\n${ok ? "PASS" : "FAIL"} pane resume continues the same child session (one prompt per turn)`);
 
-const herdr = new Herdr(detectContext());
-for (const tab of herdr.listTabs().filter((entry) => /^[σ✓↺]/.test(entry.label ?? ""))) {
-  herdr.owned.claimTab(tab.tab_id);
-  try {
-    herdr.closeTab(tab.tab_id);
-  } catch {
-    /* already gone */
-  } finally {
-    herdr.owned.releaseTab(tab.tab_id);
-  }
-}
+await probeTabs.cleanup();
 process.exit(ok ? 0 : 1);
