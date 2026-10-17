@@ -130,7 +130,8 @@
 ### 4.2 几条硬不变式（破了会静默丢报告 / 误杀别人的 tab）
 - **等待态绝不能终局化一个活孩子**：一般 `done` 有宽限（`PI_SIGMA_DONE_GRACE_MS`，默认 30s），`idle` 无宽限；
   但 transcript 一旦出现结构化中断证据（assistant `stopReason:"aborted"`，或 tool 的 `toolResult.details.status:"aborted"`
-  + `aborted:true`），run 级中断证据会同时挂起 live pane 的 `idle|done`，直到打断之后出现真报告；pane 死亡与墙钟仍兜底。
+  + `aborted:true`），run 级中断证据会同时挂起 live pane 的 `idle|done`，直到打断之后出现真报告；墙钟仍兜底。
+  中断后 pane 消失且没有新报告必须记为 `cancelled`，不能走 `premature_exit` 自动 sibling 重试；父侧已确认的 ESC 状态沿也适用。
 - **模型侧不存在任何阻塞路径**：`subagent` 没有 `wait`，`subagent_status` 的收割叫 `collect`（旧名 `waitFor` 作惰性别名）且**纯读不 await**；
   模型工具返回路径不等待孩子终局；`pushTerminalResult` 的等待脱离该路径，内部 `awaitTerminal` 仍供后台 push 和显式编排使用。
   理由不是体验而是安全：父轮是对人唯一的通道，工具在飞时一个字也发不出来，而过去解冻的唯一手段 ESC 会直接 `cancel` 孩子、丢掉它已做完的活。
@@ -139,7 +140,9 @@
   为何不能只删 schema：**pi 不校验工具入参**（`dist/core/tools/tool-definition-wrapper.js` 把 `params` 直通 `execute`，无 `Value.Check`/ajv），
   删 schema 只是不再广告；硬约束来自"没有代码读它" + 类型里没它（`execute` 的 `params: Static<TParams>`，读了就编译失败）。
   旧名走 `removedFlag()`/`legacyWaitFor()` 惰性接受并在结果里说明，**不要 return failed**（拒绝烧一轮还诱发重试）。
-- **stalled 只报不杀**：抬标 + steer 父会话，绝不 abort、不改 status、不删 follow-up（人/父发起的 `subagent_interrupt` 是另一件事）。
+- **stalled 只报不杀**：抬标 + 通知父会话，绝不 abort、不改 status、不删 follow-up（人/父发起的 `subagent_interrupt` 是另一件事）。
+  中断/取消通知不能触发模型回合；已中断孩子的 stalled 通知也不能自动续跑它。父会话 abort 后，所有后台推送只显示、不唤醒，直到新的用户回合。
+- **监督不得全目录读正文**：子 transcript 路径缓存、正文异步增量读取；定位只读有界 header、优先 ID 文件名，缓存命中不重复解析历史正文。
 - **工具在飞算活动，但有上界**：孩子侧把 `tool_execution_start/end` 计入同一个 `tokens.sigma_gen`（三段式 `epoch:count:tK`，只有 `tK` 动时归 tool 相），
   父侧 `TOOL_PHASE` 只当活动、不覆盖持久 phase；另一条腿是父侧转录兜底（末条 assistant 以未配对 `toolCall` 结尾，与 `lastSettledReport` 共用同一纯函数），
   它是“状态不是运动”的 fallback。两条腿的上界都是 `PI_SIGMA_TOOL_INFLIGHT_MAX_MS`（默认 900s），总闸 `PI_SIGMA_TOOL_INFLIGHT=0`；

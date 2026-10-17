@@ -524,7 +524,7 @@ test("a human ESC is recognized from transcript evidence and fences off pre-inte
   assert.deepEqual(interruptObservations.map((entry) => entry.attributedTo), ["transcript-evidence"]);
 });
 
-test("a dead pane still terminates a parent-interrupted run instead of hanging forever", async () => {
+test("a dead pane after parent interruption cancels the run without authorizing a sibling retry", async () => {
   const { result, interruptOutcome } = await drive(
     [{ status: "working" }, { status: "idle", live: false }],
     {},
@@ -532,8 +532,80 @@ test("a dead pane still terminates a parent-interrupted run instead of hanging f
   );
 
   assert.equal(interruptOutcome?.took, true);
-  assert.equal(result.failureKind, "premature_exit", result.stderr);
+  assert.equal(result.cancelled, true, result.stderr);
+  assert.equal(result.exitCode, 130);
+  assert.equal(result.infraFailure, false);
+  assert.equal(result.retryable, false);
+});
+
+test("a dead pane after status-confirmed parent ESC cancels even before an aborted record is flushed", async () => {
+  const { result, interruptOutcome } = await drive(
+    [{ status: "working" }, { status: "idle", live: false }],
+    {},
+    { interruptAtStatus: "working", appendAbortedOnInterrupt: false, timeoutSeconds: 5 },
+  );
+
+  assert.equal(interruptOutcome?.took, true);
+  assert.equal(interruptOutcome?.via, "status");
+  assert.equal(interruptOutcome?.abortedRecord, false);
+  assert.equal(result.cancelled, true, result.stderr);
+  assert.equal(result.exitCode, 130);
+  assert.equal(result.infraFailure, false);
+  assert.equal(result.retryable, false);
+});
+
+test("a dead pane after a human assistant abort never becomes retryable infrastructure failure", async () => {
+  const { result, interruptObservations } = await drive([
+    { status: "working" },
+    { status: "working", live: false, append: [aborted()] },
+  ]);
+
+  assert.deepEqual(interruptObservations.map((entry) => entry.attributedTo), ["transcript-evidence"]);
+  assert.equal(result.cancelled, true, result.stderr);
+  assert.equal(result.exitCode, 130);
+  assert.equal(result.infraFailure, false);
+  assert.equal(result.retryable, false);
+});
+
+test("a dead pane after an aborted tool result never becomes retryable infrastructure failure", async () => {
+  const { result, interruptObservations } = await drive([
+    { status: "working" },
+    { status: "working", live: false, append: [toolAborted(), assistantError()] },
+  ]);
+
+  assert.deepEqual(interruptObservations.map((entry) => entry.attributedTo), ["transcript-evidence"]);
+  assert.equal(result.cancelled, true, result.stderr);
+  assert.equal(result.exitCode, 130);
+  assert.equal(result.infraFailure, false);
+  assert.equal(result.retryable, false);
+});
+
+test("a vanished pane without interruption evidence remains a retryable premature exit", async () => {
+  const { result, interruptObservations } = await drive([
+    { status: "working" },
+    { status: "working", live: false },
+  ]);
+
+  assert.deepEqual(interruptObservations, []);
+  assert.equal(result.cancelled, false, result.stderr);
+  assert.equal(result.failureKind, "premature_exit");
   assert.equal(result.exitCode, 1);
+  assert.equal(result.infraFailure, true);
+  assert.equal(result.retryable, true);
+});
+
+test("an accepted final report after interruption still completes even when the pane then closes", async () => {
+  const { result, interruptObservations } = await drive([
+    { status: "working", append: [aborted()] },
+    { status: "idle", live: false, append: [user("finish after the pause"), assistant(text("new final report"))] },
+  ]);
+
+  assert.deepEqual(interruptObservations.map((entry) => entry.attributedTo), ["transcript-evidence"]);
+  assert.equal(result.cancelled, false, result.stderr);
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.report, "new final report");
+  assert.equal(result.infraFailure, false);
+  assert.equal(result.retryable, false);
 });
 
 // ── the knobs and the backstops the loop above relies on ──────────────────────

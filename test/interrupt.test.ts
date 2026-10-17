@@ -5,6 +5,9 @@ import { tempDir, test } from "./temp-dir.ts";
 import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
 import { TaskManager } from "../runtime/task-manager.ts";
 import type { ChildInterruptOutcome, ChildRunOptions, ChildRunResult, PersistedState, TaskRecord } from "../runtime/types.ts";
+import { isolateAgentDir } from "./isolate-agent-dir.ts";
+
+isolateAgentDir();
 
 class MemoryStore {
   readonly dir: string;
@@ -298,7 +301,69 @@ test("interrupt plus redirect keeps status, signal, and follow-up channel alive"
     assert.deepEqual(runner.messages, ["report current state and finish", "one more detail"]);
     assert.match(task.currentPhase ?? "", /interrupted by parent/);
     assert.deepEqual(notices, [], "an acknowledged redirect suppresses the unattended-interrupt push");
+
+    runner.release();
+    const completed = await harness.manager.awaitTerminal(task.taskId, new AbortController().signal, 2);
+    assert.equal(completed?.task.status, "completed", "a new report after explicit direction still completes the interrupted child");
+    assert.equal(completed?.report, "final report");
+    assert.equal(task.attempts.length, 1, "a successful post-interrupt report needs no sibling attempt");
   } finally {
     await cleanup(harness.manager, task, runner.release);
+  }
+});
+
+test("an interrupted cancelled result never retries even if stale infrastructure flags remain", async () => {
+  let runs = 0;
+  const harness = managerWith(async (options) => {
+    runs += 1;
+    options.onInterrupted?.({ at: new Date().toISOString(), attributedTo: "transcript-evidence" });
+    return {
+      ...result(options, ""),
+      exitCode: 130,
+      cancelled: true,
+      infraFailure: true,
+      retryable: true,
+      failureKind: "premature_exit",
+      error: "pane disappeared after the aborted turn",
+    };
+  });
+  const task = spawn(harness.manager, harness.workspace);
+  try {
+    const terminal = await harness.manager.awaitTerminal(task.taskId, new AbortController().signal, 2);
+    assert.equal(terminal?.task.status, "cancelled");
+    assert.equal(runs, 1, "cancellation must take precedence over retryable infrastructure failure");
+    assert.equal(task.attempts.length, 1);
+    assert.equal(task.attempts[0].status, "cancelled");
+    assert.equal(task.attempts[0].exitCode, 130);
+    assert.equal(task.pendingRevive, undefined);
+  } finally {
+    await cleanup(harness.manager, task);
+  }
+});
+
+test("an ordinary premature exit still retries within the configured attempt budget", async () => {
+  let runs = 0;
+  const harness = managerWith(async (options) => {
+    runs += 1;
+    return {
+      ...result(options, ""),
+      exitCode: 1,
+      infraFailure: true,
+      retryable: true,
+      failureKind: "premature_exit",
+      error: "pane disappeared without interruption evidence",
+    };
+  });
+  const task = spawn(harness.manager, harness.workspace);
+  try {
+    const terminal = await harness.manager.awaitTerminal(task.taskId, new AbortController().signal, 3);
+    assert.equal(terminal?.task.status, "failed");
+    assert.equal(runs, 3, "ordinary infrastructure failure keeps the default three-attempt budget");
+    assert.equal(task.attempts.length, 3);
+    assert.ok(task.attempts.every((attempt) => attempt.status === "failed"));
+    assert.ok(task.attempts.every((attempt) => attempt.failureKind === "premature_exit"));
+    assert.equal(new Set(task.attempts.map((attempt) => attempt.sessionId)).size, 3, "retries create new sibling sessions");
+  } finally {
+    await cleanup(harness.manager, task);
   }
 });

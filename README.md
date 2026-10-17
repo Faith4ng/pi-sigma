@@ -285,9 +285,15 @@ FIFO 挤出而重置预算（那会重复打扰已看过的真人），也不需
 `send-keys` 家族。runner 不依赖调用者身份，而是识别 transcript 的两种结构化中断证据：generation 写
 assistant `stopReason:"aborted"`；tool 写 `toolResult.details.status:"aborted"` + `aborted:true`。无论父侧工具
 还是你在孩子 tab 里亲手按 ESC，随后 live pane 的 `done`/`idle` 都由 run 级中断证据挂起终局，直到孩子
-收到新方向并产出中断后的真报告；pane 死亡与墙钟仍兜底。若无人驱动，父会话会收到
-一次 report-only steer 提醒（任务仍 running），之后 stalled 仍照常提醒。完整实测记录见 TODO 的
+收到新方向并产出中断后的真报告；墙钟仍兜底。中断后 pane 消失且没有新报告时，任务记为
+`cancelled`，不再作为 `premature_exit` 自动重派。若无人驱动，父会话会收到一次只显示、不触发
+模型回合的中断提醒（任务仍 running），之后 stalled 提醒也不会自动续跑这个孩子。
+父会话自身被 abort 后，后台结果和提醒仍可显示，但不能重新唤醒模型；新的用户回合才恢复正常唤醒。
+显式 `subagent_message` 或 interrupt 的 `redirect` 仍可继续工作。完整实测记录见 TODO 的
 「herdr 线上事实」一节，**改这块之前先读它**。
+
+监督读取缓存每个孩子的 transcript 路径，只异步读取新增 JSONL 字节；定位只读有界文件头，
+优先匹配 session ID 文件名，不再反复同步读取同目录下全部历史会话正文。
 
 ## 配置
 

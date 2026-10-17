@@ -28,6 +28,7 @@ import {
   renderCard,
 } from "./report-card.ts";
 import { reportSuppressed } from "./timer-guard.ts";
+import { ParentPushPolicy } from "./parent-push-policy.ts";
 import {
   automaticReadRoots,
   canonicalExistingAncestor,
@@ -360,6 +361,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
    */
   let activeSessionFile: string | undefined;
   let activePi: ExtensionAPI | undefined = pi;
+  const pushPolicy = new ParentPushPolicy();
 
   type PiMessagePayload = Parameters<ExtensionAPI["sendMessage"]>;
 
@@ -490,10 +492,11 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
               parentSessionPath: task.parentSessionPath,
             },
           },
-          { triggerTurn: true, deliverAs: "steer" },
+          pushPolicy.deliveryOptions(key, task.taskId, "stalled"),
         );
       },
       onChildInterrupted: (task, info) => {
+        pushPolicy.interruptChild(task.taskId);
         if (!interruptPushEnabled()) return;
         if (activeSessionFile && resolve(activeSessionFile) !== key) {
           pushNotifier.notifySuppressed({ kind: "interrupt", role: task.role, taskId: task.taskId, episodeKey: info.at });
@@ -508,12 +511,13 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
             content:
               `Pi Sigma ${task.role} ${task.taskId.slice(0, 8)} was interrupted by ${origin}. `
               + `The task is still running but the child is stopped at its prompt with nobody driving it.\n\n`
-              + `You must send the next real work step or request a truthful progress report with subagent_message ${task.taskId.slice(0, 8)}. `
-              + `Do not send a mere OK/acknowledgement: it can be mistaken for the final report. Without direction, the child will remain silent until the 180s stalled reminder and ultimately its wall timeout.`,
+              + `Wait for explicit user direction before continuing this child with subagent_message ${task.taskId.slice(0, 8)}. `
+              + `This notification must not restart the stopped work. Do not send a mere OK/acknowledgement: it can be mistaken for the final report. `
+              + `If the interrupted pane closes without a new final report, the task is cancelled and will not be retried.`,
             display: true,
             details: { taskId: task.taskId, role: task.role, title: task.taskTitle, status: task.status, interruptedAt: info.at, attributedTo: info.attributedTo },
           },
-          { triggerTurn: true, deliverAs: "steer" },
+          pushPolicy.deliveryOptions(key, task.taskId, "interrupted"),
         );
       },
       // H5: a child published a "waiting for a human" label. This reporting
@@ -631,7 +635,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
             // envelope field and is the one explicit extra.
             details: reportCardDetailsFromEnvelope(envelope, { parentSessionPath: task.parentSessionPath }),
           },
-          { triggerTurn: true, deliverAs: "steer" },
+          pushPolicy.deliveryOptions(spawnedIn, taskId, task.status === "cancelled" ? "cancelled" : task.status === "failed" ? "failed" : "result"),
         );
       })
       .catch(() => {
@@ -1026,6 +1030,10 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       }
       try {
         const delivery = await runtime.manager.sendMessage(params.taskId, params.message);
+        if (delivery.queued) {
+          const task = runtime.manager.resolveTask(params.taskId);
+          if (task) pushPolicy.continueChild(task.taskId);
+        }
         const acknowledgement = delivery.ackedAt
           ? `observed in child transcript at ${delivery.ackedAt}`
           : `not yet observed in child transcript: ${delivery.warning ?? delivery.error ?? "no transcript observation timestamp"}`;
@@ -1075,6 +1083,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       }
       try {
         const outcome = await runtime.manager.interrupt(params.taskId, params.redirect);
+        if (outcome.redirect?.queued) pushPolicy.continueChild(outcome.taskId);
         const redirect = outcome.redirect
           ? ` Redirect ${outcome.redirect.queued ? "sent" : "not queued"}; ${outcome.redirect.ackedAt ? `observed in child transcript at ${outcome.redirect.ackedAt}` : `not yet observed in child transcript: ${outcome.redirect.warning ?? outcome.redirect.error ?? "no transcript observation timestamp"}`}. Record visibility does not confirm the model processed it.`
           : "";
@@ -1133,6 +1142,23 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
     // without crashing (see deliverPiMessage).
     activePi = pi;
     getRuntime(ctx);
+  });
+
+  // Sigma pushes are custom turns; only a new user turn re-arms background
+  // wakeups. Clearing this on agent_start would let a push clear its own stop.
+  pi.on("before_agent_start", (event, ctx) => {
+    const parent = ctx.sessionManager.getSessionFile();
+    if (parent && event.messageType === "user") pushPolicy.startUserTurn(resolve(parent));
+  });
+  pi.on("message_end", (event, ctx) => {
+    const parent = ctx.sessionManager.getSessionFile();
+    if (parent && event.message.role === "assistant" && event.message.stopReason === "aborted") {
+      pushPolicy.stopParent(resolve(parent));
+    }
+  });
+  pi.on("agent_settled", (event, ctx) => {
+    const parent = ctx.sessionManager.getSessionFile();
+    if (parent && event.aborted) pushPolicy.stopParent(resolve(parent));
   });
 
   pi.on("session_shutdown", (event) => {

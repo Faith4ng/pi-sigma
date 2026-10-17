@@ -17,7 +17,7 @@
  *    `runtime/blocked-policy.ts`).
  */
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -45,6 +45,9 @@ import { generationTokenToolTicks } from "./child/generation-bridge.ts";
 import { extractSelfReport } from "./self-report-transcript.ts";
 import type { ChildSelfReport } from "./self-report.ts";
 import { reportSuppressed } from "./timer-guard.ts";
+import { ChildTranscriptReader, findSessionFile, type TranscriptEntry } from "./transcript-reader.ts";
+export { findSessionFile, newestSessionFile } from "./transcript-reader.ts";
+export type { TranscriptEntry } from "./transcript-reader.ts";
 import {
   ROLE_TOOLS,
   type ChildFollowUpResult,
@@ -63,20 +66,14 @@ const DELIVERY_CONFIRM_MS = 20_000;
 const DELIVERY_ROUNDS = 1;
 
 /** Poll a predicate until it holds or the budget runs out. */
-function waitFor(predicate: () => boolean, timeoutMs: number, intervalMs = 1_000): Promise<boolean> {
-  return new Promise((resolve) => {
-    const deadline = Date.now() + timeoutMs;
-    const tick = (): void => {
-      if (predicate()) {
-        resolve(true);
-      } else if (Date.now() >= deadline) {
-        resolve(false);
-      } else {
-        setTimeout(tick, intervalMs);
-      }
-    };
-    tick();
-  });
+async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs: number, intervalMs = 1_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    if (await predicate()) return true;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return false;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(intervalMs, remaining)));
+  }
 }
 const POLL_MS = 1_500;
 const INTERRUPT_SETTLE_MS = 15_000;
@@ -345,16 +342,6 @@ export function subagentDispatchBlocker(): string | undefined {
   return `subagent dispatch requires a herdr environment (the pane backend is Pi Sigma's only backend): ${gate.reason ?? "herdr unavailable"}`;
 }
 
-export interface TranscriptEntry {
-  type?: string;
-  timestamp?: string;
-  /** pi's per-entry id; lets the self-report extractor walk the session tree. */
-  id?: string;
-  /** pi's parent link for the active branch (the id this entry extends). */
-  parentId?: string | null;
-  message?: any;
-}
-
 /** The newest `type: "message"` entry, or `undefined`: pi appends, so this is the tail. */
 export function newestMessageEntry(entries: TranscriptEntry[]): TranscriptEntry | undefined {
   for (let index = entries.length - 1; index >= 0; index -= 1) {
@@ -401,56 +388,6 @@ function interruptEvidenceRecordCount(entries: TranscriptEntry[]): number {
       && entry.message?.details?.aborted === true
       && entry.message?.details?.status === "aborted";
   }).length;
-}
-
-/** The most recently modified transcript carrying this session id. */
-export function newestSessionFile(sessionDir: string, sessionId: string): string | undefined {
-  let best: { path: string; mtime: number } | undefined;
-  let names: string[];
-  try {
-    names = readdirSync(sessionDir);
-  } catch {
-    return undefined;
-  }
-  for (const name of names) {
-    if (!name.endsWith(".jsonl") || !name.includes(sessionId.slice(0, 8))) continue;
-    const path = join(sessionDir, name);
-    try {
-      const header = readFileSync(path, "utf8").split("\n", 1)[0];
-      const parsed = JSON.parse(header) as { type?: string; id?: string };
-      if (parsed.type !== "session" || parsed.id !== sessionId) continue;
-      const mtime = statSync(path).mtimeMs;
-      if (!best || mtime > best.mtime) best = { path, mtime };
-    } catch {
-      continue;
-    }
-  }
-  return best?.path;
-}
-
-/**
- * The transcript in `sessionDir` whose session header carries `sessionId`.
- * Used when no deterministic launch path is available (probes, recovered
- * tasks): pi names the file itself, so the header is the only reliable match.
- */
-export function findSessionFile(sessionDir: string, sessionId: string): string | undefined {
-  try {
-    for (const name of readdirSync(sessionDir)) {
-      if (!name.endsWith(".jsonl")) continue;
-      const path = join(sessionDir, name);
-      try {
-        const prefix = readFileSync(path, "utf8").slice(0, 4096);
-        const first = prefix.split(/\r?\n/, 1)[0];
-        const header = JSON.parse(first) as { type?: string; id?: string };
-        if (header.type === "session" && header.id === sessionId) return resolve(path);
-      } catch {
-        // Ignore a file being concurrently written or a malformed legacy file.
-      }
-    }
-  } catch {
-    return undefined;
-  }
-  return undefined;
 }
 
 function readEntries(sessionPath: string | undefined): TranscriptEntry[] {
@@ -1592,7 +1529,14 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   // Re-armable wakeup: events only accelerate the poll loop, they are never the
   // sole source of truth (a one-shot promise would stop waking after event #1).
   let wakeListeners: Array<() => void> = [];
-  const poked = (): Promise<void> => new Promise((resolve) => wakeListeners.push(resolve));
+  const poked = (): { promise: Promise<void>; dispose: () => void } => {
+    let listener!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      listener = resolve;
+      wakeListeners.push(listener);
+    });
+    return { promise, dispose: () => { wakeListeners = wakeListeners.filter((pending) => pending !== listener); } };
+  };
   const wake = () => {
     const listeners = wakeListeners;
     wakeListeners = [];
@@ -1700,21 +1644,17 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   const taskText = useFileReference
     ? `Read the task brief at ${envelope} with your read tool, then complete it exactly as specified.`
     : brief;
-  // `sessionPath` is only a guess until pi has written the file: the runtime uses
-  // its own timestamp in the name, so always resolve by session header id.
-  // After a resume attempt the directory can hold *two* transcripts with the same
-  // session id, so "the" transcript means the newest one that still grows.
-  const currentTranscript = (): string | undefined => {
-    const candidates = [
-      sessionPath,
-      findSessionFile(options.sessionDir, options.sessionId),
-      newestSessionFile(options.sessionDir, options.sessionId),
-    ].filter((path): path is string => Boolean(path && existsSync(path)));
-    return candidates.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+  // Resolve the child's identity once, then consume appended bytes asynchronously.
+  // Looking up one header must never decode every conversation in this directory.
+  const transcriptReader = new ChildTranscriptReader(options.sessionDir, options.sessionId, sessionPath);
+  const transcriptEntries = async (): Promise<TranscriptEntry[]> => {
+    const snapshot = await transcriptReader.read(sessionPath);
+    sessionPath = snapshot.path ?? sessionPath;
+    return snapshot.entries;
   };
-  const transcriptUsers = (): string[] => userMessages(readEntries(currentTranscript()));
-  const userCountBeforeDelivery = transcriptUsers().length;
-  const promptLanded = () => transcriptUsers().length > userCountBeforeDelivery;
+  const transcriptUsers = async (): Promise<string[]> => userMessages(await transcriptEntries());
+  const userCountBeforeDelivery = (await transcriptUsers()).length;
+  const promptLanded = async () => (await transcriptUsers()).length > userCountBeforeDelivery;
   // A *resumed* session restores its transcript before the TUI can accept input,
   // and a prompt sent during that window disappears without any error (D17).
   // "Delivered" therefore means: the text appeared as a user message. We confirm
@@ -1762,7 +1702,7 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   const sendFollowUp: ChildFollowUpSender = async (message) => {
     const requestId = randomUUID();
     const token = `sigma-followup:${requestId.slice(0, 8)}`;
-    const before = transcriptUsers().length;
+    const before = (await transcriptUsers()).length;
     try {
       await herdr.promptAsync(agentTarget, `${message}\n\n[parent follow-up id: ${token}]`);
     } catch (error: any) {
@@ -1770,7 +1710,7 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
     }
     const deadline = Date.now() + FOLLOW_UP_ACK_TIMEOUT_MS;
     while (Date.now() < deadline) {
-      const users = transcriptUsers();
+      const users = await transcriptUsers();
       if (users.length > before && users.some((text) => text.includes(token))) {
         const ackedAt = new Date().toISOString();
         options.onFollowUpAcknowledged?.(requestId, ackedAt);
@@ -1790,8 +1730,9 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   // All state is per-run memory. The authority is a newly appended structured
   // interruption record (assistant-aborted or toolResult-aborted), regardless
   // of whether it came from this closure's ESC or a human pressing ESC.
-  let interruptScanEntryCount = readEntries(currentTranscript()).length;
+  let interruptScanEntryCount = (await transcriptEntries()).length;
   let interruptedAt: number | null = null;
+  let confirmedInterrupt = false;
   let interruptedEntryCount = 0;
   let interruptHoldNoted = false;
   // A status edge can confirm ESC before pi flushes its aborted assistant
@@ -1801,12 +1742,12 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   const interruptNowMs = __testOnly.nowMs ?? monotonicMs;
   let unclaimedTranscriptInterrupt = false;
 
-  const detectInterruptEvidence = (): "this-call" | "transcript-evidence" | null => {
+  const detectInterruptEvidence = async (): Promise<"this-call" | "transcript-evidence" | null> => {
     const evidenceNowMs = interruptNowMs();
     if (interruptCallEvidenceDeadlineMs !== null && evidenceNowMs > interruptCallEvidenceDeadlineMs) {
       interruptCallEvidenceDeadlineMs = null;
     }
-    const entries = readEntries(currentTranscript());
+    const entries = await transcriptEntries();
     const additions = entries.slice(interruptScanEntryCount);
     interruptScanEntryCount = entries.length;
     const count = interruptEvidenceRecordCount(additions);
@@ -1842,7 +1783,7 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   };
 
   const interrupt: ChildInterruptSender = async (): Promise<ChildInterruptOutcome> => {
-    const evidenceAtCall = detectInterruptEvidence();
+    const evidenceAtCall = await detectInterruptEvidence();
     let before = "unreadable";
     try {
       before = herdr.get(agentTarget)?.agent_status ?? "unknown";
@@ -1911,7 +1852,7 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
       } catch {
         after = "unreadable";
       }
-      if (detectInterruptEvidence() !== null) {
+      if (await detectInterruptEvidence() !== null) {
         sawAborted = true;
         via = "aborted-record";
         break;
@@ -1924,6 +1865,7 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
     }
 
     const took = via !== "unknown";
+    if (took) confirmedInterrupt = true;
     // A status-confirmed call deliberately keeps its attribution deadline: the
     // aborted record can be flushed later. An unconfirmed call has exhausted
     // the same budget and owns no future evidence.
@@ -1943,15 +1885,9 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
 
   // ── level-triggered supervision loop ─────────────────────────────────────
   const wallDeadline = Date.now() + options.timeoutSeconds * 1000;
-  let aborted = false;
-  options.signal.addEventListener(
-    "abort",
-    () => {
-      aborted = true;
-      wake();
-    },
-    { once: true },
-  );
+  let aborted = options.signal.aborted;
+  const onAbort = () => { aborted = true; wake(); };
+  options.signal.addEventListener("abort", onAbort, { once: true });
 
   let report: string | null = null;
   let selfReport: ChildSelfReport | undefined;
@@ -1968,9 +1904,8 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
   let paneLivenessReadFailureNoted = false;
   let paneLivenessAbsentNoted = false;
 
-  const settledTranscript = (): string | null => {
-    sessionPath = sessionPath && existsSync(sessionPath) ? sessionPath : findSessionFile(options.sessionDir, options.sessionId) ?? sessionPath;
-    const entries = readEntries(sessionPath);
+  const settledTranscript = async (): Promise<string | null> => {
+    const entries = await transcriptEntries();
     if (userMessages(entries).length <= userCountBeforeDelivery) return null;
     // Either structured interruption record starts a new report epoch no matter
     // who sent ESC. Only physically later entries may settle it;
@@ -1999,18 +1934,25 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
     }
     // Level-triggered just like status: this catches both the registered parent
     // tool and a human pressing ESC directly in the child's tab.
-    detectInterruptEvidence();
+    await detectInterruptEvidence();
     if (!herdr.isPaneLive(paneId!)) {
       note("pane disappeared while the child was running");
-      report = settledTranscript();
-      if (!report) failureKind = "premature_exit";
+      report = await settledTranscript();
+      if (!report && (interruptedAt !== null || confirmedInterrupt)) {
+        // A human/parent stopped this work. Losing its pane afterwards is not an
+        // infrastructure failure and must not create a fresh sibling attempt.
+        cancelled = true;
+        exitCode = 130;
+        errorText = "interrupted child pane closed; automatic retry suppressed";
+      } else if (!report) failureKind = "premature_exit";
+      else exitCode = 0;
       break;
     }
 
     const current = await herdr.getAsync(agentTarget);
     const statusName = current?.agent_status ?? "unknown";
-    sessionPath = current?.agent_session?.value ?? currentTranscript();
-    detectInterruptEvidence();
+    sessionPath = current?.agent_session?.value ?? sessionPath;
+    await detectInterruptEvidence();
     // H5: the event stream is an accelerator, never the sole source of truth —
     // so the label is re-read from the authoritative record on every poll too.
     // A missed `pane.report_metadata` (or a child killed mid-dialog, whose label
@@ -2077,19 +2019,19 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
       // newly observed structured interruption record now additionally holds
       // both `idle` and `done` while the pane is live, whoever pressed ESC. The
       // waiting state remains metadata only.
-      report = settledTranscript();
+      report = await settledTranscript();
       if (report !== null) {
         exitCode = 0;
         break;
       }
-      if (interruptedAt !== null && herdr.isPaneLive(paneId!)) {
+      if ((interruptedAt !== null || confirmedInterrupt) && herdr.isPaneLive(paneId!)) {
         // ESC commonly leaves herdr at idle or inserts done. Once this run owns
         // that edge, neither state is a terminal verdict without a newer report.
         // Keep the original wall deadline and pane-death checks above as the
         // bounded backstops. One note is enough; repeating it every poll would
         // turn a deliberate prompt pause into stderr noise.
         if (!interruptHoldNoted) {
-          note(`interrupt evidence observed at ${new Date(interruptedAt).toISOString()}; ${statusName} without a newer final report remains live`);
+          note(`interrupt evidence observed at ${new Date(interruptedAt ?? Date.now()).toISOString()}; ${statusName} without a newer final report remains live`);
           interruptHoldNoted = true;
         }
       } else if (statusName === "done") {
@@ -2107,7 +2049,7 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
         // `done` means the tab settled unseen; give the transcript one more beat
         // (transcript writes can lag a status transition) and then re-check.
         await new Promise((resolve) => setTimeout(resolve, 2000));
-        report = settledTranscript();
+        report = await settledTranscript();
         if (report !== null) {
           exitCode = 0;
           break;
@@ -2127,13 +2069,20 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
       }
     }
 
-    await Promise.race([
-      poked(),
-      new Promise((resolve) => {
-        const timer = setTimeout(resolve, POLL_MS);
-        timer.unref?.();
-      }),
-    ]);
+    const poke = poked();
+    let pollTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        poke.promise,
+        new Promise((resolve) => {
+          pollTimer = setTimeout(resolve, POLL_MS);
+          pollTimer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (pollTimer) clearTimeout(pollTimer);
+      poke.dispose();
+    }
   }
 
   if (report === null && !cancelled) {
@@ -2158,7 +2107,7 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
       if (current === "idle" || current === "done" || current === undefined) break;
       await new Promise((resolve) => setTimeout(resolve, POLL_MS));
     }
-    report = settledTranscript();
+    report = await settledTranscript();
     if (aborted) cancelled = true;
   }
 
@@ -2173,6 +2122,7 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
 
   if (!failureKind && !report && !cancelled && !timedOut) failureKind = "missing_report";
   teardown(report ? "✓" : "!");
+  options.signal.removeEventListener("abort", onAbort);
 
   return finish({
     sessionId: options.sessionId,

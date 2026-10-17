@@ -1071,7 +1071,7 @@ test("H5: the terminal judgement is `idle || done` plus a report, and nothing el
   // The one-line condition, verbatim: this is the block `pane-runner.ts:1245` is
   // forbidden to touch, so the pin asserts the text as well as the isolation.
   assert.match(settle, /^if \(statusName === "idle" \|\| statusName === "done"\) \{/);
-  assert.match(settle, /report = settledTranscript\(\);/);
+  assert.match(settle, /report = await settledTranscript\(\);/);
   assert.match(settle, /failureKind = "missing_report"/);
   for (const waitingOf of [/waitingSince/, /blockedDetail/, /blockedCleared/, /setWaitingMark/, /state_labels/, /decodeBlockedSignal/]) {
     assert.doesNotMatch(settle, waitingOf, "the settle block reads the waiting state");
@@ -1094,7 +1094,7 @@ test("H5: clearing the label takes the waiting state and the tab mark down toget
     "the mark must come down after the state is retired, or a failed rename leaves a stale ⏸",
   );
   // The ⏸ may never outlive the run either: teardown drops it before it renames.
-  const teardown = runnerSlice("const teardown = ", "const timer = setTimeout(");
+  const teardown = runnerSlice("const teardown = ", "pollTimer = setTimeout(");
   assert.match(teardown, /markedWaiting = false;/);
   assert.match(teardown, /renamePane\(paneId, toPaneLabel\(options\.role, taskId\.slice\(0, 4\), mark\)\)/);
 });
