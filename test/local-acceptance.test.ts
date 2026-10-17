@@ -5,6 +5,7 @@ import { test } from "./temp-dir.ts";
 const source = readFileSync(new URL("../scripts/probe-local-acceptance.ts", import.meta.url), "utf8");
 const fixture = readFileSync(new URL("../scripts/fixtures/acceptance-dialogs.ts", import.meta.url), "utf8");
 const parent = readFileSync(new URL("../scripts/fixtures/acceptance-parent.ts", import.meta.url), "utf8");
+const roles = readFileSync(new URL("../scripts/acceptance-role-ui.ts", import.meta.url), "utf8");
 
 test("real acceptance keeps model config private and uses only a loopback fixture", () => {
   assert.match(source, /http:\/\/127\.0\.0\.1:/);
@@ -47,4 +48,22 @@ test("real cancellation acceptance waits for teardown and guards against sibling
   assert.match(source, /attempts\[0\]\?\.status, "cancelled"/);
   assert.match(source, /requests\.length, 4/);
   assert.match(source, /attempts\.every\(\(attempt\) => attempt\.finishedAt\)/);
+});
+
+test("real role axis acceptance proves persisted values and single-role clearing, not just a settings title", () => {
+  assert.match(roles, /THINKING_EFFORT_LEVELS/);
+  assert.match(roles, /independent\.roles\.librarian\.model, undefined/);
+  assert.match(roles, /cleared\.roles\.explorer, undefined/);
+  assert.match(roles, /JSON\.parse\(file\(\)!\)\.roles\.explorer/);
+  assert.match(roles, /Concurrent children/);
+  assert.match(source, /exerciseRoleAxes\(/);
+});
+
+test("real live acceptance uses production rendering and explicitly labels its display-only record fixture", () => {
+  assert.match(parent, /new SigmaLiveViewer\(/);
+  assert.match(parent, /SIMULATED: one terminal manager record/);
+  assert.match(source, /3 \* 1024 \* 1024/);
+  assert.match(source, /limited to the last 2 MiB/);
+  assert.match(source, /SIGMA-LIVE-LATEST/);
+  assert.match(source, /phase === "live_closed"/);
 });

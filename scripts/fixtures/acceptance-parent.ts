@@ -1,7 +1,9 @@
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerRoleSettingsCommand } from "../../runtime/role-settings.ts";
 import { readSessionRoleOverrides } from "../../runtime/session-role-settings.ts";
+import { SigmaLiveViewer } from "../../runtime/live-viewer.ts";
+import type { TaskRecord } from "../../runtime/types.ts";
 
 /** Uses the real settings command and real SDK session replacements, no mocks. */
 export default function parent(pi: ExtensionAPI): void {
@@ -17,6 +19,17 @@ export default function parent(pi: ExtensionAPI): void {
   pi.on("ui_prompt_start", (event, ctx) => { log("ui_prompt_start", ctx, { kind: event.kind }); });
   pi.on("ui_prompt_end", (event, ctx) => { log("ui_prompt_end", ctx, { kind: event.kind }); });
   pi.registerCommand("sigma-fixture-inspect", { description: "Local fixture state receipt", handler: async (_args, ctx) => { log("inspect", ctx); } });
+  pi.registerCommand("sigma-fixture-live", { description: "Real live component with a display-only fixture record", handler: async (_args, ctx) => {
+    const path = process.env.SIGMA_LIVE_TASK_FILE;
+    if (!path) throw new Error("SIGMA_LIVE_TASK_FILE is required");
+    // SIMULATED: one terminal manager record. REAL: JSONL, async reader,
+    // production component, Pi TUI rendering and actual keyboard dispatch.
+    const task = JSON.parse(readFileSync(path, "utf8")) as TaskRecord;
+    const manager = { getSessionDir: () => process.env.SIGMA_PARENT_SESSIONS!, list: () => [task], reusable: () => false };
+    await ctx.ui.custom((tui, theme, keybindings, done) => new SigmaLiveViewer({ manager: manager as any,
+      taskId: task.taskId, tui, theme, keybindings, done }));
+    log("live_closed", ctx);
+  } });
   pi.registerCommand("sigma-fixture-new", { description: "Local fixture new session", handler: async (_args, ctx) => {
     await ctx.newSession({ withSession: async (next) => { log("new", next); } });
   } });

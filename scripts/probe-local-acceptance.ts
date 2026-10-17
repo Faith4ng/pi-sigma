@@ -18,6 +18,7 @@ import type { ChildRunOptions } from "../runtime/types.ts";
 import { TaskManager } from "../runtime/task-manager.ts";
 import { StateStore } from "../runtime/storage.ts";
 import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
+import { exerciseRoleAxes } from "./acceptance-role-ui.ts";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 async function until(check: () => boolean | Promise<boolean>, ms = 30_000): Promise<void> {
@@ -198,8 +199,16 @@ export async function main(): Promise<void> {
     // registers the production settings command without starting a parent task
     // supervisor (which would run global orphan sweeps outside this fixture).
     const parentLog = join(root, "parent-ui.jsonl");
+    const livePath = join(sessions, "live-large.jsonl"), liveTaskFile = join(root, "live-task.json");
+    const liveId = randomUUID();
+    writeFileSync(livePath, JSON.stringify({ type: "session", id: liveId }) + "\n"
+      + JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "x".repeat(3 * 1024 * 1024) }] } }) + "\n"
+      + JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "SIGMA-LIVE-LATEST 中文🙂" }] } }) + "\n");
+    writeFileSync(liveTaskFile, JSON.stringify({ taskId: liveId, role: "explorer", status: "completed", taskTitle: "local live fixture",
+      model, prompt: "SIGMA-LIVE-PARENT-PROMPT", updatedAt: new Date().toISOString(), attemptNumber: 1, reconciled: true,
+      childSessionPath: livePath, attempts: [{ attemptId: liveId, sessionId: liveId, sessionPath: livePath }] }));
     const parentPane = await herdr.createChildTabAsync({ label: "sigma parent UI fixture", cwd: root,
-      env: { SIGMA_PARENT_LOG: parentLog, SIGMA_PARENT_SESSIONS: sessions } });
+      env: { SIGMA_PARENT_LOG: parentLog, SIGMA_PARENT_SESSIONS: sessions, SIGMA_LIVE_TASK_FILE: liveTaskFile } });
     tabs.record(parentPane.tab.tab_id, parentPane.pane.pane_id);
     const parentArgs = ["--no-extensions", "--no-context-files", "--no-skills", "--no-prompt-templates", "--no-mcp", "--model", model,
       "--session-dir", sessions, "--session-id", randomUUID(), "-e", reporter,
@@ -230,6 +239,16 @@ export async function main(): Promise<void> {
     assert.equal(original.roles.explorer.model, model);
     assert.equal(existsSync(configPath) ? readFileSync(configPath, "utf8") : undefined, globalBefore, "temporary UI edits must not change global config");
     pass("real role settings UI edits this session's model without writing persistent defaults");
+    await exerciseRoleAxes({ command, key, screen, inspect, until, model, configPath, pass });
+    await command("/sigma-fixture-live");
+    await until(async () => /SIGMA-LIVE-LATEST/.test(await screen()));
+    assert.match(await screen(), /limited to the last 2 MiB/);
+    await key("p"); await until(async () => /SIGMA-LIVE-PARENT-PROMPT/.test(await screen()));
+    await key("p"); await until(async () => /SIGMA-LIVE-LATEST/.test(await screen()));
+    await key("esc");
+    await until(() => lines(parentLog).some((entry) => entry.phase === "live_closed"));
+    assert.equal(requests.length, 2, "live display and settings interactions must not call a model");
+    pass("real live TUI asynchronously displays a bounded giant-file tail and handles prompt toggle and close");
     // Flush the in-memory entry via a genuine local-model user/assistant turn.
     await command("Persist this local fixture session. Do not use tools.");
     await until(() => lines(parentLog).some((entry) => entry.phase === "agent_end"));
