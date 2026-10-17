@@ -395,42 +395,27 @@ function assertNotPermanentWritePath(resolved: string, requestedPath: string): v
 
 export function ensureDirectoryWithoutSymlinks(pathValue: string): void {
   const absolute = resolve(pathValue);
-  const segments: string[] = [];
-  let candidate = absolute;
-  while (true) {
-    try {
-      const entry = lstatSync(candidate);
-      if (entry.isSymbolicLink()) {
-        throw new WorkspacePolicyError(`scratch root contains a symlink segment: ${candidate}`);
-      }
-      if (!entry.isDirectory()) {
-        throw new WorkspacePolicyError(`scratch root is not a directory: ${candidate}`);
-      }
-      break;
-    } catch (error) {
-      if (error instanceof WorkspacePolicyError) throw error;
-      if (!isMissingPathError(error)) {
-        throw new WorkspacePolicyError(`cannot inspect scratch root segment: ${candidate}`);
-      }
-      const parent = dirname(candidate);
-      if (parent === candidate) throw new WorkspacePolicyError(`cannot create scratch root: ${absolute}`);
-      segments.push(basename(candidate));
-      candidate = parent;
-    }
-  }
-
-  for (const segment of segments.reverse()) {
+  const root = parse(absolute).root;
+  let candidate = root;
+  // Inspect ancestors too: an existing leaf under a symlinked parent is not
+  // safe merely because lstat(leaf) says "directory".
+  for (const segment of absolute.slice(root.length).split(sep).filter(Boolean)) {
     candidate = join(candidate, segment);
+    let entry: Stats;
     try {
-      const entry = lstatSync(candidate);
-      if (entry.isSymbolicLink() || !entry.isDirectory()) {
-        throw new WorkspacePolicyError(`scratch root is not a safe directory: ${candidate}`);
-      }
+      entry = lstatSync(candidate);
     } catch (error) {
-      if (error instanceof WorkspacePolicyError) throw error;
-      if (!isMissingPathError(error)) throw new WorkspacePolicyError(`cannot inspect scratch root: ${candidate}`);
-      mkdirSync(candidate, { mode: 0o700 });
+      if (!isMissingPathError(error)) throw new WorkspacePolicyError(`cannot inspect scratch root segment: ${candidate}`);
+      try { mkdirSync(candidate, { mode: 0o700 }); }
+      catch (createError: any) {
+        if (createError?.code !== "EEXIST") throw createError;
+      }
+      // Another writer may have won mkdir. Only a fresh, non-following lstat
+      // can distinguish its legitimate directory from a file/symlink collision.
+      entry = lstatSync(candidate);
     }
+    if (entry.isSymbolicLink()) throw new WorkspacePolicyError(`scratch root contains a symlink segment: ${candidate}`);
+    if (!entry.isDirectory()) throw new WorkspacePolicyError(`scratch root is not a safe directory: ${candidate}`);
   }
 }
 
