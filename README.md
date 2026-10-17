@@ -3,7 +3,7 @@
 把 `subagent` 委派变成日常可用的工具：每个孩子（child）在**自己的 herdr tab 里跑一个真实 pi 会话**，
 你能看、能插话、能续跑；结果以折叠卡回到父会话；孩子卡在"等真人"时会主动提醒你。
 
-- 当前任务与暂缓项：[TODO.md](./TODO.md)
+- 当前待执行任务：[TODO.md](./TODO.md)
 - 长期约束与安全边界：[维护说明](./docs/MAINTENANCE.md)
 - 已完成验收、历史事故与旧设计取法：[历史归档](./docs/HISTORY.md)
 - Runtime 源码：[`runtime/`](./runtime/) ｜ 扩展入口：[`runtime/main.ts`](./runtime/main.ts)（default export 即扩展工厂）
@@ -182,7 +182,7 @@ home**；那属于单独的 sandbox 设计，而不是 `HOME` 隔离能提供的
 shell 解释 package.json 里的 `pre*`/`post*` 生命周期钩子，所以裸 `npm test` / `npm run <script>` 实际是一次
 任意 shell 执行（npm 11.8.0 实测：`npm test` 触发 `pretest`，`npm run verify` 触发 `preverify`）。注入后
 钩子被跳过而脚本主体照常运行，`-- <args>` 透传不受影响。**残余风险**：`node <workspace 内脚本>` 仍以完整
-OS 用户权限运行，不受 read/write roots 约束（见[执行权限风险](./docs/MAINTENANCE.md#fixer-security)与[暂缓的沙箱设计](./docs/MAINTENANCE.md#sandbox)）。
+OS 用户权限运行，不受 read/write roots 约束（见[执行权限风险](./docs/MAINTENANCE.md#fixer-security)与[待实现的沙箱设计](./docs/MAINTENANCE.md#sandbox)）。
 
 `run` 会把 `HERDR_SOCKET_PATH` 转发给它自己启动的 `herdr` 命令（**只给 herdr**，`npm`/`node` 拿不到）：herdr 客户端按这个变量找
 socket，而沙箱 HOME 会让它去 `<scratch>/run-home/.config/herdr/herdr.sock` 找，于是所有 herdr 读数都报

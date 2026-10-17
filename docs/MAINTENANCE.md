@@ -1,8 +1,8 @@
 # 维护说明与安全边界
 
-这里维护运行时不变式、已知风险及暂缓设计；它们不是待办，也不是新的执行授权。使用与验证命令以 [README](../README.md) 为入口，待办见 [TODO](../TODO.md)，历史验收与事故证据见 [历史归档](./HISTORY.md)。
+这里维护运行时不变式、已知风险及后续功能设计；实际执行清单见 TODO，本文不是新的执行授权。使用与验证命令以 [README](../README.md) 为入口，待办见 [TODO](../TODO.md)，历史验收与事故证据见 [历史归档](./HISTORY.md)。
 
-拆分依据为提交 549c672 的 TODO.md。安全边界没有因为移动文档而扩大：fixer 尚无内核级沙箱，暂缓功能仍不实施。协议和 provider 实测只代表记录时的环境；实现变化时须重新核对。
+拆分依据为提交 549c672 的 TODO.md。用户随后已将 bwrap 沙箱和 provider bridge 转为待执行，但尚未实现：fixer 仍无内核级沙箱，安全边界不能按未来设计宣称已加固。协议和 provider 实测只代表记录时的环境；实现变化时须重新核对。
 
 <a id="design"></a>
 
@@ -120,16 +120,16 @@
 
 <a id="deferred"></a>
 
-## 3. 暂缓功能与明确不做
+## 3. 待执行功能与明确不做
 
 <a id="sandbox"></a>
 
-### 3.1. bwrap 沙箱——暂缓
+### 3.1. bwrap 沙箱——待执行
 
 - 原暂缓决定以主要处理本仓库/自有代码为前提；这不保证脚本安全，风险见 §2.1。固定成本大（wrap spawn + 证明本仓库 `bash scripts/test.sh`
   在沙箱内仍跑通 + fail-closed 拒绝路径 + 7 个探针），长期税是每次验证都从 namespace 过，多一类"工具坏了"式的沉默故障
   （重定向 HOME 已经让 herdr 默认 socket 落空过一次）。
-- **任一条件成立时重新评估并取得实施授权**：① 出现"让 fixer 改/验第三方仓库"的常规任务；② fixer 任务必须以外部 issue/PR/网页文本为主输入；
+- **原暂缓计划的重评触发条件（历史背景，不再是列入待执行的前置条件）**：① 出现"让 fixer 改/验第三方仓库"的常规任务；② fixer 任务必须以外部 issue/PR/网页文本为主输入；
   ③ 任何一次真实越界（脚本写到 workspace 外、意外删除、报告带出敏感内容）。
 - 要挡的（现状已核实）：绝对路径读真实 home（`auth.json`、`.ssh/id_*`、gh hosts）、网络外传、脚本写 workspace 之外、
   读其它项目与 `/mnt/c`。已闭环：凭证 env（allowlist）、孤儿进程（进程组 + `/proc` starttime 校验）、嵌套委派。
@@ -143,7 +143,7 @@
   - 保留 argv、stdout、退出码、超时/取消语义。
   - bwrap 放最外层，策略层保持纯函数。
 - 历史记录（**非本轮验证**）：本机 `/usr/bin/bwrap` 在、unprivileged userns 可用，`--unshare-net`/`--clearenv`/`--ro-bind` 曾实测工作（WSL2）；
-  node/npm 在 `/usr` 下；不 bind `/home` 时真实 home 在沙箱内不存在。以上只是**历史事实记录**，具体兼容性待用户要求验收时再验，**不主动探测、不安装**。
+  node/npm 在 `/usr` 下；不 bind `/home` 时真实 home 在沙箱内不存在。以上只是**历史事实记录**，具体兼容性须在实施时复核，不能用历史探针替代当前验收，也不据此自动安装依赖。
   历史安装中的 `node_modules/@earendil-works/*` 曾指向 `~/.npm-global`（当前安装态未验证）——按新边界，symlink 不自动扩权：
   这些仓外目标只有在**已有显式授权**时才只读 bind；否则沙箱内会因缺依赖而 fail-closed 拒绝，不能靠自动 realpath 收集绕过。
 - 落点与验收：`runtime/child/fixer-exec.ts`（探测 bwrap、组装 bind 列表、包装 spawn、结果头标注）+ `path-policy.ts`
@@ -151,17 +151,17 @@
   始终断网 / workspace rw 而外部只读 / **仅在依赖已有显式授权时**本仓库 `bash scripts/test.sh` 在沙箱内跑通 / 超时后 namespace 无存活进程 /
   bwrap 不可用或初始化失败一律拒绝（fail-closed，无降级））。
   不做 seccomp、cgroup 限额、非 Linux 原生沙箱。待实测：`idle-run` 的 `setsid` 与 `--unshare-pid` 的包装顺序。
-  **不实现沙箱，不安装 bwrap、不主动探测**；具体兼容待用户请求验收。
+  实施时先复核兼容性；若需安装依赖或其他外部变更，另行取得相应授权。本次状态调整未执行安装、探测或实现。
 - 沙箱会**放大"默认路径发现"类故障**：靠 `$HOME` 或默认 socket 找东西的 CLI 会静默失效，这类路径必须显式传入或 bind 回沙箱，
   否则 fixer 的验证会以"工具坏了"的形式骗过报告。
 
 <a id="provider-bridge"></a>
 
-### 3.2. provider bridge (a) ——暂缓
+### 3.2. provider bridge (a) ——待执行（先核实迁移限制）
 
-只有"必须以扩展注册 provider 才能工作"（例如带函数的 `registerNativeProvider`）且迁不到 pi config 时才重新上桌；
-约束是"形状可过边界、**凭据不可**"。现在不做：孩子其实共享真实 HOME，但扩展 provider 的凭据通常内联在扩展里，
-只桥形状无用；用户侧替代 = 把它配进 pi 自己的 config。死管线已删、只剩守卫；**别再长出第二条写 `state_labels` 的通道**。
+先核实目标 provider 是否确实"必须以扩展注册才能工作"（例如带函数的 `registerNativeProvider`），以及为何无法迁入 Pi config，再确定可实现的桥接方案。
+约束仍是"形状可过边界、**凭据不可**"。原暂缓理由：孩子共享真实 HOME，而扩展 provider 的凭据通常内联在扩展里，只桥形状可能无用。
+因此实施前必须说明如何在不跨边界传递凭据的前提下工作，不能以“已列入待执行”为由放宽凭据约束。迁入 Pi config 仍是需先核实的替代方案；死管线已删、只剩守卫，**不得新增第二条写 `state_labels` 的通道**。
 
 <a id="non-goals"></a>
 
