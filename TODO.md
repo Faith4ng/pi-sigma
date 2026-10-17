@@ -118,6 +118,7 @@
 11. 真实 fixer 使用受守卫的 `write` 写入授权 fixture 文件后收到 HTTP 429；生产 TaskManager 将 quota failure 推进到备用模型，新的 session sibling 保留文件原文、Task 与权限，收到“副作用/归属未知、不得自动回滚”的交接。只有两个 attempt、一次模型推进；Pi 的回合自动重试仅在私有 fixture 配置中关闭，未改生产策略。该项包含在上方 24 项实测；9 项验收工具保护与 typecheck 通过。
 12. 真实 explorer 的 `read` 拒绝 fixture `.env`，无 glob 目录 `grep` 返回窄查询诊断，按诊断提供安全文件 glob 后正常读回证据；三次工具响应均不泄露虚构秘密，原文件不变。fixture workspace 独立于 `/tmp/pi-sigma` 私有 scratch 命名空间，未放宽守卫或读取用户秘密。25 项真实验收、10 项验收工具保护及 typecheck 通过。
 13. 两个 stalled A/B npm alias 原用分号，首臂失败会被后臂成功掩盖；现用 `&&`，任一臂失败即保留非零退出。6 项纯 shell 回归验证首败短路、次败传播及双成功，兼容 npm 与直调 node 两种入口，不启动真实模型或 pane。
+14. `node scripts/probe-reclaim-acceptance.ts` 使用两份新建 Herdr workspace、私有 claims 和真实独立属主进程（不启动 Pi/模型），实测 live foreign / mine / unclaimed 均保留；属主退出后只回收本地孤儿，另一 workspace 的真实 tab 仍保护其 stale claim，再由所属 workspace 回收。3 项通过：`/tmp/pi-sigma/reclaim-acceptance-PULMkV/result.json`。精确身份清理，兼容 Herdr 自动移除空 workspace；首次夹具清理失败遗留的唯一 shell 也已按已知 ID + 原始 cwd + zsh 复核后关闭，未触及用户 tab。
 
 ### 2.3 已知边界（不是待修，但也别当成"已加固"）
 1. **fixer 的 `run` = 本用户的全部权限**：`node <自造脚本>` 以完整 OS 用户权限运行，删写根外的路径、读 `auth.json`/`.ssh` 都不受 read/write roots 约束（`npm`/`git`/`herdr` 走 argv 白名单，其中 `npm` 已注入 `--ignore-scripts` 关掉 `pre*`/`post*` 生命周期钩子——hook 串由 shell 解释，这是 2026-09 收紧的一处）。
@@ -138,6 +139,9 @@
 生命周期异常规律（≈5m20s）；attempt 1 还留下一条 22:02:44 的 ESC 中断证据，而那条不是我发的。
 若是真人手动关的/按了 ESC，这条直接删；若不是，说明有东西在关**活孩子**的 pane（嫌疑：跨进程 claim 清扫把 `owned-live`
 误判，或别的 pi 会话 sweep 越界），要用 `probe:pane` 的“别人家活 tab”分区复现后再单开一条。
+- 2026-10-17 用户更正：**没有手动中断过**，不按人为操作关闭本项。已找回任务 `0a0e4527-7acb-42a1-9e14-ad6090712920` 的原始父 `sigma_result`（home project 会话 `2026-09-12T21-32-41-849Z_01a09789-6ff9-7025-bddd-bab7b465d160.jsonl`，entry `acf4d2c0`）：对应 pane `wZ:p2T/p2V/p2W`。
+- 新证据：Herdr client log 在 `2026-09-12T22:02:44.015906Z` 起记录多次 `raw_input: flushing lone escape after input timeout`，45ms 后首子会话 `04199e4b...` 的 `run` 变为 aborted（SIGTERM，276304ms，timedOut=false）；原调用明确传了 timeoutSeconds=600，不能再归为默认 300s wall。该日志支持终端输入解析/转发链路嫌疑，但不含目标 pane ID，**不能单凭时间接近证明 ESC 唯一来源，更不能解释三次关闭**。
+- 当前生产回收路径已通过上方真实跨进程/双工作区验收，旧探针 prefix 清理漏洞也已修复；缺少当时 server 端 tab.close/退出原因日志，仍不能把其中任一机制写成历史事故唯一根因。现有 server log 不覆盖该时段，不修改 Herdr 输入语义或假装历史问题已彻底结案。
 
 ## 3. 未做的 Feature
 
