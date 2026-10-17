@@ -1,7 +1,17 @@
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_SETTINGS, invalidateSettingsCache, loadSettings, saveSettings } from "../runtime/settings.ts";
+
+const ownedDirectories = new Set<string>();
+// These fixtures are created at module/preload time, before a test context
+// exists. Clean up exactly this process's allocations, never a /tmp glob.
+process.once("exit", () => {
+  for (const directory of ownedDirectories) {
+    try { rmSync(directory, { recursive: true, force: true }); }
+    catch (error) { console.error(`isolated agent fixture cleanup failed: ${String(error)}`); process.exitCode = 1; }
+  }
+});
 
 /**
  * Point the agent dir at a throwaway directory for the whole test process.
@@ -14,6 +24,7 @@ import { DEFAULT_SETTINGS, invalidateSettingsCache, loadSettings, saveSettings }
  */
 export function isolateAgentDir(): string {
   const dir = mkdtempSync(join(tmpdir(), "sigma-isolate-agent-"));
+  ownedDirectories.add(dir);
   process.env.PI_CODING_AGENT_DIR = dir;
   invalidateSettingsCache();
   return dir;

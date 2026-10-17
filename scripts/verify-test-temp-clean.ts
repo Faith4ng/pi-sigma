@@ -23,8 +23,8 @@
  */
 import { readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { spawnSync } from "node:child_process";
 import { tabClaimsDir } from "../runtime/tab-claims.ts";
+import { runTestProcess } from "./test-process.ts";
 
 /** Any temp directory that looks like it belongs to a pi-sigma test. */
 const TEST_TEMP_NAME = /^(pi[-_]sigma|sigma)[-_]/;
@@ -56,12 +56,7 @@ const claimsBefore = snapshotClaimFiles();
 console.log(`node: ${process.version}`);
 console.log(`test temp directories before npm test: ${before.size}`);
 console.log(`claim files before npm test: ${claimsBefore.size}`);
-const run = spawnSync("npm", ["test"], {
-  cwd: process.cwd(),
-  encoding: "utf8",
-  stdio: "inherit",
-  timeout: 120_000,
-});
+const run = await runTestProcess("npm", ["test"]);
 const after = snapshotTestTempDirectories();
 const leaked = [...after].filter((name) => !before.has(name)).sort();
 const claimsAfter = snapshotClaimFiles();
