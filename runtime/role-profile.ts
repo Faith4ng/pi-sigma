@@ -66,7 +66,7 @@ export interface RoleProfile {
   model?: string;
   /**
    * Declared provider/model fallback chain for this role (invariants:
-   * `TODO.md` §4.2): at most `MAX_MODEL_FALLBACKS`
+   * `docs/MAINTENANCE.md` §1.2): at most `MAX_MODEL_FALLBACKS`
    * entries, each a fully qualified `provider/model[:thinking]` or the symbolic
    * `parent` entry. Absent = no runtime fallback: the pre-fallback behaviour
    * is preserved verbatim.
@@ -138,7 +138,7 @@ export function parseRoleProfile(
   }
 
   // Two keys are supported: `tools` (required) and `modelFallbacks` (optional,
-  //   invariants: `TODO.md` §4.2). A retired `model:` key is still accepted and
+  //   invariants: `docs/MAINTENANCE.md` §1.2). A retired `model:` key is still accepted and
   //   parsed, so a hand-edited file does not fail as an unknown key, but it no
   //   longer feeds model resolution (that is `settings.roles` now).
   //   tools: read, grep            (inline, comma-separated)

@@ -1,5 +1,5 @@
 /**
- * P1 (TODO item 9): `resume` must be able to move a retained session off a dead
+ * P1 (retained-session model override): `resume` must be able to move a retained session off a dead
  * provider/model. Every attempt reads its model off the persisted task record,
  * so a task killed by an exhausted quota would otherwise be revived onto the
  * same dead model forever.

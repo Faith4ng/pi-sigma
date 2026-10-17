@@ -864,7 +864,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       };
 
       // The only dispatch path: fire-and-forget with automatic push delivery.
-      // There is deliberately no blocking mode — see TODO §4.2.
+      // There is deliberately no blocking mode — see docs/MAINTENANCE.md §1.2.
       const spawned = runtime.manager.spawn(request, permissionOptions);
       if (spawned.duplicateSuppressed) {
         return {
@@ -932,7 +932,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       // Non-blocking harvest: the pull-side half of delivery. It reads whatever
       // is terminal *now* and names what is still running. There is no `await`
       // here on purpose — a model-facing wait freezes the parent's turn, which
-      // is the one thing this surface must never do (TODO §4.2: the parent's
+      // is the one thing this surface must never do (docs/MAINTENANCE.md §1.2: the parent's
       // turn is the only channel to the human, and ESC — the human's only
       // remedy for a frozen turn — used to cancel the child outright).
       const requestedIds = params.collect ?? legacyWaitFor(params);

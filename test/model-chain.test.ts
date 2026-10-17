@@ -1,6 +1,6 @@
 /**
- * Model fallback chain — Step 1 scope (invariants: `TODO.md` §4.2; design doc
- * deleted, recovery command in that file's §6): `resolveModelPlan`, the
+ * Model fallback chain — Step 1 scope (invariants: `docs/MAINTENANCE.md` §1.2; design doc
+ * deleted, recovery command in `docs/HISTORY.md` §3): `resolveModelPlan`, the
  * `classifyProviderFailure` classifier and the `limits.modelFallbacks`
  * budget. Step 1 never advances `plan.index`; the runtime advance is Step 2.
  *

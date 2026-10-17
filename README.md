@@ -3,7 +3,9 @@
 把 `subagent` 委派变成日常可用的工具：每个孩子（child）在**自己的 herdr tab 里跑一个真实 pi 会话**，
 你能看、能插话、能续跑；结果以折叠卡回到父会话；孩子卡在"等真人"时会主动提醒你。
 
-- 待办、实测约束、已知风险、设计留档：[TODO.md](./TODO.md)（**唯一活文档**：设计与审计文档均已删，原文取法见该文件 §6；一切以代码与 TODO 为准）
+- 当前任务与暂缓项：[TODO.md](./TODO.md)
+- 长期约束与安全边界：[维护说明](./docs/MAINTENANCE.md)
+- 已完成验收、历史事故与旧设计取法：[历史归档](./docs/HISTORY.md)
 - Runtime 源码：[`runtime/`](./runtime/) ｜ 扩展入口：[`runtime/main.ts`](./runtime/main.ts)（default export 即扩展工厂）
 - 生效位置：以 **path source 包**登记在 `~/.pi/agent/settings.json` 的 `packages`（`../../Projects/pi-sigma`）
 
@@ -180,7 +182,7 @@ home**；那属于单独的 sandbox 设计，而不是 `HOME` 隔离能提供的
 shell 解释 package.json 里的 `pre*`/`post*` 生命周期钩子，所以裸 `npm test` / `npm run <script>` 实际是一次
 任意 shell 执行（npm 11.8.0 实测：`npm test` 触发 `pretest`，`npm run verify` 触发 `preverify`）。注入后
 钩子被跳过而脚本主体照常运行，`-- <args>` 透传不受影响。**残余风险**：`node <workspace 内脚本>` 仍以完整
-OS 用户权限运行，不受 read/write roots 约束（见 TODO §9.1/§3.1）。
+OS 用户权限运行，不受 read/write roots 约束（见[执行权限风险](./docs/MAINTENANCE.md#fixer-security)与[暂缓的沙箱设计](./docs/MAINTENANCE.md#sandbox)）。
 
 `run` 会把 `HERDR_SOCKET_PATH` 转发给它自己启动的 `herdr` 命令（**只给 herdr**，`npm`/`node` 拿不到）：herdr 客户端按这个变量找
 socket，而沙箱 HOME 会让它去 `<scratch>/run-home/.config/herdr/herdr.sock` 找，于是所有 herdr 读数都报
@@ -317,8 +319,8 @@ assistant `stopReason:"aborted"`；tool 写 `toolResult.details.status:"aborted"
 `cancelled`，不再作为 `premature_exit` 自动重派。若无人驱动，父会话会收到一次只显示、不触发
 模型回合的中断提醒（任务仍 running），之后 stalled 提醒也不会自动续跑这个孩子。
 父会话自身被 abort 后，后台结果和提醒仍可显示，但不能重新唤醒模型；新的用户回合才恢复正常唤醒。
-显式 `subagent_message` 或 interrupt 的 `redirect` 仍可继续工作。完整实测记录见 TODO 的
-「herdr 线上事实」一节，**改这块之前先读它**。
+显式 `subagent_message` 或 interrupt 的 `redirect` 仍可继续工作。协议事实与不变式见
+[维护说明](./docs/MAINTENANCE.md#herdr-protocol)，实测证据见[历史归档](./docs/HISTORY.md#real-acceptance)；**改这块之前先读它们**。
 
 监督读取缓存每个孩子的 transcript 路径，只异步读取新增 JSONL 字节；定位只读有界文件头，
 优先匹配 session ID 文件名，不再反复同步读取同目录下全部历史会话正文。
@@ -474,17 +476,20 @@ DuckDuckGo → Exa → Tavily。Exa 与 DuckDuckGo 恒可用；Tavily 仅在非�
   `bash scripts/check-install.sh` 就是钉这一条
 - 依赖自理：Node.js ≥22.19.0，运行时另依赖锁定版本 `undici`，为 DNS 固定与代理 CONNECT 提供配套 fetch/Dispatcher；升级代码后先执行 `npm ci --ignore-scripts`。开发/测试再执行 `bash scripts/link-pi-types.sh`，链接 Pi 自带的 `@earendil-works/*`。
 
+仓库搬迁后还须 `/reload`：旧父进程仍可能从旧位置读取角色档案，缺文件会回退内建工具/正文并丢失档案里的 `modelFallbacks`。角色默认模型仍来自 `settings.roles`，不随档案丢失；不要以“启动没报错”代替部署检查。新增工具同样须先 reload，使父进程白名单与新档案一致。
+
 > 旧部署（runtime symlink + bootstrap copy）已于本次迁移退役：`scripts/link-runtime.sh`、
 > `scripts/verify-runtime-link.sh`、`bootstrap/pi-sigma.ts` 均不再需要。
 
 ## 验证
 
-以下是可选验证入口；代理仅在用户明确要求后执行，不因修改代码而自动运行。未覆盖的验收范围见 TODO §2，已完成的验证证据见 TODO §7。
+以下是可选验证入口；代理仅在用户明确要求后执行，不因修改代码而自动运行。未覆盖的验收范围见 [TODO](./TODO.md)，已完成证据见[历史归档](./docs/HISTORY.md#verification)，探针夹具约定见[维护说明](./docs/MAINTENANCE.md#probe-fixtures)。
 
 不调模型：
 
 ```bash
 bash scripts/test.sh              # 角色漂移检查 + typecheck + 单测
+node scripts/verify-test-temp-clean.ts # 运行完整验证链路并检查新增临时目录／共享 claim 泄漏
 bash scripts/check-install.sh     # 安装态校验（packages 登记 + 入口存在 + 无旧残留）
 ```
 
@@ -496,6 +501,7 @@ node scripts/probe-stalled.ts        # 10 项，arm=rescued：心跳+footer 开�
 env PI_SIGMA_PANE_LIVENESS_AFTER_MS=0 PI_SIGMA_GENERATION_BRIDGE=0 node scripts/probe-stalled.ts
                                      # 同一段沉默，关掉那两个通道（=修复前的形态），必须抬标再自愈
 node scripts/probe-blocked.ts        # 23 项：等待标签 / 通知预算 / ⏸ / 谁能写标签
+node scripts/probe-interrupt.ts      # 父侧与真人 ESC 中断验收
 node scripts/probe-agent-state.ts    # 孩子状态上报（herdr lamp）
 node scripts/verify-pane-resume.ts   # resume 续跑同一 transcript，恰好一次投递
 node scripts/verify-pane-manager.ts  # TaskManager 驱动 pane：duplicate guard、lamp、父子链接
@@ -504,8 +510,11 @@ node scripts/verify-pane-manager.ts  # TaskManager 驱动 pane：duplicate guard
 ## 代码仓库与备份
 
 私有远端：[`Faith4ng/pi-sigma`](https://github.com/Faith4ng/pi-sigma)（GitHub，**private**；仓库与本地目录同名）。
-每个里程碑 `git push origin --all && git push origin --tags`；更细的备份口径、远端/本地对照方法见
-TODO.md §1.2，**未推送量的正确算法以那里为准**（对着各自远端的对应分支算，别拿 main 当基准）。
+推送分支、标签和远端范围须按用户授权；历史上的全分支／标签备份做法不构成自动推送授权，不默认强推。
+
+- `main` 相对本地记录的远端分支领先量：`git rev-list --count origin/main..HEAD`。其他分支对照各自对应的远端分支，别拿 main 当统一基准；这不是“未备份量”，远端跟踪记录也可能过期。
+- 远端 tag 查询：`git ls-remote --tags`；annotated tag 可能有 tag 对象和解引用两行，不能直接按行计数。
+- 推送到私有远端才是离盘保存；`~/backups/*.bundle` 只是同盘双保险。单 owner／单远端等恢复风险见[维护说明](./docs/MAINTENANCE.md#backups)，本次文档拆分不代表新增备份已完成。
 
 ## 借鉴来源
 

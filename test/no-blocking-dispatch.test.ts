@@ -13,7 +13,7 @@ import type {
 } from "../runtime/types.ts";
 
 /**
- * TODO §4.2 — the invariant this file exists to keep:
+ * docs/MAINTENANCE.md §1.2 — the invariant this file exists to keep:
  *
  *   **No model-facing code path may wait for a child to settle.**
  *

@@ -292,7 +292,7 @@ export type DoneVerdict =
  * herdr derives `done`; pi's reporter only sends `blocked|working|idle`
  * (`~/.pi/agent/extensions/herdr-agent-state.ts::desiredState`), and a real
  * measurement showed `done` published while the child was still streaming
- * (`25s:done`, pane text still landing at 131.9s — TODO V13). So a `done` with no
+ * (`25s:done`, pane text still landing at 131.9s — test/done-grace.test.ts). So a `done` with no
  * report is only terminal once one of these holds: the window ran out, the pane
  * is not live, or the grace was switched off. Everything else keeps polling, with
  * the wall clock as the final backstop.

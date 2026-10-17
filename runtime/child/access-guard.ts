@@ -458,7 +458,7 @@ function assertNarrowRecursiveSearch(toolName: string, input: Record<string, unk
  * relative paths against, while the pane *process* starts in `workspaceRoot`
  * and that is where the restricted `run` executor works. When they diverge a
  * fixer reads and writes one tree while verifying another, then reports
- * "verified" — this was measured, not hypothesized (`TODO.md` §1.1/§4.2).
+ * "verified" — this was measured, not hypothesized (`README.md` (deployment) / `docs/MAINTENANCE.md` §1.2).
  *
  * The guard cannot repair the split from inside the child, and blocking would
  * strand tasks whose headers predate the fix, so it warns once, in terms a

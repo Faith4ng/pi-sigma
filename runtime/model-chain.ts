@@ -1,8 +1,8 @@
 /**
  * Provider/model fallback chain — Step 1 + Step 2. The spec is this module plus
  * `test/model-chain.test.ts` / `test/model-fallback.test.ts`; the design doc was
- * deleted (recovery command in `TODO.md` §6) and the invariants it must not
- * break are in `TODO.md` §4.2. Dispatch-time plan resolution, the
+ * deleted (recovery command in `docs/HISTORY.md` §3) and the invariants it must not
+ * break are in `docs/MAINTENANCE.md` §1.2. Dispatch-time plan resolution, the
  * provider-failure classifier, the
  * `limits.modelFallbacks` budget (an upper bound only) and the runtime
  * tier-advance predicate (`nextModelTier` — the attempt loop itself lives in

@@ -200,7 +200,7 @@ function checkNpm(args: readonly string[]): ExecDecision {
   // RESIDUAL RISK: this only removes the *hook* channel. `node <workspace
   // script>` (see checkNode) still runs with the full OS-user authority and is
   // bounded by neither the read nor the write roots; the `run` tool is not a
-  // sandbox (TODO.md §2.3/§3.1).
+  // sandbox (docs/MAINTENANCE.md §2.1/§3.1).
   const prefix = ["npm", "--ignore-scripts"];
   if (verb === "test") {
     // `npm test -- <args>` is fine; a bare extra script path is not.

@@ -540,7 +540,7 @@ export class TaskManager {
     this.persist(task);
     // The runner's own channel, so the widget status line and the Job Board see
     // the stall without asking for it. (There is no `wait: true` caller any more:
-    // dispatch never blocks — TODO §4.2.)
+    // dispatch never blocks — docs/MAINTENANCE.md §1.2.)
     this.emitProgress(task, { phase: task.currentPhase }, this.taskOptions.get(task.taskId) ?? {});
     this.options.onActivityStalled?.(task, { idleSeconds, thresholdSeconds });
     return true;
@@ -956,7 +956,7 @@ export class TaskManager {
    * Non-blocking harvest: read whatever is terminal *right now* and name what
    * is still running. There is no `await` anywhere in this method, so it is
    * structurally incapable of holding the parent's turn open — which is the
-   * whole point (TODO §4.2).
+   * whole point (docs/MAINTENANCE.md §1.2).
    *
    * The two properties that make it the safe pull side:
    * 1. **Nothing is waited for**, so `unfinished` means "still running, report

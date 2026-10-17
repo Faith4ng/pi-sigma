@@ -1,5 +1,5 @@
 /**
- * Model fallback chain — Step 2 (invariants: `TODO.md` §4.2; design doc deleted):
+ * Model fallback chain — Step 2 (invariants: `docs/MAINTENANCE.md` §1.2; design doc deleted):
  * the runtime advance inside the attempt loop, its nine trigger conditions,
  * the C2/C7/C9 witnesses and the C12 verbatim guards. Harness style follows
  * `test/revive-model.test.ts` (TrackingStore + per-attempt runner recording),
