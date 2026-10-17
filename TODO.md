@@ -95,7 +95,7 @@
 ### 1.4 开工三步
 1. `/reload`。
 2. 阅读当前任务边界；不为“确认没问题”自行派验证任务。
-3. 只有用户明确要求验证时，才执行 `bash scripts/test.sh` 或按 §1.3 选探针；未运行必须如实标注。
+3. 只有用户明确要求验证时，才执行 `npm test` 或按 §1.3 选探针；未运行必须如实标注。
 
 ## 2. 未修的 BUG
 
@@ -298,5 +298,7 @@ git show $D^:doc/pi-agent-constraints-hardening-report.md  # 硬约束固化报�
 | 每轴优先级与降级 | `role-override` / `role-dispatch-settings` / `model-chain` / `revive-model` 验证各轴组合、invalid 降级告警、只影响新计划及 resume 模型继承；真实角色 TUI 分别编辑 model/thinking。 |
 | 会话临时覆盖生命周期 | 真实 Pi reload/new/resume/fork；`session-role-sdk` 直接使用已安装 Pi SessionManager 验证首 user 消息才落盘、冷恢复、持久清除、branch 导航不撤销、fork 复制旧 entry 但拒绝旧 owner、空会话无文件。异常/坏记录由 `session-role-settings` 回归覆盖。 |
 | 角色 tab 交互 | 真实 Pi TUI provider/model 搜索、逐轴/逐范围编辑、来源与遮盖提示、只清所选角色且保留其他角色及非角色 tab；`sigma-role-ui` / `role-settings` 覆盖持久失败提示等不宜在用户终端制造的故障。 |
+
+最终门禁（2026-10-17）：`node scripts/verify-test-temp-clean.ts` 完整执行类型检查、角色生成漂移检查与 **923/923** 测试，0 fail / 0 skip，约 131 秒；新增测试目录 0、共享 claim 0。安装登记与 `git diff --check` 通过。真实验收分别为 local 25 项、完整父扩展 native-abort 3 项、跨进程回收 3 项（路径见 §2.2），其私有 claim 均已清空，创建的已知表面均回收；没有启动付费模型、重启用户服务或清理历史 evidence 目录。§2.1/§2.5 的历史唯一根因仍缺证据，不标作“全部 BUG 已彻底修复”；§3 暂缓项及 §2.3/§2.4 已知取舍原样保留。
 
 **本轮不做**：§3 暂缓功能、沙箱实现/安装/探测；也不增加自动角色路由、嵌套、模型竞赛、复杂调度、新 dashboard 或通用 stalled/blocked 框架。用户已明确授权待修 BUG 与现有功能验收，§2 环境验收不再排除。
