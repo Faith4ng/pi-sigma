@@ -279,36 +279,35 @@ test("every group renders a localized name in both languages", (context) => {
   assert.equal(SIGMA_GROUPS[SIGMA_GROUPS.length - 1], "language");
 });
 
-test("non-role tabs retain the same fixed height, whatever their field count", async (context) => {
+test("all tabs share the fixed panel height, whatever their field count", async (context) => {
   useAgentDir(context);
   const ui = await openInteractiveWithoutClosing();
-  const heights: number[] = [];
   for (const group of SIGMA_GROUPS) {
-    if (group !== "roles") heights.push(ui.render(100).length);
+    assert.equal(ui.render(100).length, 10, group);
     ui.handleInput("\x1b[C"); // next tab
   }
-  assert.equal(new Set(heights).size, 1, `tab heights must not vary: ${heights.join(", ")}`);
-  assert.ok(heights[0]! > 0);
 });
 
 test("an overflowing tab scrolls the window and reports its position on the hint line", async (context) => {
   useAgentDir(context);
   const ui = await openInteractiveWithoutClosing();
   ui.handleInput("\x1b[C"); // Limits has seven fields.
-  // Rows 4..8 are the fixed list body (title, tab strip, config path, blank).
-  const rows = () => ui.render(100).slice(4, 9);
+  // Five settings rows follow the tab strip and config path.
+  const rows = () => ui.render(100).slice(2, 7);
   assert.match(rows()[0]!, /并发子任务上限/, "starts at the top");
 
-  // The position is reported on the hint line, not in an extra list row.
+  // The position belongs to the fixed footer, not an extra list row.
   const first = ui.render(100);
-  assert.match(first[10]!, /\(1\/7\)/, "the hint line carries the position");
+  assert.match(first.at(-2)!, /\(1\/7\)/, "the hint line carries the position");
   assert.equal(rows().length, 5);
 
   for (let i = 0; i < 6; i += 1) ui.handleInput("\x1b[B");
   const body = rows().join("\n");
   assert.match(body, /默认墙钟/, "the window scrolled to keep the selection visible");
   assert.doesNotMatch(body, /\(7\/7\)/, "the overflow row must not be rendered as a list row");
-  assert.equal(ui.render(100).length, first.length, "scrolling never changes the height");
+  const last = ui.render(100);
+  assert.equal(last.length, first.length, "scrolling never changes the height");
+  assert.match(last.at(-2)!, /\(7\/7\)/);
 });
 
 /** UI-only fixture: no command/session manager or migration side effects. */

@@ -12,12 +12,9 @@
  * through `clampSettings` before it is persisted, which is why the UI cannot
  * save an out-of-range value even if a control is wrong.
  *
- * The Roles tab is the one deliberate exception: it is a layered view
- * (role → scope → model/thinking) over a session temp tier and the persisted
- * default tier, because six flat rows plus a profile pin read as one
- * undifferentiated blob. It stays catalog-compatible — the six role rows remain
- * in `SIGMA_SETTING_FIELDS` for the pure tests — but it does not render through
- * the generic list.
+ * The Roles tab is the one deliberate exception: all roles are visible in
+ * one list, with direct model/thinking shortcuts and a session/default switch.
+ * The six role fields remain in `SIGMA_SETTING_FIELDS` for pure field tests.
  *
  * Every user-facing string is bilingual, and the panel's own language is itself
  * a setting (`language`, default `zh`) edited on its own tab — the same
@@ -54,7 +51,7 @@ import {
 } from "./settings.ts";
 import { ROLES, type SigmaRole } from "./types.ts";
 
-/** `""` is how an unset thinking override is displayed and edited. */
+/** `""` selects inheritance instead of explicitly setting a value. */
 const INHERIT = "";
 
 export type { SettingsLanguage };
@@ -407,47 +404,34 @@ export function groupLabel(group: GroupId, language: SettingsLanguage): string {
   return pick(GROUP_LABELS[group], language);
 }
 
-/**
- * The Roles tab's own vocabulary. Kept separate from the generic catalog so
- * the layered role view owns its wording (role → scope → model/thinking).
- */
+/** The role overview and its pickers use their own copy, not the field catalog. */
 interface RoleUiCopy {
-  role: string;
   scope: string;
   model: string;
   thinking: string;
-  clearSession: string;
-  defaultTier: string;
-  sessionTier: string;
-  effectiveTier: string;
-  sourceLabel: string;
+  inherit: string;
+  preview: string;
   sourceSession: string;
   sourceDefault: string;
   sourceParent: string;
   sourceModel: string;
-  sourceNone: string;
   scopeSession: string;
   scopeDefault: string;
-  scopeSessionHint: string;
-  scopeDefaultHint: string;
+  hints: readonly string[];
   shadowWarning: string;
   thinkingInert: string;
+  sessionModelNotListed: (ref: string) => string;
+  clearSession: string;
+  clearHint: string;
   nothingToClear: string;
   sessionSaveFailed: string;
-  modelDispatchNote: string;
-  inheritDefault: string;
-  inheritParent: string;
-  modelDefault: string;
-  clearHint: string;
-  clearNote: string;
-  clearNone: string;
 }
 
 /** Chrome strings, kept out of the field catalog. */
 interface UiCopy {
   title: string;
   config: (path: string) => string;
-  hint: string;
+  hints: readonly [string, string];
   filter: string;
   value: string;
   presets: string;
@@ -468,12 +452,12 @@ const UI_COPY: Record<SettingsLanguage, UiCopy> = {
   zh: {
     title: "Pi Sigma 设置",
     config: (path) => `配置：${path}`,
-    hint: "Tab/←/→ 切换标签 · ↑/↓ 移动 · Enter/Space 编辑 · Esc/q 关闭",
+    hints: ["Tab/←/→ 切标签 · ↑/↓ 移动", "Enter/Space 编辑 · Esc/q 关闭"],
     filter: "筛选",
     value: "值",
     presets: "预设",
-    pickerHint: "输入以筛选 · ↑/↓ 移动 · Enter 应用 · Esc 返回",
-    choiceHint: "↑/↓ 移动 · Enter/Space 应用 · Esc 返回",
+    pickerHint: "↑/↓ 选 · Enter 应用 · Esc 返回",
+    choiceHint: "↑/↓ 选 · Enter/Space 应用 · Esc 返回",
     promptHint: "Enter 应用 · Esc 取消",
     inherit: "(继承)",
     none: "(无)",
@@ -483,46 +467,36 @@ const UI_COPY: Record<SettingsLanguage, UiCopy> = {
     rejected: (label, raw) => `${label}：「${raw}」不是可用的值`,
     saveFailed: "无法保存设置，保留原有取值。",
     role: {
-      role: "角色",
       scope: "编辑范围",
       model: "模型",
       thinking: "思考档位",
-      clearSession: "清除本角色临时覆盖",
-      defaultTier: "默认配置",
-      sessionTier: "临时覆盖",
-      effectiveTier: "最终生效",
-      sourceLabel: "来源",
-      sourceSession: "临时覆盖",
+      inherit: "继承",
+      preview: "配置预览",
+      sourceSession: "会话覆盖",
       sourceDefault: "默认配置",
       sourceParent: "父模型",
       sourceModel: "模型默认",
-      sourceNone: "无",
       scopeSession: "当前会话",
-      scopeDefault: "默认配置",
-      scopeSessionHint: "仅后续新任务；reload/恢复保留；新会话不继承。",
-      scopeDefaultHint: "默认配置用于后续新任务；本会话临时覆盖仍优先。",
-      shadowWarning: "临时覆盖优先；保存默认不保证当前生效。",
-      thinkingInert: "没有模型可挂载；思考档位暂不生效。",
+      scopeDefault: "默认配置（全局）",
+      hints: ["↑/↓ 选角色 · Enter 模型 · t 思考", "Tab/←/→ 标签 · s 范围 · r 清会话 · Esc/q"],
+      shadowWarning: "* 会话覆盖",
+      thinkingInert: "未生效：无模型",
+      sessionModelNotListed: (ref) => `会话覆盖（不在当前候选中）：${ref}`,
+      clearSession: "清除本角色的会话覆盖？",
+      clearHint: "Enter 清除会话值 · Esc 返回",
       nothingToClear: "当前角色没有临时覆盖。",
-      sessionSaveFailed: "会话临时覆盖未能确认保存；当前值可能已改变，已重新读取。全局配置未改动。",
-      modelDispatchNote: "派发仍校验模型/凭据；resume 保留原模型，除非显式指定。",
-      inheritDefault: "(沿用默认)",
-      inheritParent: "(父模型)",
-      modelDefault: "(模型默认)",
-      clearHint: "按 Enter 清除",
-      clearNote: "仅清除此角色临时覆盖；默认和其他角色不变。",
-      clearNone: "无",
+      sessionSaveFailed: "会话临时覆盖未能确认保存；当前值可能已改变。全局配置未改动。",
     },
   },
   en: {
     title: "Pi Sigma Settings",
     config: (path) => `Config: ${path}`,
-    hint: "Tab/←/→ tab · ↑/↓ move · Enter/Space edit · Esc/q close",
+    hints: ["Tab/←/→ tabs · ↑/↓ move", "Enter/Space edit · Esc/q close"],
     filter: "Filter",
     value: "Value",
     presets: "Presets",
-    pickerHint: "Type to filter · ↑/↓ move · Enter apply · Esc back",
-    choiceHint: "↑/↓ move · Enter/Space apply · Esc back",
+    pickerHint: "↑/↓ select · Enter apply · Esc back",
+    choiceHint: "↑/↓ select · Enter/Space apply · Esc",
     promptHint: "Enter apply · Esc cancel",
     inherit: "(inherit)",
     none: "(none)",
@@ -532,35 +506,25 @@ const UI_COPY: Record<SettingsLanguage, UiCopy> = {
     rejected: (label, raw) => `${label}: \u201c${raw}\u201d is not a value I can use`,
     saveFailed: "Pi Sigma settings could not be saved; keeping the previous values.",
     role: {
-      role: "Role",
       scope: "Scope",
       model: "Model",
       thinking: "Thinking",
-      clearSession: "Clear this role's session overrides",
-      defaultTier: "Default",
-      sessionTier: "Session override",
-      effectiveTier: "Effective",
-      sourceLabel: "source",
-      sourceSession: "session",
-      sourceDefault: "default",
-      sourceParent: "parent",
+      inherit: "Inherit",
+      preview: "Config preview",
+      sourceSession: "Session override",
+      sourceDefault: "Default",
+      sourceParent: "Parent model",
       sourceModel: "model default",
-      sourceNone: "none",
       scopeSession: "Current session",
-      scopeDefault: "Default config",
-      scopeSessionHint: "New tasks only; survives reload/resume; not inherited by new sessions.",
-      scopeDefaultHint: "New-task defaults; session overrides still take precedence.",
-      shadowWarning: "Session overrides win; saving defaults may not change effective values.",
-      thinkingInert: "No model: configured thinking is inert.",
+      scopeDefault: "Default config (global)",
+      hints: ["↑/↓ role · Enter model · t thinking", "Tab/←/→ · s scope · r clear temp · Esc/q"],
+      shadowWarning: "* temp",
+      thinkingInert: "inert: no model",
+      sessionModelNotListed: (ref) => `Session override (outside this list): ${ref}`,
+      clearSession: "Clear this role's session overrides?",
+      clearHint: "Enter clear session · Esc back",
       nothingToClear: "This role has no session override.",
-      sessionSaveFailed: "Session overrides could not be confirmed saved; live values may have changed and were re-read. Global config was not changed.",
-      modelDispatchNote: "Dispatch vets model/auth; resume keeps its model unless explicitly changed.",
-      inheritDefault: "(inherit default)",
-      inheritParent: "(parent model)",
-      modelDefault: "(model default)",
-      clearHint: "press Enter to clear",
-      clearNote: "Clear only this role's session overrides; defaults and other roles stay.",
-      clearNone: "none",
+      sessionSaveFailed: "Session overrides could not be confirmed saved; live values may have changed. Global config was not changed.",
     },
   },
 };
@@ -689,9 +653,8 @@ export interface SigmaUiCallbacks {
   configPath: string;
   modelCandidates(): readonly string[];
   /**
-   * Session-scoped role overrides — the *temporary* tier. Read on every render
-   * and after every write, including failure: appendEntry can change live
-   * memory before persistence fails, so failure does not imply rollback.
+   * Read the temporary tier live, including when drawing the overview after a
+   * failed write: appendEntry can change memory before persistence fails.
    */
   getSessionRoles(): RoleOverrides;
   /**
@@ -745,33 +708,39 @@ interface Prompt {
 }
 
 type RoleScope = "session" | "default";
-type RoleField = "role" | "scope" | "model" | "thinking" | "clear";
-interface RolePicker {
-  field: Exclude<RoleField, "clear">;
-  list: SelectList;
-  input?: Input;
+type RoleAxis = keyof RoleOverride;
+
+interface ModelChoice extends SelectItem {
+  search: string;
 }
+
+type RolePicker =
+  | { axis: "thinking"; list: SelectList; input?: undefined }
+  | {
+    axis: "model";
+    list: SelectList;
+    input: Input;
+    choices: ModelChoice[];
+    current: string;
+    visibleRows: number;
+    inherited?: string;
+    unlistedSessionModel?: string;
+  };
 
 /** Below this width the value moves onto the label, like the open-tui panel. */
 const COMPACT_WIDTH = 64;
 
-/**
- * Visible rows in a generic settings tab. Fixed, so the non-role tabs do not
- * change height as you move between them. The role summary is separate. A tab with
- * fewer fields pads with blanks; a longer one scrolls, and the position is
- * reported on the hint line rather than in an extra row `SelectList` would
- * otherwise append (that extra row is what made the height vary).
- */
+const PANEL_ROWS = 10;
 const VISIBLE_ROWS = 5;
+const THINKING_PICKER_ROWS = 5;
+const MODEL_PICKER_ROWS = 3;
 
 /**
  * The settings panel.
  *
- * Navigation mirrors the `open-tui` settings panel exactly, so the muscle
- * memory carries over: a flat tab bar switched with left/right (or Tab), a
- * SelectList of the active tab's settings, Enter/Space to edit, Esc/q to close.
- * Left/right moves the *axis*, up/down moves within a tab — there is no
- * separate group screen.
+ * Tabs follow `open-tui`: left/right or Tab to switch, up/down to move,
+ * Enter/Space to edit, Esc/q to close. On Roles, Enter opens model search
+ * directly and the separate scope and thinking actions have shortcuts.
  */
 export class SigmaSettingsUi implements Component, Focusable {
   private settings: PiSigmaSettings;
@@ -779,9 +748,9 @@ export class SigmaSettingsUi implements Component, Focusable {
   private prompt: Prompt | undefined;
   private list: SelectList;
   private compact = false;
-  private role: SigmaRole = ROLES[0]!;
   private scope: RoleScope = "session";
   private rolePicker: RolePicker | undefined;
+  private confirmingClear = false;
   private hasFocus = false;
 
   get focused(): boolean { return this.hasFocus; }
@@ -818,39 +787,29 @@ export class SigmaSettingsUi implements Component, Focusable {
   handleInput(data: string): void {
     if (this.rolePicker) {
       this.handleRolePickerInput(data);
-      this.invalidate();
-      this.callbacks.requestRender();
-      return;
-    }
-    if (this.prompt) {
+    } else if (this.prompt) {
       this.handlePromptInput(data);
-      this.invalidate();
-      this.callbacks.requestRender();
-      return;
-    }
-    // Tab axis first, exactly like the open-tui panel: left/right or Tab/Shift+Tab.
-    if (matchesKey(data, Key.tab) || matchesKey(data, Key.right)) {
+    } else if (this.confirmingClear) {
+      this.handleClearSessionInput(data);
+    } else if (matchesKey(data, Key.tab) || matchesKey(data, Key.right)) {
       this.switchTab(1);
-      this.invalidate();
-      this.callbacks.requestRender();
-      return;
-    }
-    if (matchesKey(data, Key.shift("tab")) || matchesKey(data, Key.left)) {
+    } else if (matchesKey(data, Key.shift("tab")) || matchesKey(data, Key.left)) {
       this.switchTab(-1);
-      this.invalidate();
-      this.callbacks.requestRender();
-      return;
-    }
-    if (matchesKey(data, "escape") || matchesKey(data, "q")) {
+    } else if (matchesKey(data, "escape") || matchesKey(data, "q")) {
       this.callbacks.close();
       return;
-    }
-    // Space edits the selected row, matching open-tui; Enter reaches it via onSelect.
-    if (matchesKey(data, "space") || data === " ") {
+    } else if (this.activeGroup === "roles" && matchesKey(data, "s")) {
+      this.scope = this.scope === "session" ? "default" : "session";
+    } else if (this.activeGroup === "roles" && matchesKey(data, "t")) {
+      this.editRole("thinking");
+    } else if (this.activeGroup === "roles" && matchesKey(data, "r")) {
+      if (this.callbacks.getSessionRoles()[this.role]) this.confirmingClear = true;
+      else this.callbacks.notify?.(this.copy.role.nothingToClear, "info");
+    } else if (matchesKey(data, "space") || data === " ") {
       const selected = this.list.getSelectedItem();
       if (selected) this.editSelected(selected.value);
     } else {
-      this.list.handleInput?.(data);
+      this.list.handleInput(data);
     }
     this.invalidate();
     this.callbacks.requestRender();
@@ -860,36 +819,37 @@ export class SigmaSettingsUi implements Component, Focusable {
     width = Math.max(0, Math.floor(width));
     if (width === 0) return [""];
     const compact = width <= COMPACT_WIDTH;
-    if (compact !== this.compact || this.activeGroup === "roles") {
+    if (compact !== this.compact) {
       this.compact = compact;
-      this.list = this.buildList();
+      if (this.activeGroup !== "roles") this.list = this.buildList();
     }
     const theme = this.callbacks.theme;
     const border = (text: string) => theme.fg("border", text);
     const accent = (text: string) => theme.bold(theme.fg("accent", text));
     const muted = (text: string) => theme.fg("muted", text);
     const copy = this.copy;
-    const lines: string[] = [
-      accent(copy.title),
-      this.tabBar(width),
-      muted(copy.config(this.callbacks.configPath)),
-      "",
-    ];
+    const lines: string[] = [];
+    let hints: readonly string[];
     if (this.rolePicker) {
       const picker = this.rolePicker;
-      lines.push(accent(`${this.role} · ${this.scopeLabel()} · ${this.roleFieldLabel(picker.field)}`));
+      lines.push(accent(`${this.role} · ${copy.role[picker.axis]}`), this.roleScopeLine());
       if (picker.input) {
         lines.push(`${copy.filter}: ${picker.input.render(Math.max(1, width - visibleWidth(copy.filter) - 2))[0] ?? ""}`);
       }
       lines.push(...picker.list.render(width));
-      if (picker.field === "model") {
+      if (picker.axis === "model") {
         const selected = picker.list.getSelectedItem();
-        if (selected?.value) {
-          const parts = this.modelParts(selected.value);
-          lines.push(`${copy.role.model}: ${parts.model}`, `provider: ${parts.provider}`);
+        const ref = selected?.value === INHERIT ? picker.inherited : selected?.value;
+        if (ref) {
+          const parts = this.modelParts(ref);
+          lines.push(`provider: ${parts.provider} · ${copy.role.model}: ${parts.model}`);
         }
+        if (picker.unlistedSessionModel) lines.push(muted(copy.role.sessionModelNotListed(picker.unlistedSessionModel)));
       }
-      lines.push("", muted(picker.input ? copy.pickerHint : copy.choiceHint));
+      hints = [picker.input ? copy.pickerHint : copy.choiceHint];
+    } else if (this.confirmingClear) {
+      lines.push(accent(`${this.role} · ${copy.role.clearSession}`));
+      hints = [copy.role.clearHint];
     } else if (this.prompt) {
       const field = this.prompt.field;
       lines.push(accent(`${pick(field.label, this.language)} · ${formatFieldValue(field, this.settings, this.language)}`));
@@ -898,29 +858,31 @@ export class SigmaSettingsUi implements Component, Focusable {
       lines.push(`${copy.value}: ${this.prompt.input.render(Math.max(1, width - visibleWidth(copy.value) - 2))[0] ?? ""}`);
       const presets = this.prompt.field.control.type === "number" ? this.prompt.field.control.presets : undefined;
       if (presets?.length) lines.push(muted(`${copy.presets}: ${presets.join(" · ")}`));
-      lines.push("", muted(copy.promptHint));
+      hints = [copy.promptHint];
     } else {
-      // Fixed height. SelectList scrolls the window to keep the selected row
-      // visible, so its output must not be sliced — doing that showed the wrong
-      // window and dropped the highlight. When a tab overflows it appends one
-      // `(n/m)` row; dropping that last row is what keeps every tab the same
-      // height. The position then moves to the hint line via `hintWithPosition`.
-      const rendered = this.list.render(width);
-      const rows = rendered.length > VISIBLE_ROWS ? rendered.slice(0, VISIBLE_ROWS) : rendered.slice();
-      while (rows.length < VISIBLE_ROWS) rows.push("");
-      lines.push(...rows);
-      if (this.activeGroup === "roles") lines.push("", ...this.roleSummary(width));
-      if (this.activeGroup === "roles" && width < COMPACT_WIDTH) {
-        // Keep all advertised keys visible at 40 columns, without wrapping
-        // the summary or changing any navigation behavior.
-        lines.push("", ...[
-          this.language === "zh" ? "Tab/←/→ 标签 · ↑/↓ 字段" : "Tab/←/→ tabs · ↑/↓ fields",
-          this.language === "zh" ? "Enter/Space 编辑 · Esc/q 关闭" : "Enter/Space edit · Esc/q close",
-        ].map(muted));
-      } else lines.push("", muted(this.hintWithPosition(copy.hint)));
+      const tabs = this.tabBar(width);
+      const heading = `${accent(copy.title)} · ${tabs}`;
+      lines.push(visibleWidth(heading) <= width ? heading : tabs);
+      if (this.activeGroup === "roles") {
+        lines.push(...this.renderRoles(width));
+        hints = copy.role.hints;
+      } else {
+        // SelectList scrolls inside VISIBLE_ROWS. Move only its extra position
+        // line to the footer, leaving all visible settings intact.
+        lines.push(muted(copy.config(this.callbacks.configPath)), ...this.list.render(width).slice(0, VISIBLE_ROWS));
+        hints = [copy.hints[0], this.hintWithPosition(copy.hints[1])];
+      }
     }
-    lines.push(border("─".repeat(Math.max(1, width))));
-    return lines.map((line) => truncateToWidth(line, width));
+    const inline = hints.join(" · ");
+    const footer = [...(visibleWidth(inline) <= width ? [inline] : hints).map(muted), border("─".repeat(width))];
+    const bodyRows = PANEL_ROWS - footer.length;
+    while (lines.length < bodyRows) lines.push("");
+    return [...lines.slice(0, bodyRows), ...footer].map((line) => {
+      const padded = truncateToWidth(line, width, "...", true);
+      // Width clipping can insert a full SGR reset. Reapply the background
+      // after it so the ellipsis and padding are tinted too.
+      return padded.split("\x1b[0m").map((part) => theme.bg("customMessageBg", part)).join("\x1b[0m");
+    });
   }
 
   /**
@@ -928,7 +890,7 @@ export class SigmaSettingsUi implements Component, Focusable {
    * row budget. Reported here instead of inside the list so it costs no height.
    */
   private hintWithPosition(hint: string): string {
-    const total = this.activeGroup === "roles" ? VISIBLE_ROWS : fieldsForGroup(this.activeGroup).length;
+    const total = fieldsForGroup(this.activeGroup).length;
     if (total <= VISIBLE_ROWS) return hint;
     const position = Math.min(this.cursor.get(this.activeGroup) ?? 0, total - 1) + 1;
     return `${hint} · (${position}/${total})`;
@@ -949,9 +911,14 @@ export class SigmaSettingsUi implements Component, Focusable {
     return SIGMA_GROUPS[this.tab] ?? SIGMA_GROUPS[0]!;
   }
 
+  private get role(): SigmaRole {
+    return ROLES[this.cursor.get("roles") ?? 0] ?? ROLES[0];
+  }
+
   private buildList(): SelectList {
     const group = this.activeGroup;
-    const items: SelectItem[] = group === "roles" ? this.roleItems() : fieldsForGroup(group).map((field) => ({
+    // Roles share SelectList's keyboard navigation but draw their own columns.
+    const items: SelectItem[] = group === "roles" ? ROLES.map((role) => ({ value: role, label: role })) : fieldsForGroup(group).map((field) => ({
       value: field.key,
       // Compact width loses the description column, so the value moves up.
       label: this.compact
@@ -982,7 +949,7 @@ export class SigmaSettingsUi implements Component, Focusable {
 
   private editSelected(key: string): void {
     if (this.activeGroup === "roles") {
-      this.editRole(key as RoleField);
+      this.editRole("model");
       return;
     }
     const field = fieldsForGroup(this.activeGroup).find((candidate) => candidate.key === key);
@@ -1006,140 +973,131 @@ export class SigmaSettingsUi implements Component, Focusable {
     this.prompt = { field, input };
   }
 
-  private scopeLabel(): string {
-    return this.scope === "session" ? this.copy.role.scopeSession : this.copy.role.scopeDefault;
-  }
-
-  private roleFieldLabel(field: RoleField): string {
-    return field === "clear" ? this.copy.role.clearSession : this.copy.role[field];
-  }
-
-  private inheritLabel(axis: "model" | "thinking", scope = this.scope): string {
-    const copy = this.copy.role;
-    return scope === "session" ? copy.inheritDefault : axis === "model" ? copy.inheritParent : copy.modelDefault;
-  }
-
-  private editingOverride(): RoleOverride | undefined {
-    return this.scope === "session" ? this.callbacks.getSessionRoles()[this.role] : this.settings.roles[this.role];
-  }
-
-  private modelParts(ref: string | undefined): { model: string; provider: string } {
-    const base = ref ? splitThinkingSuffix(ref).base : undefined;
-    const split = splitModelRef(base);
-    return { model: split?.modelId ?? base ?? this.copy.none, provider: split?.provider ?? this.copy.none };
-  }
-
-  private roleItems(): SelectItem[] {
-    const value = this.editingOverride();
-    const session = this.callbacks.getSessionRoles()[this.role];
-    const entries: [RoleField, string][] = [
-      ["role", this.role],
-      ["scope", this.scopeLabel()],
-      ["model", value?.model ? this.modelParts(value.model).model : this.inheritLabel("model")],
-      ["thinking", value?.thinking ?? this.inheritLabel("thinking")],
-      ["clear", session?.model !== undefined || session?.thinking !== undefined ? this.copy.role.clearHint : this.copy.role.clearNone],
-    ];
-    // Values stay with their field even when SelectList hides descriptions.
-    return entries.map(([field, value]) => ({ value: field, label: `${this.roleFieldLabel(field)}: ${value}` }));
-  }
-
-  private roleSummary(width: number): string[] {
+  private roleScopeLine(masked = false): string {
     const copy = this.copy.role;
     const theme = this.callbacks.theme;
+    const session = this.scope === "session";
+    const label = theme.fg(session ? "accent" : "warning", `${copy.scope}: ${session ? copy.scopeSession : copy.scopeDefault}`);
+    return masked ? `${label} · ${theme.fg("dim", copy.shadowWarning)}` : label;
+  }
+
+  private modelParts(ref: string): { model: string; provider: string } {
+    const base = splitThinkingSuffix(ref).base;
+    const split = splitModelRef(base);
+    return { model: split?.modelId ?? base, provider: split?.provider ?? this.copy.none };
+  }
+
+  private renderRoles(width: number): string[] {
+    const copy = this.copy.role;
+    const theme = this.callbacks.theme;
+    const session = this.callbacks.getSessionRoles();
+    const editingDefaults = this.scope === "default";
+    const roles = editingDefaults ? this.settings.roles : session;
+    let masked = false;
+    const rows: [string, string, string][] = [];
+    for (const role of ROLES) {
+      const modelMasked = editingDefaults && session[role]?.model !== undefined;
+      const thinkingMasked = editingDefaults && session[role]?.thinking !== undefined;
+      masked ||= modelMasked || thinkingMasked;
+      rows.push([
+        role,
+        `${modelMasked ? "* " : ""}${roles[role]?.model ?? copy.inherit}`,
+        `${thinkingMasked ? "* " : ""}${roles[role]?.thinking ?? copy.inherit}`,
+      ]);
+    }
+    const roleWidth = Math.max(...rows.map(([role]) => visibleWidth(role)));
+    const thinkingWidth = Math.max(...rows.map(([, , thinking]) => visibleWidth(thinking)));
+    const modelWidth = Math.min(Math.max(...rows.map(([, model]) => visibleWidth(model))), width - roleWidth - thinkingWidth - 6);
+    const lines = [this.roleScopeLine(masked)];
+    for (const [role, model, thinking] of rows) {
+      const selected = role === this.role;
+      const prefix = selected ? "› " : "  ";
+      let row = `${prefix}${role} · ${model} · ${thinking}`;
+      if (modelWidth >= visibleWidth(copy.model)) {
+        const clipped = truncateToWidth(model, modelWidth);
+        row = `${prefix}${role}${" ".repeat(roleWidth - visibleWidth(role) + 2)}${clipped}`
+          + `${" ".repeat(modelWidth - visibleWidth(clipped) + 2)}${thinking}`;
+      }
+      lines.push(selected ? theme.fg("accent", row) : row);
+    }
+    lines.push(...this.rolePreview(width, session[this.role]));
+    return lines;
+  }
+
+  private rolePreview(width: number, session: RoleOverride | undefined): string[] {
+    const copy = this.copy.role;
     const defaults = this.settings.roles[this.role];
-    const session = this.callbacks.getSessionRoles()[this.role];
     const composed = composeRolePin(defaults, session, this.callbacks.parentModel());
     const effective = composed.pin ? splitThinkingSuffix(composed.pin) : undefined;
-    const lines: string[] = [];
-    const tier = (label: string, model: string | undefined, thinking: string, unset: string) => {
-      const parts = this.modelParts(model);
-      lines.push(`${theme.fg("accent", label)}: ${model ? parts.model : unset}`);
-      const thinkingText = ` · ${copy.thinking}: ${thinking}`;
-      const providerText = `  provider: ${model ? parts.provider : "—"}`;
-      // Reserve the thinking axis before clipping a long provider. Model ids
-      // remain on their own line; the model picker retains its full detail view.
-      lines.push(truncateToWidth(providerText, Math.max(0, width - visibleWidth(thinkingText))) + thinkingText);
-    };
-    tier(copy.defaultTier, defaults?.model, defaults?.thinking ?? copy.modelDefault, copy.inheritParent);
-    tier(copy.sessionTier, session?.model, session?.thinking ?? copy.inheritDefault, copy.inheritDefault);
-    tier(copy.effectiveTier, effective?.base,
-      effective?.thinking ?? session?.thinking ?? defaults?.thinking ?? copy.modelDefault, this.copy.piDefault);
     const sources = {
-      session: copy.sourceSession, default: copy.sourceDefault, parent: copy.sourceParent,
-      model: copy.sourceModel, none: copy.sourceNone,
+      session: copy.sourceSession, default: copy.sourceDefault, parent: copy.sourceParent, model: copy.sourceModel,
     };
-    lines.push(`${copy.sourceLabel}: ${copy.model} ← ${sources[composed.modelSource]} · ${copy.thinking} ← ${sources[composed.thinkingSource]}`);
-    if (session?.model !== undefined || session?.thinking !== undefined) {
-      lines.push(theme.fg("warning", copy.shadowWarning));
-    }
-    if (composed.thinkingInert) lines.push(theme.fg("warning", copy.thinkingInert));
-    // One contextual hint, not every lifecycle/dispatch paragraph on each frame.
-    // With both warnings the entire main role panel is 23 lines at 80 columns.
-    const field = this.cursor.get("roles") ?? 0;
-    const note = field === 2 ? copy.modelDispatchNote
-      : field === 3 ? `${copy.thinking}: ${this.copy.inherit} → ${this.inheritLabel("thinking")}`
-      : field === 4 ? copy.clearNote
-      : this.scope === "session" ? copy.scopeSessionHint : copy.scopeDefaultHint;
-    lines.push(theme.fg("dim", note));
-    return lines.map((line) => truncateToWidth(line, width));
+    const modelSource = composed.modelSource === "none" ? "" : ` (${sources[composed.modelSource]})`;
+    const model = effective?.base ?? this.copy.piDefault;
+    const thinking = effective?.thinking ?? session?.thinking ?? defaults?.thinking;
+    const effort = thinking ? `${thinking} (${sources[composed.thinkingSource]})` : copy.sourceModel;
+    const inert = composed.thinkingInert ? ` · ${this.callbacks.theme.fg("warning", copy.thinkingInert)}` : "";
+    const thinkingText = `${copy.thinking}: ${effort}${inert}`;
+    const label = `${copy.preview}: `;
+    const summary = `${label}${model}${modelSource} · ${thinkingText}`;
+    return visibleWidth(summary) <= width ? [summary] : [
+      `${label}${truncateToWidth(model, Math.max(0, width - visibleWidth(label + modelSource)))}${modelSource}`,
+      thinkingText,
+    ];
   }
 
-  private editRole(field: RoleField): void {
-    if (field === "clear") {
-      const roles = this.callbacks.getSessionRoles();
-      if (!roles[this.role]) {
-        this.callbacks.notify?.(this.copy.role.nothingToClear, "info");
-        return;
-      }
-      const next = { ...roles };
-      delete next[this.role];
-      this.saveSessionRoles(next);
-      return;
-    }
-    const input = field === "model" ? new Input({ placeholder: this.copy.filter }) : undefined;
-    if (input) input.focused = this.focused;
-    this.rolePicker = { field, input, list: this.buildRolePicker(field, "") };
-  }
-
-  private buildRolePicker(field: Exclude<RoleField, "clear">, filter: string): SelectList {
-    let items: SelectItem[];
-    let current: string | undefined;
-    if (field === "role") {
-      items = ROLES.map((role) => ({ value: role, label: role }));
-      current = this.role;
-    } else if (field === "scope") {
-      items = [
-        { value: "session", label: this.copy.role.scopeSession },
-        { value: "default", label: this.copy.role.scopeDefault },
-      ];
-      current = this.scope;
-    } else if (field === "thinking") {
-      items = [
-        { value: INHERIT, label: this.inheritLabel("thinking") },
+  private editRole(axis: RoleAxis): void {
+    const copy = this.copy.role;
+    const session = this.callbacks.getSessionRoles()[this.role];
+    const defaults = this.settings.roles[this.role];
+    const editingSession = this.scope === "session";
+    const current = (editingSession ? session : defaults)?.[axis] ?? INHERIT;
+    if (axis === "thinking") {
+      const inherited = editingSession ? defaults?.thinking : undefined;
+      const items = [
+        { value: INHERIT, label: `${copy.inherit} → ${inherited ? `${inherited} (${copy.sourceDefault})` : copy.sourceModel}` },
         ...THINKING_EFFORT_LEVELS.map((value) => ({ value, label: value })),
       ];
-      current = this.editingOverride()?.thinking ?? INHERIT;
-    } else {
-      current = this.editingOverride()?.model ?? INHERIT;
-      const candidates = [...new Set([...(current ? [current] : []), ...this.callbacks.modelCandidates()])];
-      items = [
-        { value: INHERIT, label: this.inheritLabel("model") },
-        ...candidates.map((value) => {
-          const parts = this.modelParts(value);
-          // Distinct columns; the selected-item detail also shows the provider
-          // at widths where SelectList hides its description column.
-          return { value, label: parts.model, description: `provider: ${parts.provider}` };
-        }),
-      ];
-      // SelectList.setFilter is prefix-only; match either half case-insensitively.
-      const needle = filter.trim().toLowerCase();
-      if (needle) items = items.filter((item) => `${item.value} ${item.label}`.toLowerCase().includes(needle));
+      this.rolePicker = { axis, list: this.roleChoiceList(items, current, THINKING_PICKER_ROWS) };
+      return;
     }
-    const list = new SelectList(items, 10, listTheme(this.callbacks.theme, this.copy), listLayout(this.callbacks.theme));
-    if (!filter.trim()) {
-      const index = items.findIndex((item) => item.value === current);
-      if (index >= 0) list.setSelectedIndex(index);
+
+    const inheritedDefault = editingSession ? defaults?.model : undefined;
+    const inherited = inheritedDefault ?? this.callbacks.parentModel();
+    const parts = inherited ? this.modelParts(inherited) : undefined;
+    const inheritedSource = inheritedDefault ? copy.sourceDefault : copy.sourceParent;
+    const candidates = new Set([...(current ? [current] : []), ...this.callbacks.modelCandidates()]);
+    const items: SelectItem[] = [{
+      value: INHERIT,
+      label: `${copy.inherit} → ${parts ? `[${inheritedSource}] ${parts.model}` : this.copy.piDefault}`,
+      description: parts && `provider: ${parts.provider}`,
+    }];
+    for (const value of candidates) {
+      const badges = [
+        value === session?.model ? `[${copy.sourceSession}] ` : "",
+        value === defaults?.model ? `[${copy.sourceDefault}] ` : "",
+      ].join("");
+      const parts = this.modelParts(value);
+      items.push({ value, label: `${badges}${parts.model}`, description: `provider: ${parts.provider}` });
     }
+    // Inheritance is an action (clear the axis), not another explicit pin to
+    // the same model. Index its target without changing its empty value.
+    const choices = items.map((item) => ({ ...item, search: `${item.value || inherited || ""} ${item.label}`.toLowerCase() }));
+    const input = new Input({ placeholder: this.copy.filter });
+    input.focused = this.focused;
+    const unlistedSessionModel = session?.model && !candidates.has(session.model) ? session.model : undefined;
+    // The hint, scroll counter, and selected model details each need a line.
+    const visibleRows = MODEL_PICKER_ROWS - (unlistedSessionModel ? 1 : 0);
+    this.rolePicker = {
+      axis, input, choices, current, visibleRows, inherited, unlistedSessionModel,
+      list: this.roleChoiceList(choices, current, visibleRows),
+    };
+  }
+
+  private roleChoiceList(items: SelectItem[], current: string | undefined, visibleRows: number): SelectList {
+    const list = new SelectList(items, visibleRows, listTheme(this.callbacks.theme, this.copy), listLayout(this.callbacks.theme));
+    const index = items.findIndex((item) => item.value === current);
+    if (index >= 0) list.setSelectedIndex(index);
     return list;
   }
 
@@ -1153,21 +1111,40 @@ export class SigmaSettingsUi implements Component, Focusable {
     if (matchesKey(data, "enter") || data === "\r" || (!picker.input && (matchesKey(data, "space") || data === " "))) {
       const selected = picker.list.getSelectedItem();
       if (!selected) return; // No match must never save or choose an old row.
-      if (picker.field === "role") this.role = selected.value as SigmaRole;
-      else if (picker.field === "scope") this.scope = selected.value as RoleScope;
-      else this.commitRoleAxis(picker.field, selected.value);
+      this.commitRoleAxis(picker.axis, selected.value);
       if (picker.input) picker.input.focused = false;
       this.rolePicker = undefined;
-      this.list = this.buildList();
       return;
     }
-    if (!picker.input || matchesKey(data, "up") || matchesKey(data, "down")) {
+    if (picker.axis !== "model" || matchesKey(data, "up") || matchesKey(data, "down")) {
       picker.list.handleInput(data);
       return;
     }
     const previous = picker.input.getValue();
     picker.input.handleInput(data);
-    if (previous !== picker.input.getValue()) picker.list = this.buildRolePicker(picker.field, picker.input.getValue());
+    if (previous !== picker.input.getValue()) {
+      const needle = picker.input.getValue().trim().toLowerCase();
+      const matches = needle ? picker.choices.filter((item) => item.search.includes(needle)) : picker.choices;
+      // A model search should land on a matched explicit model, not silently
+      // select the action to clear the override just because its target matched.
+      const selected = needle
+        ? (matches.find((item) => item.value.toLowerCase() === needle) ?? matches.find((item) => item.value !== INHERIT))?.value
+        : picker.current;
+      picker.list = this.roleChoiceList(matches, selected, picker.visibleRows);
+    }
+  }
+
+  private handleClearSessionInput(data: string): void {
+    if (matchesKey(data, "escape")) {
+      this.confirmingClear = false;
+    } else if (matchesKey(data, "enter") || data === "\r") {
+      this.confirmingClear = false;
+      const roles = this.callbacks.getSessionRoles();
+      if (!roles[this.role]) return;
+      const next = { ...roles };
+      delete next[this.role];
+      this.saveSessionRoles(next);
+    }
   }
 
   private commitRoleAxis(axis: "model" | "thinking", raw: string): void {
@@ -1187,11 +1164,9 @@ export class SigmaSettingsUi implements Component, Focusable {
   }
 
   private saveSessionRoles(roles: RoleOverrides): void {
-    const ok = this.callbacks.commitSessionRoles(roles);
-    // Rebuild from live state even on false: appendEntry can mutate memory
-    // before a disk error. There is deliberately no success toast here.
-    this.list = this.buildList();
-    if (!ok) this.callbacks.notify?.(this.copy.role.sessionSaveFailed, "warning");
+    // The overview reads the live state on its next render, even if the write
+    // could not be confirmed. A failure does not imply rollback.
+    if (!this.callbacks.commitSessionRoles(roles)) this.callbacks.notify?.(this.copy.role.sessionSaveFailed, "warning");
   }
 
   private handlePromptInput(data: string): void {

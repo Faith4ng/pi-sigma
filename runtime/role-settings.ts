@@ -218,7 +218,6 @@ export async function openRoleSettings(ctx: ExtensionCommandContext, pi: AppendE
   }
 
   for (const warning of loaded.warnings) ctx.ui.notify(warning.message, "warning");
-  const candidates = modelCandidates(ctx);
   // No overlay: `/pi-sigma` is a full-width inline page, exactly like `/board`.
   await ctx.ui.custom<void>((tui, theme, _kb, done) => new SigmaSettingsUi(buildRoleSettingsCallbacks({
     ctx,
@@ -226,7 +225,7 @@ export async function openRoleSettings(ctx: ExtensionCommandContext, pi: AppendE
     language: loaded.settings.language,
     configPath: path,
     theme,
-    modelCandidates: () => candidates,
+    modelCandidates: () => modelCandidates(ctx),
     requestRender: () => tui.requestRender(),
     close: () => done(undefined),
   })));

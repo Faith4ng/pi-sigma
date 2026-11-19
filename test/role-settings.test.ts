@@ -350,11 +350,14 @@ test("a session-manager read failure degrades to no overrides instead of writing
   assert.equal(existsSync(join(dir, "pi-sigma.json")), false);
 });
 
-test("the command opens the full-width inline panel, not an overlay", async (context_) => {
+test("the command opens the inline panel without enumerating models", async (context_) => {
   useAgentDir(context_);
   const { command } = registered();
   const state = context();
+  let registryReads = 0;
+  state.ctx.modelRegistry.getAvailable = () => { registryReads += 1; return []; };
   const opened = Promise.resolve(command.handler("", state.ctx));
   assert.equal(state.customCalls(), 1);
   await opened;
+  assert.equal(registryReads, 0);
 });

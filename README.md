@@ -66,7 +66,7 @@ shell/node 入口；验证本身不经过 npm，也不触发它的 `pre*`/`post*
 | `/tasks` | Job Board：活跃/排队/未对账、follow-up、revive 次数、续跑推荐 | |
 | `/live` | 把 herdr 焦点切到孩子的真实 tab；tab 已回收则按 session 重开只读 `↺` tab；都不适用才回落只读 overlay | 多任务 chooser 稳定前置等待真人的 `⏸` 孩子，不隐藏其他任务；`↑/↓` 选、Enter/1-9 跳 tab、`t` 看 transcript、`r` 刷新、Esc 关 |
 | `/board` | 会话 board（本扩展的 session picker）：父子森林 + 搜索 + 折叠 + 改名 + 删组；`/resume` 也走它，但 pin 是 `/board` 专有 | 键位见下表 |
-| `/pi-sigma` | 角色 tab：选角色 → 选编辑范围（当前会话 / 默认配置）→ 独立编辑 model / thinking | 「默认配置」写入 `~/.pi/agent/pi-sigma.json` 的 `roles`（唯一持久源）；「当前会话」写入本父会话的 pi session entry；两者都不改 `runtime/agents/*.md`。非角色 tab 仍是通用设置 |
+| `/pi-sigma` | 角色 tab：三角色同屏，`↑/↓` 选角色，`Enter` 换模型，`t` 改思考，`s` 切范围 | 「默认配置」写入 `~/.pi/agent/pi-sigma.json` 的 `roles`（唯一持久源）；「当前会话」写入本父会话的 pi session entry；两者都不改 `runtime/agents/*.md`。非角色 tab 仍是通用设置 |
 
 原生 `/session`（pi builtin，打印 tokens / 费用统计）**不再被接管**：pi 先分发 builtin 命令、再看扩展命令，
 扩展抢不到这个名字（早先的 `/session` 劫持只能靠改 `InteractiveMode.prototype` 做到，代价是丢掉 pi 唯一的
@@ -195,7 +195,7 @@ socket，而沙箱 HOME 会让它去 `<scratch>/run-home/.config/herdr/herdr.soc
 #### 孩子的默认模型：持久默认在 `settings.roles`
 
 角色的**默认配置**（`roles.<role>.model` / `.thinking`）持久保存在 `<agentDir>/pi-sigma.json`，
-用 `/pi-sigma` 的角色 tab 编辑：选角色 → 选「默认配置」范围 → 分别编辑 model 与 thinking。
+用 `/pi-sigma` 的角色 tab 编辑：`s` 切到「默认配置（全局）」，选中角色后用 `Enter` 编辑 model、`t` 编辑 thinking。
 `runtime/agents/*.md` 里的 `model:` 行**已退役**：为兼容手改档案保留语法解析，但**不参与模型选择**，
 只在派发结果里报一条「该行已被忽略」的提示。显式 `model`（含可选 thinking 后缀）整体优先；未显式指定时，角色的 **model 与 thinking 两条轴独立解析**：
 
@@ -217,7 +217,7 @@ socket，而沙箱 HOME 会让它去 `<scratch>/run-home/.config/herdr/herdr.soc
 
 #### `/pi-sigma` 面板：范围选择与临时覆盖
 
-角色 tab 是分层的：先选角色，再选编辑范围——**当前会话**或**默认配置**——然后在所选范围内分别编辑 model 与 thinking。
+角色 tab 一次列出三个角色在当前编辑范围内的取值；每次打开默认编辑**当前会话**，按 `s` 切到**默认配置（全局）**。切换范围本身不会保存。
 
 ```json
 {
@@ -234,9 +234,10 @@ socket，而沙箱 HOME 会让它去 `<scratch>/run-home/.config/herdr/herdr.soc
   - `/reload` 以及退出后重新打开同一 session **均保留**；**新建会话与 fork 不继承**（每条记录带属主标识，只认当前会话那条）；
   - 会话内的 branch 导航**不会撤销**它；明确清除后也不会回退到更旧的值。
   - 边界：文件会话在**首条 user/assistant 消息之前**只存在于内存，临时值随首条消息 flush；没有任何消息就退出时，本就没有可恢复的会话文件，自然也无从恢复。
-- TUI 逐角色显示**当前编辑范围、最终生效配置与每条轴的来源**（会话 / 默认 / 父模型 / 模型默认）；模型候选按 provider 与 model 分开、可搜索，可清除当前角色的临时值；当默认配置正被本会话临时值遮盖时会明确提示。
-- 键位：`Tab/←/→` 切主标签，`↑/↓` 选字段，`Enter/Space` 打开角色、范围或值选择；模型页直接输入搜索，`Enter` 保存，`Esc` 返回。
-- **非角色 tab 不改**：其余设置仍是通用面板。
+- 角色页只展开所选角色的**配置预览**及各轴来源，真正派发时仍会校验模型。默认配置里被会话覆盖的字段单独标 `*`。
+- 模型搜索把「继承」列为单独一项，同时显示继承目标（默认配置 / 父模型 / Pi 默认）；显式候选中的当前会话覆盖会标 `[会话覆盖]`。选「继承」撤掉当前范围的模型值，选同名候选仍是显式固定，不影响思考档位。
+- 键位：`Tab/←/→` 切主标签，`↑/↓` 选角色，`Enter/Space` 换模型，`t` 改思考，`s` 切范围，`r` 后按 `Enter` 清除选中角色的会话覆盖。模型页直接输入搜索，`Enter` 保存，`Esc` 返回。
+- 面板使用 Pi 当前主题的背景色，固定 10 行，操作提示始终在底部。模型、思考档位和通用设置列表超出可见行数时在面板内滚动。
 
 #### 运行期降级链：`modelFallbacks:`
 
