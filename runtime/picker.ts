@@ -11,17 +11,23 @@ import { existsSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { basename, resolve } from "node:path";
-import { descendantsOf, invalidateSessionIndex, loadSessionForest, searchForest, flattenForest, type SessionForest, type SessionRow } from "./session-index.ts";
+import {
+  descendantsOf, flattenForest, getCachedSessionForest, invalidateSessionIndex,
+  loadSessionForest, searchForest, sessionFileMatches, type SessionForest, type SessionRow,
+} from "./session-index.ts";
 import { isRowVisibleInCurrentScope } from "./live-policy.ts";
 import { openLiveViewer } from "./live-viewer.ts";
 import { hoistPinnedRows, loadSessionPins, saveSessionPins, withPin, withoutPin } from "./session-pins.ts";
 import type { TaskManager } from "./task-manager.ts";
+import type { TaskRecord } from "./types.ts";
 import { FileLease } from "./file-lease.ts";
 import { Herdr } from "./herdr.ts";
 import { canonicalExistingAncestor } from "./path-policy.ts";
 import { releaseTranscriptOwner } from "./pane-runner.ts";
 
 const execFileAsync = promisify(execFile);
+const TASK_REFRESH_MS = 5_000;
+const SESSION_RESCAN_MS = 30_000;
 
 export interface SessionPickerResult {
   kind: "select" | "live" | "cancel";
@@ -32,7 +38,9 @@ export interface SessionPickerResult {
 interface SessionPickerOptions {
   cwd: string;
   currentSessionPath?: string;
-  load: () => Promise<SessionForest>;
+  loadCached?: () => SessionForest | undefined;
+  load: (publishPreview?: (forest: SessionForest) => void) => Promise<SessionForest>;
+  verifyRow?: (row: SessionRow) => Promise<boolean>;
   rename: (row: SessionRow, name: string) => Promise<void>;
   renameInput?: (row: SessionRow) => Promise<string | undefined>;
   deleteGroup: (rows: SessionRow[]) => Promise<string[]>;
@@ -46,7 +54,7 @@ interface SessionPickerOptions {
 interface VisibleRow {
   row: SessionRow;
   depth: number;
-  tree: boolean;
+  current: boolean;
 }
 
 /** A native-looking session picker with explicit collapsible parent/child rows. */
@@ -58,6 +66,7 @@ export class SigmaSessionPicker implements Component, Focusable {
   private readonly requestRender: () => void;
   private forest: SessionForest = { roots: [], rows: [] };
   private visible: VisibleRow[] = [];
+  private rowColumns = { current: false, pin: false, fold: false, status: false };
   private selectedIndex = 0;
   private pinned = new Set<string>();
   private collapsed = new Set<string>();
@@ -70,8 +79,11 @@ export class SigmaSessionPicker implements Component, Focusable {
   private namedOnly = false;
   private showPath = false;
   private loading = true;
+  private preview?: "cached" | "partial";
   private busy = false;
   private refreshing = false;
+  private disposed = false;
+  private nextDiskScan = 0;
   private mutationVersion = 0;
   private refreshTimer: NodeJS.Timeout | undefined;
   private _focused = false;
@@ -82,11 +94,16 @@ export class SigmaSessionPicker implements Component, Focusable {
     this.keybindings = keybindings;
     this.requestRender = tui.requestRender;
     this.pinned = new Set(options.pins?.ids);
-    this.input.onSubmit = () => this.selectCurrent();
+    this.input.onSubmit = () => void this.selectCurrent().catch(() => this.requestRender());
     this.input.onEscape = () => options.done({ kind: "cancel" });
-    this.refreshTimer = setInterval(() => void this.refresh(tui.requestRender), 5_000);
+    const cached = options.loadCached?.();
+    if (cached?.rows.length) {
+      this.preview = "cached";
+      this.replaceForest(cached);
+    }
+    this.refreshTimer = setInterval(() => void this.refresh(), TASK_REFRESH_MS);
     this.refreshTimer.unref();
-    void this.refresh(tui.requestRender);
+    void this.refresh();
   }
 
   private get pinEnabled(): boolean {
@@ -103,6 +120,7 @@ export class SigmaSessionPicker implements Component, Focusable {
   }
 
   dispose(): void {
+    this.disposed = true;
     if (this.refreshTimer) clearInterval(this.refreshTimer);
   }
 
@@ -128,7 +146,7 @@ export class SigmaSessionPicker implements Component, Focusable {
     } else if (this.keybindings.matches(data, "tui.select.down")) {
       this.move(1);
     } else if (this.keybindings.matches(data, "tui.select.confirm")) {
-      this.selectCurrent();
+      void this.selectCurrent().catch(() => this.requestRender());
     } else if (this.keybindings.matches(data, "tui.select.cancel")) {
       this.options.done({ kind: "cancel" });
     } else if (matchesKey(data, "left")) {
@@ -178,60 +196,99 @@ export class SigmaSessionPicker implements Component, Focusable {
     ];
 
     if (this.loading) lines.push(muted("Loading sessions…"));
-    else if (this.visible.length === 0) lines.push(muted("No matching sessions"));
+    else if (this.visible.length === 0) lines.push(muted(this.preview ? "No matches in preview" : "No matching sessions"));
     else {
       const maxVisible = Math.max(5, width > 100 ? 18 : 12);
       const start = Math.max(0, Math.min(this.selectedIndex - Math.floor(maxVisible / 2), this.visible.length - maxVisible));
       const end = Math.min(this.visible.length, start + maxVisible);
       for (let index = start; index < end; index += 1) {
         const item = this.visible[index];
-        lines.push(this.renderRow(item, index === this.selectedIndex, width));
+        lines.push(this.renderRow(item, index === this.selectedIndex));
       }
       if (start > 0 || end < this.visible.length) {
         lines.push(muted(`  (${this.selectedIndex + 1}/${this.visible.length})`));
       }
     }
 
-    lines.push("", muted("↑/↓ move · ←/→ fold · Space toggle · Enter resume/live · Tab/Ctrl+I scope · type to search"));
-    lines.push(this.pendingDeleteGroup
-      ? this.theme.fg("warning", `Delete ${this.pendingDeleteGroup.length} session${this.pendingDeleteGroup.length === 1 ? "" : "s"} group? Enter confirm · Esc cancel`)
-      : muted(`Ctrl+S sort · Ctrl+N named · Ctrl+P path · Ctrl+R rename · ${this.pinEnabled ? "Ctrl+T pin · " : ""}Ctrl+D delete group · Esc cancel`));
+    lines.push("", muted(`↑/↓ move · ←/→ fold · Space toggle · ${this.preview ? "" : "Enter resume/live · "}Tab/Ctrl+I scope · type to search`));
+    if (this.preview) {
+      lines.push(muted(this.preview === "partial"
+        ? "Partial index · More sessions loading; search is incomplete · Esc cancel"
+        : "Cached preview · Session actions available after refresh · Esc cancel"));
+    } else if (this.pendingDeleteGroup) {
+      lines.push(this.theme.fg("warning", `Delete ${this.pendingDeleteGroup.length} session${this.pendingDeleteGroup.length === 1 ? "" : "s"} group? Enter confirm · Esc cancel`));
+    } else {
+      lines.push(muted(`Ctrl+S sort · Ctrl+N named · Ctrl+P path · Ctrl+R rename · ${this.pinEnabled ? "Ctrl+T pin · " : ""}Ctrl+D delete group · Esc cancel`));
+    }
     lines.push(border("─".repeat(Math.max(1, width))));
     return lines.map((line) => truncateToWidth(line, width));
   }
 
-  private async refresh(requestRender: () => void): Promise<void> {
-    if (this.refreshing) return;
-    this.refreshing = true;
-    const mutationVersion = this.mutationVersion;
-    const selectedPath = this.current()?.resolvedPath;
+  private async refresh(): Promise<void> {
+    if (this.disposed || this.busy || this.pendingDeleteGroup) return;
+    let ownsScan = false;
     try {
-      const forest = await this.options.load();
-      if (mutationVersion !== this.mutationVersion) return;
-      this.forest = forest;
-      this.loading = false;
-      if (!this.collapseDefaultsInitialized) {
-        this.collapsed = new Set(this.forest.rows.filter((row) => row.children.length > 0).map((row) => row.resolvedPath));
-        this.collapseDefaultsInitialized = true;
+      // Apply task status to the last disk snapshot while the index is unchanged
+      // or a rescan is in flight. A local invalidation forces a rescan sooner.
+      if (!this.preview && !this.loading && (this.refreshing || Date.now() < this.nextDiskScan)) {
+        const updated = this.options.loadCached?.();
+        if (updated) {
+          this.replaceForest(updated);
+          this.requestRender();
+          return;
+        }
       }
-      for (const path of [...this.collapsed]) {
-        if (!this.forest.rows.some((row) => row.resolvedPath === path)) this.collapsed.delete(path);
-      }
-      for (const path of [...this.searchCollapsed]) {
-        if (!this.forest.rows.some((row) => row.resolvedPath === path)) this.searchCollapsed.delete(path);
-      }
-      this.rebuild();
-      if (selectedPath) {
-        const nextIndex = this.visible.findIndex((item) => item.row.resolvedPath === selectedPath);
-        if (nextIndex >= 0) this.selectedIndex = nextIndex;
-      }
-      requestRender();
+      if (this.refreshing) return;
+      this.refreshing = ownsScan = true;
+      const mutationVersion = this.mutationVersion;
+      const forest = await this.options.load(this.loading ? (partial) => {
+        if (this.disposed || mutationVersion !== this.mutationVersion || !partial.rows.length) return;
+        this.preview = "partial";
+        this.replaceForest(partial);
+        this.requestRender();
+      } : undefined);
+      if (this.disposed || mutationVersion !== this.mutationVersion) return;
+      this.replaceForest(forest);
+      this.preview = undefined;
+      this.nextDiskScan = Date.now() + SESSION_RESCAN_MS;
+      this.requestRender();
     } catch {
+      if (this.disposed) return;
       this.loading = false;
       this.rebuild();
-      requestRender();
+      this.requestRender();
     } finally {
-      this.refreshing = false;
+      if (ownsScan) this.refreshing = false;
+    }
+  }
+
+  private replaceForest(forest: SessionForest): void {
+    // Read selection at publication time; the user may have moved during I/O.
+    const selectedPath = this.current()?.resolvedPath;
+    const previewParents = this.preview && this.collapseDefaultsInitialized
+      ? new Set(this.forest.rows.filter((row) => row.children.length > 0).map((row) => row.resolvedPath))
+      : undefined;
+    this.forest = forest;
+    this.loading = false;
+    if (!this.collapseDefaultsInitialized) {
+      this.collapsed = new Set(forest.rows.filter((row) => row.children.length > 0).map((row) => row.resolvedPath));
+      this.collapseDefaultsInitialized = true;
+    } else if (previewParents) {
+      for (const row of forest.rows) {
+        if (row.children.length > 0 && !previewParents.has(row.resolvedPath)) this.collapsed.add(row.resolvedPath);
+      }
+    }
+    const paths = new Set(forest.rows.map((row) => row.resolvedPath));
+    for (const path of this.collapsed) {
+      if (!paths.has(path)) this.collapsed.delete(path);
+    }
+    for (const path of this.searchCollapsed) {
+      if (!paths.has(path)) this.searchCollapsed.delete(path);
+    }
+    this.rebuild();
+    if (selectedPath) {
+      const nextIndex = this.visible.findIndex((item) => item.row.resolvedPath === selectedPath);
+      if (nextIndex >= 0) this.selectedIndex = nextIndex;
     }
   }
 
@@ -266,20 +323,31 @@ export class SigmaSessionPicker implements Component, Focusable {
     rows = this.namedOnly ? rows.filter((row) => Boolean(row.name || row.managedTask)) : rows;
     const depths = tree ? depthByPath(this.forest) : undefined;
     const hoisted = this.pinned.size > 0 ? hoistPinnedRows(rows, depths, this.pinned) : rows;
-    this.visible = hoisted.map((row) => ({ row, depth: depths?.get(row.resolvedPath) ?? 0, tree }));
+    const currentPath = this.options.currentSessionPath ? resolve(this.options.currentSessionPath) : undefined;
+    this.visible = hoisted.map((row) => ({
+      row,
+      depth: depths?.get(row.resolvedPath) ?? 0,
+      current: currentPath !== undefined && resolve(row.path) === currentPath,
+    }));
+    // Base the columns on all matching rows, so scrolling does not shift titles.
+    this.rowColumns = {
+      current: this.visible.some((item) => item.current),
+      pin: this.pinEnabled && rows.some((row) => this.pinned.has(row.id)),
+      fold: tree && rows.some((row) => row.children.length > 0),
+      status: rows.some((row) => Boolean(row.managedTask)),
+    };
     this.selectedIndex = Math.max(0, Math.min(this.selectedIndex, this.visible.length - 1));
   }
 
-  private renderRow(item: VisibleRow, selected: boolean, width: number): string {
+  private renderRow(item: VisibleRow, selected: boolean): string {
     const row = item.row;
-    const collapsed = this.activeSearchQuery ? this.searchCollapsed : this.collapsed;
-    const prefix = item.tree
-      ? `${"  ".repeat(item.depth)}${row.children.length > 0 ? (collapsed.has(row.resolvedPath) ? "▸ " : "▾ ") : "  "}`
-      : "  ";
-    const icon = statusIcon(row.managedTask?.status);
-    const current = this.options.currentSessionPath && resolve(this.options.currentSessionPath) === resolve(row.path) ? "* " : "  ";
-    const pinMark = this.pinEnabled ? (this.pinned.has(row.id) ? "★ " : "  ") : "";
-    const primary = `${current}${pinMark}${prefix}${icon} ${collapseWhitespace(row.title)}`;
+    const current = markerColumn(this.rowColumns.current, item.current ? "*" : undefined);
+    const pin = markerColumn(this.rowColumns.pin, this.pinned.has(row.id) ? "★" : undefined);
+    const indent = "  ".repeat(item.depth);
+    const foldIcon = row.children.length > 0 ? (this.activeCollapseSet().has(row.resolvedPath) ? "▸" : "▾") : undefined;
+    const fold = markerColumn(this.rowColumns.fold, foldIcon);
+    const status = markerColumn(this.rowColumns.status, row.managedTask ? statusIcon(row.managedTask.status) : undefined);
+    const primary = `${current}${pin}${indent}${fold}${status}${collapseWhitespace(row.title)}`;
     const secondary = this.showPath ? row.path : `${row.cwd || basename(row.path)} · ${formatDate(row.modified)} · ${row.messageCount} msg`;
     const line = selected ? this.theme.fg("accent", `› ${primary}`) : `  ${primary}`;
     return `${line} ${this.theme.fg("muted", secondary)}`;
@@ -294,9 +362,17 @@ export class SigmaSessionPicker implements Component, Focusable {
     return this.visible[this.selectedIndex]?.row;
   }
 
-  private selectCurrent(): void {
+  private async selectCurrent(): Promise<void> {
+    // Preview paths and their descendants have not been revalidated yet.
+    if (this.preview || this.busy || this.disposed) return;
     const row = this.current();
     if (!row) return;
+    if (this.options.verifyRow) {
+      this.busy = true;
+      try {
+        if (!await this.options.verifyRow(row) || this.disposed) return;
+      } finally { this.busy = false; }
+    }
     if (row.managedTask && isLiveTask(row.managedTask.status)) {
       this.options.done({ kind: "live", taskId: row.managedTask.taskId });
       return;
@@ -334,12 +410,15 @@ export class SigmaSessionPicker implements Component, Focusable {
   }
 
   private async togglePin(): Promise<void> {
+    if (this.preview) return;
     const row = this.current();
     if (!row || !this.options.pins) return;
     const previous = new Set(this.pinned);
     const next = !this.pinned.has(row.id);
     this.busy = true;
     try {
+      if (this.options.verifyRow && !await this.options.verifyRow(row)) return;
+      if (this.disposed) return;
       if (next) this.pinned.add(row.id);
       else this.pinned.delete(row.id);
       this.rebuild();
@@ -357,12 +436,15 @@ export class SigmaSessionPicker implements Component, Focusable {
   }
 
   private async renameCurrent(): Promise<void> {
+    if (this.preview) return;
     const row = this.current();
     if (!row) return;
     this.busy = true;
     try {
       const next = await this.options.renameInput?.(row);
       if (next?.trim()) {
+        if (this.options.verifyRow && !await this.options.verifyRow(row)) return;
+        if (this.disposed) return;
         const name = next.trim();
         await this.options.rename(row, name);
         this.mutationVersion += 1;
@@ -377,6 +459,7 @@ export class SigmaSessionPicker implements Component, Focusable {
   }
 
   private async deleteCurrentGroup(): Promise<void> {
+    if (this.preview) return;
     const row = this.current();
     if (!row) return;
     if (this.options.currentSessionPath && resolve(this.options.currentSessionPath) === resolve(row.path)) return;
@@ -393,6 +476,9 @@ export class SigmaSessionPicker implements Component, Focusable {
       if (deletedPaths.length > 0) {
         this.mutationVersion += 1;
         this.removeDeletedRows(deletedPaths);
+      } else {
+        const updated = this.options.loadCached?.();
+        if (updated) this.replaceForest(updated);
       }
     } finally {
       this.busy = false;
@@ -438,9 +524,8 @@ export async function openSessionPicker(
   const sessionManager = ctx.sessionManager as typeof ctx.sessionManager & {
     usesDefaultSessionDir?: () => boolean;
   };
-  const sessionDir = sessionManager.usesDefaultSessionDir?.() === false
-    ? sessionManager.getSessionDir()
-    : undefined;
+  const currentSessionDir = sessionManager.getSessionDir();
+  const sessionDir = sessionManager.usesDefaultSessionDir?.() === false ? currentSessionDir : undefined;
   let pins: SessionPickerOptions["pins"];
   if (options.enablePins) {
     const loaded = loadSessionPins();
@@ -479,18 +564,44 @@ export async function openSessionPicker(
     return;
   }
 
+  const currentSessionPath = ctx.sessionManager.getSessionFile();
   const result = await ctx.ui.custom<SessionPickerResult>((tui, theme, keybindings, done) => {
     const picker = new SigmaSessionPicker({
       cwd: ctx.cwd,
-      currentSessionPath: ctx.sessionManager.getSessionFile(),
-      load: () => loadSessionForest(taskManager.list(), sessionDir),
+      currentSessionPath,
+      loadCached: () => getCachedSessionForest(taskManager.list(), sessionDir),
+      load: (publish) => loadSessionForest(taskManager.list(), sessionDir, publish
+        ? { directory: currentSessionDir, currentSessionPath, publish }
+        : undefined),
+      verifyRow: async (row) => {
+        if (await sessionFileMatches(row)) return true;
+        invalidateSessionIndex([row.path]);
+        ctx.ui.notify("This session moved or changed. Refresh the list before retrying.", "warning");
+        return false;
+      },
       rename: async (row, name) => {
         const manager = SessionManager.open(row.path);
         manager.appendSessionInfo(name);
         invalidateSessionIndex([row.path]);
       },
       renameInput: (row) => ctx.ui.input("Rename session", row.name ?? row.title),
-      deleteGroup: async (rows) => deleteSessionGroup(ctx, taskManager, rows),
+      deleteGroup: async (rows) => {
+        const target = rows[0];
+        if (!target) return [];
+        // The background index is deliberately less frequent. Never use it
+        // to enlarge (or silently retarget) a group the user confirmed.
+        const forest = await loadSessionForest(taskManager.list(), sessionDir);
+        const fresh = descendantsOf(forest, target.path);
+        const confirmed = new Map(rows.map((row) => [row.path, row]));
+        if (fresh.length !== rows.length || fresh.some((row) => {
+          const previous = confirmed.get(row.path);
+          return !previous || row.id !== previous.id || row.resolvedPath !== previous.resolvedPath;
+        })) {
+          ctx.ui.notify("The session group changed. Review it again before deleting.", "warning");
+          return [];
+        }
+        return deleteSessionGroup(ctx, taskManager, fresh);
+      },
       done,
       pins,
     }, theme, keybindings, tui);
@@ -661,7 +772,11 @@ function collapseWhitespace(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
-function statusIcon(status: string | undefined): string {
+function markerColumn(enabled: boolean, icon?: string): string {
+  return enabled ? `${icon ?? " "} ` : "";
+}
+
+function statusIcon(status: TaskRecord["status"]): string {
   switch (status) {
     case "running": return "●";
     case "queued": return "…";
