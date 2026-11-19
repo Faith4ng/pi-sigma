@@ -42,6 +42,9 @@
   旧名走 `removedFlag()`/`legacyWaitFor()` 惰性接受并在结果里说明，**不要 return failed**（拒绝烧一轮还诱发重试）。
 - **stalled 只报不杀**：抬标 + 通知父会话，绝不 abort、不改 status、不删 follow-up（人/父发起的 `subagent_interrupt` 是另一件事）。
   中断/取消通知不能触发模型回合；已中断孩子的 stalled 通知也不能自动续跑它。父会话 abort 后，所有后台推送只显示、不唤醒，直到新的用户回合。
+- **报告交付按父会话、task 和 resume 轮次去重**：`/reload` 与冷恢复在挂接推送前，从父会话已落地的 `sigma_result.details`
+  恢复 `taskId + reviveCount`；读取全部 entries，压缩或切换分支不重放，异属主卡片不算本会话凭据。`sendMessage()` 返回不代表落盘，
+  仅发出但未落地的报告冷恢复仍须补发；自动交付不清台账、不改 `reconciled`。手动读取只通过 manager 的当前轮次 reconciliation 抑制推送，不能吞掉将来的 resume。
 - **监督不得全目录读正文**：子 transcript 路径缓存、正文异步增量读取；定位只读有界 header、优先 ID 文件名，缓存命中不重复解析历史正文。
 - **工具在飞算活动，但有上界**：孩子侧把 `tool_execution_start/end` 计入同一个 `tokens.sigma_gen`（三段式 `epoch:count:tK`，只有 `tK` 动时归 tool 相），
   父侧 `TOOL_PHASE` 只当活动、不覆盖持久 phase；另一条腿是父侧转录兜底（末条 assistant 以未配对 `toolCall` 结尾，与 `lastSettledReport` 共用同一纯函数），

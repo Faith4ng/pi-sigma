@@ -136,6 +136,46 @@ test("after reload cancel still aborts the original controller, not an invented 
   await second.emit("session_shutdown", { reason: "reload" }, h.ctx);
 });
 
+for (const mode of ["includeReport", "collect"] as const) {
+  test(`${mode} consumes a terminal report before its pending push, including across reload`, async (t) => {
+    const h = fixture(t), extension = api(), gate = deferred<void>();
+    const awaitTerminal = h.manager.awaitTerminal.bind(h.manager);
+    h.manager.awaitTerminal = async (...args) => {
+      const result = await awaitTerminal(...args); await gate.promise; return result;
+    };
+    t.after(() => gate.resolve());
+    await h.entered.promise;
+    registerPiSigma(extension.pi); await extension.emit("session_start", {}, h.ctx);
+    h.finish.resolve(); await awaitTerminal(h.spawned.task.taskId, new AbortController().signal);
+    const params = mode === "collect" ? { collect: [h.spawned.task.taskId] }
+      : { taskId: h.spawned.task.taskId, includeReport: true };
+    await extension.tools.get("subagent_status").execute("tool", params, undefined, undefined, h.ctx);
+    assert.equal(h.manager.get(h.spawned.task.taskId)?.reconciled, true);
+    gate.resolve(); await nextTurn();
+    assert.equal(extension.messages.length, 0, "the pending callback sees the actual consumption state");
+    await extension.emit("session_shutdown", { reason: "reload" }, h.ctx);
+    const replacement = api(); registerPiSigma(replacement.pi);
+    await replacement.emit("session_start", {}, h.ctx); await nextTurn();
+    assert.equal(replacement.messages.length, 0);
+    await replacement.emit("session_shutdown", { reason: "reload" }, h.ctx);
+  });
+}
+
+test("includeReport while a child is running does not consume its future report", async (t) => {
+  const h = fixture(t), extension = api();
+  await h.entered.promise;
+  registerPiSigma(extension.pi); await extension.emit("session_start", {}, h.ctx);
+  const status = await extension.tools.get("subagent_status").execute("tool", {
+    taskId: h.spawned.task.taskId, includeReport: true,
+  }, undefined, undefined, h.ctx);
+  assert.equal(status.details.status, "running");
+  assert.equal(h.manager.get(h.spawned.task.taskId)?.reconciled, false);
+  h.finish.resolve(); await h.manager.awaitTerminal(h.spawned.task.taskId, new AbortController().signal); await nextTurn();
+  assert.equal(extension.messages.length, 1);
+  assert.match(extension.messages[0].message.content, /report after reload/);
+  await extension.emit("session_shutdown", { reason: "reload" }, h.ctx);
+});
+
 test("a cold extension restores persisted abort before attaching an unreconciled result", async (t) => {
   const root = tempDir("sigma-cold-parent-stop-"), parent = join(root, "parent.jsonl");
   const previous = new Map(["HERDR_ENV", "HERDR_SOCKET_PATH", "PI_SIGMA_TMP_ROOT"].map((key) => [key, process.env[key]]));

@@ -30,6 +30,7 @@ import {
 import { reportSuppressed } from "./timer-guard.ts";
 import { ParentPushPolicy, PARENT_STOP_CUSTOM_TYPE, parentStoppedFromSession } from "./parent-push-policy.ts";
 import { hostState } from "./host-runtime.ts";
+import { deliveredReportRounds, reportRoundKey } from "./result-delivery.ts";
 import {
   automaticReadRoots,
   canonicalExistingAncestor,
@@ -335,6 +336,8 @@ interface RuntimeEntry {
   manager: TaskManager;
   store: StateStore;
   blockedNotifier: BlockedWaitNotifier;
+  // Process-local accepted sends plus receipts restored from session history.
+  // Accepted sends alone are not durable acknowledgements across a restart.
   delivered: Set<string>;
 }
 
@@ -358,6 +361,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
 
   const runtimes = hostState(`runtimes:${import.meta.dirname}`, () => new Map<string, RuntimeEntry>());
   const attachedPushes = new Set<string>();
+  const restoredDeliveries = new WeakSet<RuntimeEntry>();
   /**
    * The session the *user* is currently in. Terminal results are only pushed
    * when it still matches the spawning session; `pi.sendMessage` targets the
@@ -413,7 +417,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
    * P2 item 3: the two suppression branches that strand a report on the Job
    * Board (a terminal push or a stalled observation whose parent session was
    * switched away from) each raise exactly one desktop notice per (kind,
-   * taskId). `pushSuppressed` — the parent consuming the report through
+   * taskId). Reconciliation — the parent consuming the report through
    * `subagent_status` — is the designed delivery path and stays silent.
    *
    * `Herdr` is a stateless CLI facade, so constructing it per attempt follows
@@ -555,6 +559,14 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
     if (existing) manager.rebind(options);
     const entry = existing ?? { key, manager, store, blockedNotifier, delivered: new Set<string>() } satisfies RuntimeEntry;
     runtimes.set(key, entry);
+    // Rehydrate before attaching any terminal callbacks. Do this once per
+    // runtime in each extension generation, not on every tool/board read.
+    if (!restoredDeliveries.has(entry)) {
+      try {
+        for (const round of deliveredReportRounds(ctx.sessionManager.getEntries(), key)) entry.delivered.add(round);
+        restoredDeliveries.add(entry);
+      } catch (error) { reportSuppressed("result delivery receipt recovery", error); }
+    }
     // Register after the extension finishes initialization (getRuntime is also
     // called from tools). Reattachment does not create any child or attempt.
     queueMicrotask(() => {
@@ -567,18 +579,6 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
   };
 
   /**
-   * Push a terminal report back into the parent session (DESIGN-v2 §0 decision 6).
-   * The parent does not have to poll, collect, or remember anything: herdr tells
-   * us the child settled, and this wakes the parent turn with the report.
-   */
-  /**
-   * Tasks whose report the parent already took by hand (`subagent_status` with
-   * includeReport/waitFor). The automatic push must not fire a second turn for
-   * a report that is already in context.
-   */
-  const pushSuppressed = new Set<string>();
-
-  /**
    * F1 (DESIGN-v2 §15): how many times one task's silence has already been
    * pushed into the parent session. A stall is a heuristic, so it gets a small
    * budget rather than a repeating turn; the marker itself stays on the record
@@ -587,15 +587,16 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
    */
   const stalledPushes = new Map<string, number>();
 
-  const suppressPush = (taskIds: readonly string[]): void => {
-    for (const taskId of taskIds) pushSuppressed.add(taskId);
-  };
-
+  /**
+   * Push a terminal report back into the parent session (DESIGN-v2 §0 decision 6).
+   * The parent does not have to poll, collect, or remember anything: herdr tells
+   * us the child settled, and this wakes the parent turn with the report.
+   */
   const pushTerminalResult = (runtime: RuntimeEntry, taskId: string): void => {
     const spawnedIn = runtime.key;
     const task = runtime.manager.get(taskId);
-    if (!task) return;
-    const roundKey = `${taskId}:${task.reviveCount ?? 0}`;
+    if (!task || task.reconciled === true) return;
+    const roundKey = reportRoundKey(taskId, task.reviveCount);
     const subscriptionKey = `${spawnedIn}:${roundKey}`;
     if (attachedPushes.has(subscriptionKey) || runtime.delivered.has(roundKey)) return;
     attachedPushes.add(subscriptionKey);
@@ -603,10 +604,11 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       .awaitTerminal(taskId, new AbortController().signal)
       .then(async (result) => {
         if (!result) return;
-        if (pushSuppressed.delete(taskId)) {
-          // Already consumed through subagent_status; stay silent.
-          return;
-        }
+        // A status/collect call may consume this round while we await it. Use
+        // the manager's persisted, per-round state, not a task-id-only latch
+        // that can swallow the next resume or disappear on /reload.
+        if (result.task.reconciled === true || runtime.delivered.has(roundKey)
+          || reportRoundKey(taskId, result.task.reviveCount) !== roundKey) return;
         if (activeSessionFile && resolve(activeSessionFile) !== spawnedIn) {
           // The session changed under us. Leave the report unreconciled on the
           // board; `subagent_status` still delivers it on demand. The user gets
@@ -664,6 +666,8 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
           },
           pushPolicy.deliveryOptions(spawnedIn, taskId, task.status === "cancelled" ? "cancelled" : task.status === "failed" ? "failed" : "result"),
         );
+        // Suppress another send in this process, including a warm /reload.
+        // After a cold start only a landed sigma_result can restore this key.
         if (delivered) runtime.delivered.add(roundKey);
       })
       .catch(() => {
@@ -964,13 +968,8 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
             details: { status: "failed", reason: message },
           };
         }
-        // Suppress exactly what this call handed over. Suppressing the
-        // still-running ids as well — which the old blocking path did up front —
-        // made `pushTerminalResult` read their later report as already consumed
-        // and drop it in silence, so a timed-out wait lost that report for good.
-        // A child settling between the harvest and this line can now be
-        // delivered twice; duplication is cheap, loss is not.
-        suppressPush(result.items.map((item) => item.taskId));
+        // harvest reconciles only reports actually returned by this snapshot;
+        // terminal push callbacks consult that same per-round state.
         const parts = ["# Pi Sigma reports", ""];
         if (params.collect === undefined) {
           parts.push("`waitFor` was renamed to `collect` and no longer blocks; this is an immediate snapshot.", "");
@@ -1014,10 +1013,6 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         };
       }
       try {
-        if (params.includeReport) {
-          const resolved = runtime.manager.resolveTask(params.taskId);
-          if (resolved) suppressPush([resolved.taskId]);
-        }
         const status = runtime.manager.status(params.taskId, params.includeReport === true);
         return {
           content: [{ type: "text", text: formatStatus(status) }],
