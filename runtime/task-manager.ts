@@ -934,7 +934,9 @@ export class TaskManager {
           detach();
           resolveResult(undefined);
         }, Math.max(1, timeoutSeconds) * 1_000);
-        timer.unref();
+        // This deadline settles an awaited operation, unlike the background
+        // activity/scratch timers. Keep it referenced until completion or abort
+        // clears it, even when the child itself has no local process handle.
       }
 
       abortHandler = () => {

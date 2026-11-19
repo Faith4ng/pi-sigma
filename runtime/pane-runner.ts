@@ -1329,7 +1329,9 @@ export async function runPaneChild(options: ChildRunOptions): Promise<ChildRunRe
     reason.name = "TimeoutError";
     controller.abort(reason);
   }, options.timeoutSeconds * 1000);
-  timer.unref?.();
+  // The awaited runner can be stuck before its polling loop (startup/delivery).
+  // Its wall-budget deadline must keep Node alive to abort that pending work;
+  // the finally below releases it on every settlement path.
   try { return await runPaneChildRun({ ...options, signal: controller.signal }); }
   finally { clearTimeout(timer); options.signal.removeEventListener("abort", cancel); }
 }
@@ -2201,8 +2203,11 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
       await Promise.race([
         poke.promise,
         new Promise((resolve) => {
+          // This timer is awaited work, not background housekeeping. Keep it
+          // referenced so a quiet event socket cannot let Node exit before the
+          // next supervision tick settles the child. The race's finally clears
+          // it immediately when a socket event wins instead.
           pollTimer = setTimeout(resolve, POLL_MS);
-          pollTimer.unref?.();
         }),
       ]);
     } finally {
