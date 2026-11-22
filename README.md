@@ -39,6 +39,7 @@ shell/node 入口；验证本身不经过 npm，也不触发它的 `pre*`/`post*
 | `subagent_status` | 看 Job Board、看单任务、`includeReport` 取报告、`collect` 一次收割所有已到手的报告 | 经此读走的报告**不再重复推送**（不灌两遍上下文）；`collect` **绝不等待**，还在跑的任务只列出、不阻塞、不取消 |
 | `subagent_message` | 给还在跑的孩子补一句指令或更正 | 区分已发送与 transcript 中已观察到；`ackedAt` 只证明记录可见，不证明模型已理解或处理 |
 | `subagent_interrupt` | 向 `working` 孩子当前回合只注入一次 ESC，可选立即 `redirect` | 打断工具/生成但任务仍是 `running`；`took:false` 先看 tab，不得盲重试 |
+| `sigma_build` | 派发已获授权的本地构建，或读取本会话构建的状态 | `start` 传绝对 `cwd`、`argv` 和 `timeoutSeconds`；`status` 传完整 `id`；不等待构建结束 |
 
 **为什么没有“同步等孩子”这个选项**：父回合是你唯一的对话通道，工具在飞时它一个字也发不出来；
 而过去解冻的唯一手段（ESC）会直接 `cancel` 孩子、丢掉它已经做完的活。所以“等”这个动作从模型手里收走了：
@@ -63,7 +64,7 @@ shell/node 入口；验证本身不经过 npm，也不触发它的 `pre*`/`post*
 
 | 命令 | 干什么 | 用法 |
 |---|---|---|
-| `/tasks` | Job Board：活跃/排队/未对账、follow-up、revive 次数、续跑推荐 | |
+| `/tasks` | Job Board：子代理与 `build` 同板展示，各自记账 | 选构建可查看结果、接回 Herdr tab 或取消 |
 | `/live` | 把 herdr 焦点切到孩子的真实 tab；tab 已回收则按 session 重开只读 `↺` tab；都不适用才回落只读 overlay | 多任务 chooser 稳定前置等待真人的 `⏸` 孩子，不隐藏其他任务；`↑/↓` 选、Enter/1-9 跳 tab、`t` 看 transcript、`r` 刷新、Esc 关 |
 | `/board` | 会话 board（本扩展的 session picker）：父子森林 + 搜索 + 折叠 + 改名 + 删组；`/resume` 也走它，但 pin 是 `/board` 专有 | 键位见下表 |
 | `/pi-sigma` | 角色 tab：三角色同屏，`↑/↓` 选角色，`Enter` 换模型，`t` 改思考，`s` 切范围 | 「默认配置」写入 `~/.pi/agent/pi-sigma.json` 的 `roles`（唯一持久源）；「当前会话」写入本父会话的 pi session entry；两者都不改 `runtime/agents/*.md`。非角色 tab 仍是通用设置 |
@@ -73,7 +74,17 @@ shell/node 入口；验证本身不经过 npm，也不触发它的 `pre*`/`post*
  token/费用读数）。所以会话 board 是注册出来的 `/board`，原先那个更弱的 `/session-info`（只有 id / 消息数 /
 路径，没有 tokens 与费用）已删除。
 
-#### `/board` 键位
+### 本地构建任务
+
+`sigma_build` 供持久的 Linux 父会话运行**已获授权的非交互式本地构建和编译**，不占子代理名额，不接管普通 `bash`、安装、提权或远端命令，也不是沙箱。它在当前 Herdr 工作区创建不抢焦点的 `build: …` tab；无法创建可查看的 tab 时不降级为隐藏运行。命令以明确的 `cwd`、`argv` 和 `timeoutSeconds` 派发，不接受内联 shell 命令。派发方只转交 `PATH`，不要在 argv 里传凭据（argv 会记入任务台账）。
+
+- **关 tab 不等于取消**：每次构建有独立的 `tmux` server 和会话。误关 tab 或退出 Pi 都不取消已开始的构建，也不延长时限；在同一个 Herdr server 中，从原 Pi 会话的 `/tasks` 可接回同一次运行。取消或到达时限时，runner 向受管进程组发出终止信号，必要时在 1 秒后强制停止，不自动重试。主机关机、tmux server 被停止或命令自行脱离进程组，不在保证范围内。
+- **先保存再关**：状态位于 `$XDG_STATE_HOME/pi-sigma/builds/<id>/`（默认 `~/.local/state/pi-sigma/builds/<id>/`）。`build.log` 实时保存输出，`result.json` 记录结果、时间和实际观察到的退出码或信号。结果不明、日志不完整、tab 正在被看、设置了 `keepTab: true` 或无法确认 tab 归属/焦点时不自动关。查询焦点与关闭不是原子操作。
+- **按原任务回传**：默认仅在原会话显示结果，不启动模型；只有原任务交代了依赖构建结果的后续步骤才设置 `continueAfter: true`。中止、切走、重新加载或收到新用户任务后，旧结果仍可在 `/tasks` 查看，但不会自动续办。不自动读取整份日志或清理历史日志。
+
+`tmux` 默认从 `PATH` 查找。也可在 `pi-sigma.json` 配置 `builds.tmuxPath` 为可执行的绝对路径；无效时明确报错，不擅自安装或降级。修改源码后在没有活跃工作时用 `/reload` 或启动新 Pi。
+
+### `/board` 键位
 
 | 键 | 行为 | 出处 / 备注 |
 |---|---|---|
@@ -360,7 +371,10 @@ assistant `stopReason:"aborted"`；tool 写 `toolResult.details.status:"aborted"
     "doneGraceMs": 30000         // done 无报告的宽限窗，0 = 立即判定
   },
   "panes": {
-    "finishedPaneTtlMs": 300000  // 完成 tab 保留时长，0 = 报告落地即关
+    "finishedPaneTtlMs": 300000  // 完成的子代理 tab 保留时长，0 = 报告落地即关
+  },
+  "builds": {
+    "tmuxPath": ""              // 非空须为绝对可执行路径；空字符串从 PATH 查找
   },
   "notifications": {
     "stalledPush": true,         // 卡住时唤醒父会话（只报不杀）
@@ -494,6 +508,7 @@ DuckDuckGo → Exa → Tavily。Exa 与 DuckDuckGo 恒可用；Tavily 仅在非�
 bash scripts/test.sh              # 角色漂移检查 + typecheck + 单测
 node scripts/verify-test-temp-clean.ts # 运行完整验证链路并检查新增临时目录／共享 claim 泄漏
 bash scripts/check-install.sh     # 安装态校验（packages 登记 + 入口存在 + 无旧残留）
+node scripts/probe-builds.ts /absolute/path/to/tmux # 真实 Herdr + 独立测试 Pi，只执行无模型的短命令
 ```
 
 调真模型、真开 pane（会花用量，逐条按需跑）：

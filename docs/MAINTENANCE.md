@@ -87,6 +87,13 @@
    （实测 26 次派发里 12 次选 wait，且专挑没传 `timeoutSeconds` 的开放式任务）。这类旋钮不能靠文案劝，只能删；
    删完还要查**同一堵墙上的第二扇门**（当时是 `waitFor`，而它还在 promptGuidelines 里被主动推荐），否则只是把门搬到隔壁。
 
+### 1.4. 构建任务边界
+
+- 构建台账（`runtime/builds/`）独立于 `TaskManager` 的子代理名额、报告、续跑和重试。`/tasks` 合并展示，各自按原 Pi 会话归属；重新打开会话只恢复查看，不重新提交命令。
+- Herdr 只展示运行。每次构建由专属 tmux server 内的 runner 执行，Pi 退出只撤掉观察者。取消、时限和落盘均由 runner 处理；Herdr 投递应答、tmux 或终端退出、单条输出都不是命令成功的凭据。
+- 只有在日志与结构化结果已保存、原 Herdr server／创建回执／实际 tmux client 均可核对、tab 明确未聚焦且用户未要求保留时才自动关。不按标签名扫描回收 build tab。没有日志或结果证据时保留现场。
+- 单测用 `test/builds.test.ts`，真实交接用 `scripts/probe-builds.ts`（独立 Pi、专属临时台账和 tmux，不调用模型）。不把构建工具注册到孩子里，也不借它拦截或放宽普通命令授权。
+
 <a id="risks"></a>
 
 ## 2. 已知风险与取舍

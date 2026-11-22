@@ -133,6 +133,7 @@ export interface PiSigmaSettings {
   limits: LimitSettings;
   supervision: SupervisionSettings;
   panes: PaneSettings;
+  builds: { tmuxPath: string };
   notifications: NotificationSettings;
   librarian: LibrarianSettings;
   display: DisplaySettings;
@@ -164,6 +165,7 @@ export const DEFAULT_SETTINGS: PiSigmaSettings = {
   panes: {
     finishedPaneTtlMs: 5 * 60_000,
   },
+  builds: { tmuxPath: "" },
   notifications: {
     stalledPush: true,
     stalledPushLimit: 2,
@@ -463,6 +465,7 @@ export function clampSettings(
     panes: {
       finishedPaneTtlMs: numberAt(merged.panes.finishedPaneTtlMs, 5 * 60_000, 0, 24 * 60 * 60 * 1000),
     },
+    builds: { tmuxPath: stringAt(merged.builds?.tmuxPath, "").trim() },
     notifications: {
       stalledPush: booleanAt(merged.notifications.stalledPush, true),
       stalledPushLimit: numberAt(merged.notifications.stalledPushLimit, 2, 0, 100),

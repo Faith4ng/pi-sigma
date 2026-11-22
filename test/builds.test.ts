@@ -1,0 +1,124 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { EventEmitter, once } from "node:events";
+import { join } from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { registerBuildTasks } from "../runtime/builds/extension.ts";
+import { claimBuildStart, createBuildDir, listBuilds, ownedJob, readBuildStatus, writeBuildJson, type BuildJob, type BuildOwner, type BuildResult } from "../runtime/builds/store.ts";
+import { canAutoCloseBuildView, findExecutable, requestBuildCancel } from "../runtime/builds/terminal.ts";
+import { isolateAgentDir } from "./isolate-agent-dir.ts";
+import { tempDir, test } from "./temp-dir.ts";
+
+isolateAgentDir();
+
+const success: BuildResult = { outcome: "succeeded", startedAt: 10, finishedAt: 20, exitCode: 0, signal: null, logSaved: true };
+
+function jobFixture(root: string, owner: BuildOwner, title = "test build") {
+  const id = randomUUID();
+  const dir = createBuildDir(root, id);
+  const job: BuildJob = {
+    version: 1, id, owner, cwd: root, argv: ["true"], title, createdAt: Date.now(), deadlineAt: Date.now() + 20_000,
+    tmux: "/example/tmux", herdr: { binary: "/example/herdr", socket: "/example/herdr.sock", identity: "fixture" },
+  };
+  writeBuildJson(dir, "job.json", job);
+  return { dir, job };
+}
+
+test("build state belongs to its originating Pi session, starts only once, and uses the recorded result", () => {
+  const root = tempDir("psb-");
+  const owner = { sessionId: "origin", sessionFile: join(root, "origin.jsonl") };
+  const other = { ...owner, sessionId: "fork" };
+  const { dir, job } = jobFixture(root, owner);
+  assert.equal(readBuildStatus(dir, job).state, "submitted");
+  assert.throws(() => ownedJob(root, job.id, other), /does not belong/);
+  assert.throws(() => ownedJob(root, "../origin", owner), /full Pi Sigma build ID/);
+  assert.deepEqual(listBuilds(root, other), []);
+  claimBuildStart(dir);
+  assert.throws(() => claimBuildStart(dir), { code: "EEXIST" });
+  assert.equal(readBuildStatus(dir, job).state, "running");
+  assert(requestBuildCancel(root, job.id, owner));
+  assert.equal(readBuildStatus(dir, job).state, "cancelling");
+  writeBuildJson(dir, "result.json", { ...success, outcome: "failed", exitCode: 17 });
+  assert.equal(listBuilds(root, owner)[0]?.result?.exitCode, 17);
+  assert(!requestBuildCancel(root, job.id, owner));
+});
+
+test("auto-close requires recorded output, an actual outcome, and definitely unfocused tab", () => {
+  const view = { tabId: "w1:t2", paneId: "w1:p2", workspaceId: "w1", label: "fixture" };
+  assert(canAutoCloseBuildView(false, view, success, 10));
+  assert(canAutoCloseBuildView(false, view, { ...success, outcome: "failed", exitCode: 17 }, 10));
+  assert(!canAutoCloseBuildView(true, view, success, 10));
+  assert(!canAutoCloseBuildView(undefined, view, success, 10));
+  assert(!canAutoCloseBuildView(false, view, { ...success, logSaved: false }, 10));
+  assert(!canAutoCloseBuildView(false, view, { ...success, outcome: "unknown" }, 10));
+  assert(!canAutoCloseBuildView(false, { ...view, openingUntil: 11 }, success, 10));
+  assert(canAutoCloseBuildView(false, { ...view, openingUntil: 11 }, success, 12));
+});
+
+test("a bad configured tmux path is an error, never a silent PATH fallback", () => {
+  assert.throws(() => findExecutable("tmux", "tmux"), /executable absolute path/);
+  assert.throws(() => findExecutable("tmux", "/nonexistent/sigma-tmux"), /executable absolute path/);
+  assert.match(findExecutable("tmux", process.execPath), /^\//);
+});
+
+test("result notices do not wake a model unless the originating user task asked to continue", async (t) => {
+  const root = tempDir("psb-");
+  const owner = { sessionId: "origin", sessionFile: join(root, "origin.jsonl") };
+  const events = new EventEmitter();
+  const hook = new Map<string, (...args: any[]) => void>();
+  const pushes: unknown[] = [];
+  let execute: (...args: any[]) => Promise<{ isError?: boolean }>;
+  let last: ReturnType<typeof jobFixture>;
+  let idle = true;
+  const ctx = {
+    hasUI: true, sessionManager: { getSessionFile: () => owner.sessionFile, getSessionId: () => owner.sessionId },
+    isIdle: () => idle, hasPendingMessages: () => false, ui: { notify: (text: string) => events.emit("notice", text) },
+  } as unknown as ExtensionContext;
+  registerBuildTasks({
+    on: (name: string, fn: (...args: any[]) => void) => hook.set(name, fn),
+    registerTool: (tool: { execute: typeof execute }) => { execute = tool.execute; },
+    sendMessage: (message: unknown, options: unknown) => { pushes.push({ message, options }); },
+  } as unknown as ExtensionAPI, {
+    root: () => root,
+    launch: async (_root, launchOwner) => (last = jobFixture(root, launchOwner)),
+  });
+  t.after(() => hook.get("session_shutdown")?.());
+  hook.get("session_start")!({}, ctx);
+  const newUserTask = () => hook.get("before_agent_start")!({ messageType: "user" }, ctx);
+  const settle = () => hook.get("agent_settled")!({ aborted: false }, ctx);
+
+  async function launchedResult(continueAfter: boolean) {
+    assert(!(await execute("fixture", { action: "start", cwd: root, argv: ["true"], timeoutSeconds: 20, continueAfter }, undefined, undefined, ctx)).isError);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2_000);
+    try {
+      const notice = once(events, "notice", { signal: controller.signal });
+      writeBuildJson(last.dir, "result.json", success);
+      assert.match((await notice)[0], /Exit: 0/);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  newUserTask();
+  await launchedResult(false);
+  settle();
+  assert.equal(pushes.length, 0, "a run-only request displays a notice but makes no new turn");
+
+  newUserTask();
+  idle = false;
+  await launchedResult(true);
+  assert.equal(pushes.length, 0, "does not interrupt an active turn");
+  idle = true;
+  settle();
+  settle();
+  assert.equal(pushes.length, 1, "resumes the original eligible task once");
+
+  newUserTask();
+  idle = false;
+  await launchedResult(true);
+  hook.get("input")!({ source: "interactive" }, ctx);
+  idle = true;
+  settle();
+  assert.equal(pushes.length, 1, "new input invalidates the old continuation");
+});

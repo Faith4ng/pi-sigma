@@ -30,6 +30,7 @@ import {
 import { reportSuppressed } from "./timer-guard.ts";
 import { ParentPushPolicy, PARENT_STOP_CUSTOM_TYPE, parentStoppedFromSession } from "./parent-push-policy.ts";
 import { hostState } from "./host-runtime.ts";
+import { registerBuildTasks } from "./builds/extension.ts";
 import { deliveredReportRounds, reportRoundKey } from "./result-delivery.ts";
 import {
   automaticReadRoots,
@@ -103,7 +104,7 @@ class DynamicSigmaCard {
     this.build = build;
   }
 
-  render(width: number): string[] {
+  render(width: number) {
     return this.build().render(width);
   }
 
@@ -346,6 +347,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
   // Child roles are loaded with --no-extensions and receive only their narrow
   // role extension. This guard also protects accidental direct loading.
   if (process.env.PI_SIGMA_CHILD === "1") return;
+  const buildTasks = registerBuildTasks(pi);
 
   // Queue cleanup at extension registration rather than waiting for a future
   // child dispatch. The request is deferred, unref'ed and failure-contained.
@@ -1150,10 +1152,10 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("tasks", {
-    description: "List Pi Sigma tasks for the current parent session",
+    description: "List Pi Sigma child and build tasks for the current parent session",
     handler: async (_args, ctx) => {
       const runtime = getRuntime(ctx);
-      await showTasks(ctx, runtime?.manager);
+      await showTasks(ctx, runtime?.manager, buildTasks);
     },
   });
 
@@ -1288,17 +1290,17 @@ async function authorizeChildPaths(
   return resolveAuthorizedReadRoots(ctx.cwd, workspaceRoot, requestedPaths);
 }
 
-async function showTasks(ctx: ExtensionCommandContext, manager: TaskManager | undefined): Promise<void> {
+async function showTasks(
+  ctx: ExtensionCommandContext,
+  manager: TaskManager | undefined,
+  builds: ReturnType<typeof registerBuildTasks>,
+): Promise<void> {
   if (!manager) {
     ctx.ui.notify("No persisted Pi Sigma parent session", "warning");
     return;
   }
-  const tasks = manager.list();
-  if (tasks.length === 0) {
-    ctx.ui.notify("No Pi Sigma tasks for this session", "info");
-    return;
-  }
-  const selected = await ctx.ui.select("Pi Sigma Tasks", tasks.map((task) => {
+  const rows = new Map<string, () => void | Promise<void>>();
+  for (const task of manager.list()) {
     const followUps = task.followUps?.length ?? 0;
     const indicators = [
       isUnreconciled(task) ? "UNRECONCILED" : "",
@@ -1309,11 +1311,22 @@ async function showTasks(ctx: ExtensionCommandContext, manager: TaskManager | un
       followUps ? `FOLLOW-UPS ${followUps}` : "",
       manager.reusable(task.taskId) ? "RESUME RECOMMENDED" : "",
     ].filter(Boolean).join(" · ");
-    return `${task.status}${indicators ? ` · ${indicators}` : ""} · ${task.role} · ${task.taskTitle} · ${task.taskId.slice(0, 8)}`;
-  }));
-  if (!selected) return;
-  const task = tasks.find((candidate) => selected.endsWith(candidate.taskId.slice(0, 8)));
-  if (task) ctx.ui.notify(formatTask(task, manager.reusable(task.taskId)), "info");
+    const label = `${task.status}${indicators ? ` · ${indicators}` : ""} · ${task.role} · ${task.taskTitle} · ${task.taskId.slice(0, 8)}`;
+    rows.set(label, () => ctx.ui.notify(formatTask(task, manager.reusable(task.taskId)), "info"));
+  }
+  try {
+    for (const build of builds.list(ctx)) {
+      rows.set(`${build.state} · build · ${build.title} · ${build.id.slice(0, 8)}`, () => builds.select(ctx, build.id));
+    }
+  } catch (error) {
+    ctx.ui.notify(`Could not load build tasks: ${String(error instanceof Error ? error.message : error)}`, "warning");
+  }
+  if (!rows.size) {
+    ctx.ui.notify("No Pi Sigma tasks for this session", "info");
+    return;
+  }
+  const selected = await ctx.ui.select("Pi Sigma Tasks", [...rows.keys()]);
+  if (selected) await rows.get(selected)?.();
 }
 
 function formatTask(task: TaskRecord, reusable = false): string {
