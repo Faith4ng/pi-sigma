@@ -40,6 +40,7 @@ shell/node 入口；验证本身不经过 npm，也不触发它的 `pre*`/`post*
 | `subagent_message` | 给还在跑的孩子补一句指令或更正 | 区分已发送与 transcript 中已观察到；`ackedAt` 只证明记录可见，不证明模型已理解或处理 |
 | `subagent_interrupt` | 向 `working` 孩子当前回合只注入一次 ESC，可选立即 `redirect` | 打断工具/生成但任务仍是 `running`；`took:false` 先看 tab，不得盲重试 |
 | `sigma_build` | 派发已获授权的本地构建，或读取本会话构建的状态 | `start` 传绝对 `cwd`、`argv` 和 `timeoutSeconds`；`status` 传完整 `id`；不等待构建结束 |
+| `sigma_job` | 用同一 runner 派发其他已获授权的长时本地任务（下载、解压、校验、上传步骤），或读取状态 | 参数同 `sigma_build`；状态落在 `pi-sigma/jobs/<id>/`，取消时留 30 秒写完中断报告 |
 
 **为什么没有“同步等孩子”这个选项**：父回合是你唯一的对话通道，工具在飞时它一个字也发不出来；
 而过去解冻的唯一手段（ESC）会直接 `cancel` 孩子、丢掉它已经做完的活。所以“等”这个动作从模型手里收走了：
@@ -74,15 +75,16 @@ shell/node 入口；验证本身不经过 npm，也不触发它的 `pre*`/`post*
  token/费用读数）。所以会话 board 是注册出来的 `/board`，原先那个更弱的 `/session-info`（只有 id / 消息数 /
 路径，没有 tokens 与费用）已删除。
 
-### 本地构建任务
+### 本地构建与长任务
 
-`sigma_build` 供持久的 Linux 父会话运行**已获授权的非交互式本地构建和编译**，不占子代理名额，不接管普通 `bash`、安装、提权或远端命令，也不是沙箱。它在当前 Herdr 工作区创建不抢焦点的 `build: …` tab；无法创建可查看的 tab 时不降级为隐藏运行。命令以明确的 `cwd`、`argv` 和 `timeoutSeconds` 派发，不接受内联 shell 命令。派发方只转交 `PATH`，不要在 argv 里传凭据（argv 会记入任务台账）。
+`sigma_build` 供持久的 Linux 父会话运行**已获授权的非交互式本地构建和编译**，`sigma_job` 用同一套 runner 承载**其他已获授权的长时本地任务**（下载、解压、校验、上传步骤等）。两者都不占子代理名额，不接管普通 `bash`、安装、提权或远端命令，也不是沙箱。它在当前 Herdr 工作区创建不抢焦点的 `build: …` / `job: …` tab；无法创建可查看的 tab 时不降级为隐藏运行。命令以明确的 `cwd`、`argv` 和 `timeoutSeconds` 派发，不接受内联 shell 命令，也不接受 `sudo`/`ssh` 等提权或远端程序。不要在 argv 里传凭据（argv 会记入任务台账）。
 
-- **关 tab 不等于取消**：每次构建有独立的 `tmux` server 和会话。误关 tab 或退出 Pi 都不取消已开始的构建，也不延长时限；在同一个 Herdr server 中，从原 Pi 会话的 `/tasks` 可接回同一次运行。取消或到达时限时，runner 向受管进程组发出终止信号，必要时在 1 秒后强制停止，不自动重试。主机关机、tmux server 被停止或命令自行脱离进程组，不在保证范围内。
-- **先保存再关**：状态位于 `$XDG_STATE_HOME/pi-sigma/builds/<id>/`（默认 `~/.local/state/pi-sigma/builds/<id>/`）。`build.log` 实时保存输出，`result.json` 记录结果、时间和实际观察到的退出码或信号。结果不明、日志不完整、tab 正在被看、设置了 `keepTab: true` 或无法确认 tab 归属/焦点时不自动关。查询焦点与关闭不是原子操作。
-- **按原任务回传**：默认仅在原会话显示结果，不启动模型；只有原任务交代了依赖构建结果的后续步骤才设置 `continueAfter: true`。中止、切走、重新加载或收到新用户任务后，旧结果仍可在 `/tasks` 查看，但不会自动续办。不自动读取整份日志或清理历史日志。
+- **关 tab 不等于取消**：每次任务有独立的 `tmux` server 和会话。误关 tab 或退出 Pi 都不取消已开始的任务，也不延长时限；在同一个 Herdr server 中，从原 Pi 会话的 `/tasks` 可接回同一次运行。取消或到达时限时，runner 向受管进程组发出终止信号，必要时强制停止，不自动重试。构建的强停宽限为 1 秒，`sigma_job` 为 30 秒，便于下载/解压进程写完中断报告。主机关机、tmux server 被停止或命令自行脱离进程组，不在保证范围内。
+- **先保存再关**：构建状态位于 `$XDG_STATE_HOME/pi-sigma/builds/<id>/`，长任务位于 `…/pi-sigma/jobs/<id>/`（默认在 `~/.local/state/` 下）。`build.log` 实时保存输出，`result.json` 记录结果、时间和实际观察到的退出码或信号。结果不明、日志不完整、tab 正在被看、设置了 `keepTab: true` 或无法确认 tab 归属/焦点时不自动关。查询焦点与关闭不是原子操作。
+- **按原任务回传**：`sigma_job` 和 `sigma_build` 默认仅在原会话显示结果，不启动模型；只有原任务交代了依赖结果的后续步骤才设置 `continueAfter: true`。中止、切走、重新加载或收到新用户任务后，旧结果仍可在 `/tasks` 查看，但不会自动续办。不自动读取整份日志或清理历史日志。
+- **环境与文件**：runner 继承调用方环境（仅删除 `HERDR_*` / `PI_SIGMA_*`）并把 `PATH` 固定为派发时的值，因此任务脚本需要的变量应在脚本内显式设置。任务产物及其日志默认不删除。
 
-`tmux` 默认从 `PATH` 查找。也可在 `pi-sigma.json` 配置 `builds.tmuxPath` 为可执行的绝对路径；无效时明确报错，不擅自安装或降级。修改源码后在没有活跃工作时用 `/reload` 或启动新 Pi。
+`tmux` 默认从 `PATH` 查找。也可在 `pi-sigma.json` 配置 `builds.tmuxPath` 为可执行的绝对路径（构建与长任务共用）；无效时明确报错，不擅自安装或降级。修改源码后在没有活跃工作时用 `/reload` 或启动新 Pi；新建的 `sigma_job` 工具同样要重新加载后才可用。
 
 ### `/board` 键位
 

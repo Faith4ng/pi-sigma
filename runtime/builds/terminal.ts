@@ -7,14 +7,14 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { detectContext, Herdr, herdrCliAsync, isHerdrNotFoundError, statusAsync, type TabInfo } from "../herdr.ts";
 import {
-  createBuildDir, ownedJob, readBuildJson, readBuildStatus, tmuxSocket, writeBuildJson,
-  type BuildJob, type BuildOwner, type BuildResult, type BuildView,
+  createBuildDir, jobKind, ownedJob, readBuildJson, readBuildStatus, sessionName, tmuxSocket, writeBuildJson,
+  type BuildJob, type BuildOwner, type BuildResult, type BuildView, type JobKind,
 } from "./store.ts";
 
 const exec = promisify(execFile);
 const RUNNER = fileURLToPath(new URL("./runner.ts", import.meta.url));
-const SESSION = "build";
 const CLI_LIMIT_MS = 5_000;
+const DEFAULT_STOP_GRACE_MS = 1_000;
 
 export interface BuildInput {
   cwd: string;
@@ -22,6 +22,8 @@ export interface BuildInput {
   label?: string;
   keepTab?: boolean;
   timeoutSeconds: number;
+  kind?: JobKind;
+  stopGraceMs?: number;
 }
 
 function executable(path: string): boolean {
@@ -49,10 +51,12 @@ export function findExecutable(name: string, configured = ""): string {
 }
 
 function normalizeInput(input: BuildInput): BuildInput {
-  if (typeof input.cwd !== "string" || !isAbsolute(input.cwd)) throw new Error("A concrete absolute build cwd is required");
+  const kind = input.kind === "job" ? "job" : "build";
+  const noun = kind === "job" ? "task" : "build";
+  if (typeof input.cwd !== "string" || !isAbsolute(input.cwd)) throw new Error(`A concrete absolute ${noun} cwd is required`);
   const cwd = realpathSync(input.cwd);
   if (!statSync(cwd).isDirectory() || [parse(cwd).root, realpathSync(homedir()), realpathSync(tmpdir())].includes(cwd)) {
-    throw new Error("The build cwd must be a project directory, not a filesystem, home or temporary root");
+    throw new Error(`The ${noun} cwd must be a project directory, not a filesystem, home or temporary root`);
   }
   if (!Array.isArray(input.argv) || !input.argv.length || input.argv.length > 64
     || input.argv.some((arg) => typeof arg !== "string" || arg.includes("\0") || arg.length > 8192) || !input.argv[0].trim()) {
@@ -60,18 +64,22 @@ function normalizeInput(input: BuildInput): BuildInput {
   }
   const program = basename(input.argv[0]);
   if (["sudo", "su", "doas", "pkexec", "ssh", "scp", "sftp"].includes(program)) {
-    throw new Error("Pi Sigma Build does not run remote commands or handle privilege escalation");
+    throw new Error(`Pi Sigma ${noun} does not run remote commands or handle privilege escalation`);
   }
   if (["sh", "bash", "zsh", "dash", "fish", "ksh"].includes(program)
     && input.argv.slice(1).some((arg) => /^-[a-zA-Z]*c[a-zA-Z]*$|^--command(?:=|$)/.test(arg))) {
-    throw new Error("Use an approved build argv or an existing build script, not an inline shell command");
+    throw new Error(`Use an approved ${noun} argv or an existing ${noun} script, not an inline shell command`);
   }
   if (!Number.isInteger(input.timeoutSeconds) || input.timeoutSeconds < 1 || input.timeoutSeconds > 86_400) {
     throw new Error("An explicit timeoutSeconds between 1 and 86400 is required");
   }
+  const stopGraceMs = input.stopGraceMs ?? (kind === "job" ? 30_000 : DEFAULT_STOP_GRACE_MS);
+  if (!Number.isInteger(stopGraceMs) || stopGraceMs < 0 || stopGraceMs > 300_000) {
+    throw new Error("stopGraceMs must be an integer between 0 and 300000");
+  }
   const label = (typeof input.label === "string" && input.label || `${basename(cwd)} · ${program}`)
     .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim().slice(0, 70);
-  return { ...input, cwd, label: label || "build" };
+  return { ...input, cwd, kind, stopGraceMs, label: label || noun };
 }
 
 function socketIdentity(path: string): string {
@@ -105,9 +113,10 @@ export async function tmuxCommand(job: BuildJob, dir: string, ...args: string[])
 }
 
 function attachCommand(job: BuildJob, dir: string, start: boolean): string {
+  const session = sessionName(job);
   const args = start
-    ? ["new-session", "-s", SESSION, process.execPath, RUNNER, dir]
-    : ["attach-session", "-t", `=${SESSION}`];
+    ? ["new-session", "-s", session, process.execPath, RUNNER, dir]
+    : ["attach-session", "-t", `=${session}`];
   // Only Sigma's runner is typed into a shell. The requested build argv stays
   // in the private manifest and is spawned without a shell by the runner.
   return ["env", "-u", "TMUX", "-u", "TMUX_PANE", job.tmux, ...tmuxArgs(dir, ...args)]
@@ -118,7 +127,7 @@ async function createView(herdr: Herdr, dir: string, job: BuildJob, opening = fa
   checkHerdr(job);
   const workspaceId = herdr.context.workspaceId;
   if (!workspaceId) throw new Error("The calling Herdr pane has no workspace ID");
-  const label = `build: ${job.title} · ${job.id.slice(0, 12)}`;
+  const label = `${jobKind(job)}: ${job.title} · ${job.id.slice(0, 12)}`;
   const { tab, pane } = await herdr.createChildTabAsync({ workspaceId, cwd: job.cwd, label });
   const view = { tabId: tab.tab_id, paneId: pane.pane_id, label, workspaceId, openingUntil: opening ? Date.now() + 20_000 : undefined };
   writeBuildJson(dir, "view.json", view);
@@ -159,6 +168,8 @@ export async function launchBuild(
   const job: BuildJob = {
     version: 1, id: randomUUID(), owner, cwd: spec.cwd, title: spec.label!, argv: spec.argv, path: process.env.PATH,
     keepTab: spec.keepTab === true,
+    kind: spec.kind,
+    stopGraceMs: spec.stopGraceMs,
     createdAt: now, deadlineAt: now + spec.timeoutSeconds * 1_000, tmux,
     herdr: { binary: findExecutable("herdr", process.env.HERDR_BIN_PATH), socket: context.socketPath, identity },
   };
@@ -267,7 +278,7 @@ export async function openBuildView(root: string, id: string, owner: BuildOwner,
     throw new Error(`There is no live build tab to reopen (${status.state}). Log: ${status.logPath}`);
   }
   checkHerdr(job);
-  await tmuxCommand(job, dir, "has-session", "-t", `=${SESSION}`);
+  await tmuxCommand(job, dir, "has-session", "-t", `=${sessionName(job)}`);
   const next = await createView(herdr, dir, job, focus);
   try {
     await waitForView(herdr, next, AbortSignal.timeout(10_000));

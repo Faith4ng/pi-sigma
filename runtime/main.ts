@@ -348,6 +348,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
   // role extension. This guard also protects accidental direct loading.
   if (process.env.PI_SIGMA_CHILD === "1") return;
   const buildTasks = registerBuildTasks(pi);
+  const jobTasks = registerBuildTasks(pi, undefined, "job");
 
   // Queue cleanup at extension registration rather than waiting for a future
   // child dispatch. The request is deferred, unref'ed and failure-contained.
@@ -1152,10 +1153,13 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("tasks", {
-    description: "List Pi Sigma child and build tasks for the current parent session",
+    description: "List Pi Sigma child tasks, builds, and long local jobs for the current parent session",
     handler: async (_args, ctx) => {
       const runtime = getRuntime(ctx);
-      await showTasks(ctx, runtime?.manager, buildTasks);
+      await showTasks(ctx, runtime?.manager, [
+        { kind: "build" as const, board: buildTasks },
+        { kind: "job" as const, board: jobTasks },
+      ]);
     },
   });
 
@@ -1293,7 +1297,7 @@ async function authorizeChildPaths(
 async function showTasks(
   ctx: ExtensionCommandContext,
   manager: TaskManager | undefined,
-  builds: ReturnType<typeof registerBuildTasks>,
+  localTasks: Array<{ kind: "build" | "job"; board: ReturnType<typeof registerBuildTasks> }>,
 ): Promise<void> {
   if (!manager) {
     ctx.ui.notify("No persisted Pi Sigma parent session", "warning");
@@ -1315,11 +1319,13 @@ async function showTasks(
     rows.set(label, () => ctx.ui.notify(formatTask(task, manager.reusable(task.taskId)), "info"));
   }
   try {
-    for (const build of builds.list(ctx)) {
-      rows.set(`${build.state} · build · ${build.title} · ${build.id.slice(0, 8)}`, () => builds.select(ctx, build.id));
+    for (const { kind, board } of localTasks) {
+      for (const item of board.list(ctx)) {
+        rows.set(`${item.state} · ${kind} · ${item.title} · ${item.id.slice(0, 8)}`, () => board.select(ctx, item.id));
+      }
     }
   } catch (error) {
-    ctx.ui.notify(`Could not load build tasks: ${String(error instanceof Error ? error.message : error)}`, "warning");
+    ctx.ui.notify(`Could not load local tasks: ${String(error instanceof Error ? error.message : error)}`, "warning");
   }
   if (!rows.size) {
     ctx.ui.notify("No Pi Sigma tasks for this session", "info");

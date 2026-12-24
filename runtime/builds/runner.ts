@@ -8,13 +8,13 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { bindRunnerHerdr, finishBuildView, tmuxCommand } from "./terminal.ts";
 import {
-  cancellationRequested, claimBuildStart, logPath, readBuildJson, readJob, writeBuildJson,
+  cancellationRequested, claimBuildStart, jobKind, logPath, readBuildJson, readJob, sessionName, writeBuildJson,
   type BuildJob, type BuildOutcome, type BuildResult,
 } from "./store.ts";
 
 const exec = promisify(execFile);
 const SELF = fileURLToPath(import.meta.url);
-const KILL_GRACE_MS = 1_000;
+const DEFAULT_STOP_GRACE_MS = 1_000;
 const DRAIN_GRACE_MS = 1_500;
 
 type StopReason = "timed_out" | "cancelled";
@@ -59,6 +59,8 @@ function runCommandInGroup(dir: string): void {
 async function executeBuild(dir: string, job: BuildJob, log: WriteStream): Promise<Pick<BuildResult, "outcome" | "exitCode" | "signal" | "note"> & { drained: boolean }> {
   const earlyStop = stopReason(dir, job);
   if (earlyStop) return { outcome: earlyStop, exitCode: null, signal: null, drained: true, note: "Command was not started" };
+  const killGraceMs = Number.isInteger(job.stopGraceMs) && (job.stopGraceMs ?? -1) >= 0
+    ? job.stopGraceMs! : DEFAULT_STOP_GRACE_MS;
   let evaluateStop = () => {};
   const cancelWatch = watch(dir, { persistent: false }, (_event, file) => {
     if (!file || file === "cancel.json") evaluateStop();
@@ -95,14 +97,14 @@ async function executeBuild(dir: string, job: BuildJob, log: WriteStream): Promi
         stopped = stopReason(dir, job);
         if (!stopped) return;
         killGroup("SIGTERM");
-        force = setTimeout(() => killGroup("SIGKILL"), KILL_GRACE_MS);
+        force = setTimeout(() => killGroup("SIGKILL"), killGraceMs);
       };
       const deadline = setTimeout(() => {
         if (exited || result || stopped) return;
         // A relative timer cannot be extended by wall-clock corrections.
         stopped = "timed_out";
         killGroup("SIGTERM");
-        force = setTimeout(() => killGroup("SIGKILL"), KILL_GRACE_MS);
+        force = setTimeout(() => killGroup("SIGKILL"), killGraceMs);
       }, Math.max(1, job.deadlineAt - Date.now()));
       group.once("message", (evidence: ExitEvidence) => {
         result = evidence;
@@ -172,9 +174,9 @@ async function runBuild(dir: string): Promise<void> {
     await once(log, "open");
     // Preserve the output in the pane if the user is looking at it when the
     // runner exits. tmux only destroys the session when unattached *after* the job.
-    await tmuxCommand(job, dir, "set-option", "-w", "-t", "build:", "remain-on-exit", "on");
+    await tmuxCommand(job, dir, "set-option", "-w", "-t", `${sessionName(job)}:`, "remain-on-exit", "on");
     const [branch, head] = await Promise.all([gitValue(job.cwd, "--abbrev-ref", "HEAD"), gitValue(job.cwd, "HEAD")]);
-    print(`[sigma build] ${job.id}\nStart: ${new Date(startedAt).toISOString()} · branch: ${branch} · HEAD: ${head}\n`);
+    print(`[sigma ${jobKind(job)}] ${job.id}\nStart: ${new Date(startedAt).toISOString()} · branch: ${branch} · HEAD: ${head}\n`);
     mayHaveStarted = true;
     execution = await executeBuild(dir, job, log);
   } catch (error) {
@@ -182,7 +184,7 @@ async function runBuild(dir: string): Promise<void> {
       note: String(error instanceof Error ? error.message : error).slice(0, 500) };
   }
   const finishedAt = Date.now();
-  print(`\n[sigma build] ${execution.outcome} · exit: ${execution.exitCode ?? "unknown"} · signal: ${execution.signal ?? "none"}\n`
+  print(`\n[sigma ${jobKind(job)}] ${execution.outcome} · exit: ${execution.exitCode ?? "unknown"} · signal: ${execution.signal ?? "none"}\n`
     + `End: ${new Date(finishedAt).toISOString()}${execution.note ? ` · ${execution.note}` : ""}\n`);
   if (!log.destroyed) log.end();
   const { drained, ...evidence } = execution;
@@ -192,13 +194,13 @@ async function runBuild(dir: string): Promise<void> {
     writeBuildJson(dir, "view-result.json", { state: await finishBuildView(dir, job, result) });
   } catch (error) {
     const note = String(error instanceof Error ? error.message : error).slice(0, 300);
-    process.stderr.write(`[sigma build] View cleanup: ${note}\n`);
+    process.stderr.write(`[sigma ${jobKind(job)}] View cleanup: ${note}\n`);
     try { writeBuildJson(dir, "view-result.json", { state: "unconfirmed", note }); } catch { /* result.json is independent */ }
   } finally {
     if (result.logSaved && result.outcome !== "unknown") {
       // If the view is kept, this removes its finished tmux session once the
       // human closes it. During execution, closing the view has no such effect.
-      await tmuxCommand(job, dir, "set-option", "-t", "build", "destroy-unattached", "on").catch(() => {});
+      await tmuxCommand(job, dir, "set-option", "-t", sessionName(job), "destroy-unattached", "on").catch(() => {});
     }
   }
 }
@@ -206,7 +208,7 @@ async function runBuild(dir: string): Promise<void> {
 if (process.argv[1] && resolve(process.argv[1]) === SELF) {
   if (process.argv[2] === "--group") runCommandInGroup(process.argv[3]);
   else runBuild(process.argv[2]).catch((error) => {
-    process.stderr.write(`[sigma build] Could not finalize this run: ${String(error instanceof Error ? error.message : error).slice(0, 500)}\n`);
+    process.stderr.write(`[sigma] Could not finalize this run: ${String(error instanceof Error ? error.message : error).slice(0, 500)}\n`);
     process.exitCode = 1;
   });
 }

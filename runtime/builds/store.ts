@@ -8,6 +8,9 @@ export interface BuildOwner {
   sessionFile: string;
 }
 
+/** `build` covers authorized compiles; `job` covers any other authorized long local task. */
+export type JobKind = "build" | "job";
+
 export interface BuildJob {
   version: 1;
   id: string;
@@ -21,6 +24,10 @@ export interface BuildJob {
   deadlineAt: number;
   tmux: string;
   herdr: { binary: string; socket: string; identity: string };
+  /** Absent in manifests written before job support; those are builds. */
+  kind?: JobKind;
+  /** Grace between SIGTERM and SIGKILL for the managed process group. */
+  stopGraceMs?: number;
 }
 
 export interface BuildView {
@@ -62,9 +69,22 @@ export interface BuildStatus {
 
 const JOB_ID = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/;
 
-export function buildRoot(): string {
+export function jobKind(job: BuildJob): JobKind {
+  return job.kind === "job" ? "job" : "build";
+}
+
+export function taskRoot(kind: JobKind): string {
   const state = process.env.XDG_STATE_HOME;
-  return join(state && isAbsolute(state) ? state : join(homedir(), ".local", "state"), "pi-sigma", "builds");
+  return join(state && isAbsolute(state) ? state : join(homedir(), ".local", "state"), "pi-sigma", kind === "job" ? "jobs" : "builds");
+}
+
+export function buildRoot(): string {
+  return taskRoot("build");
+}
+
+/** The private tmux session name, also used for the pane remain-on-exit target. */
+export function sessionName(job: BuildJob): string {
+  return jobKind(job);
 }
 
 function assertPrivateDir(dir: string): void {

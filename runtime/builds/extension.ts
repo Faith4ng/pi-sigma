@@ -3,18 +3,18 @@ import { resolve } from "node:path";
 import { Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { loadSettings } from "../settings.ts";
-import { buildRoot, listBuilds, ownedJob, readBuildStatus, type BuildJob, type BuildOwner, type BuildStatus } from "./store.ts";
+import { jobKind, listBuilds, ownedJob, readBuildStatus, taskRoot, type BuildJob, type BuildOwner, type BuildStatus, type JobKind } from "./store.ts";
 import { launchBuild, openBuildView, requestBuildCancel } from "./terminal.ts";
 
 const Parameters = Type.Object({
-  action: Type.Union([Type.Literal("start"), Type.Literal("status")]),
-  id: Type.Optional(Type.String({ description: "Full build ID for status" })),
-  cwd: Type.Optional(Type.String({ description: "Absolute authorized project directory for start" })),
-  argv: Type.Optional(Type.Array(Type.String({ maxLength: 8192 }), { minItems: 1, maxItems: 64, description: "Build executable and its arguments; no inline shell command" })),
+  action: Type.Union([Type.Literal("start"), Type.Literal("status")], { description: "Submit a new run or inspect an existing run from this session" }),
+  id: Type.Optional(Type.String({ description: "Full run ID from the submission receipt or /tasks. Required for status." })),
+  cwd: Type.Optional(Type.String({ description: "Absolute authorized working directory. Required for start." })),
+  argv: Type.Optional(Type.Array(Type.String({ maxLength: 8192 }), { minItems: 1, maxItems: 64, description: "Executable and arguments (or an interpreter and existing script). No inline shell commands or credentials. Required for start." })),
   label: Type.Optional(Type.String({ maxLength: 70 })),
   keepTab: Type.Optional(Type.Boolean({ description: "Keep the finished Herdr tab if the user asked to retain it" })),
-  timeoutSeconds: Type.Optional(Type.Integer({ minimum: 1, maximum: 86_400 })),
-  continueAfter: Type.Optional(Type.Boolean({ description: "Only when the same user task needs an already authorized next step using the build result" })),
+  timeoutSeconds: Type.Optional(Type.Integer({ minimum: 1, maximum: 86_400, description: "Time limit in seconds. Required for start." })),
+  continueAfter: Type.Optional(Type.Boolean({ description: "Only when the originating task needs an already authorized next step that depends on the result" })),
 }, { additionalProperties: false });
 
 export function buildOwner(ctx: ExtensionContext): BuildOwner | undefined {
@@ -27,10 +27,10 @@ function sameOwner(a: BuildOwner | undefined, b: BuildOwner): boolean {
   return a?.sessionId === b.sessionId && a.sessionFile === b.sessionFile;
 }
 
-export function formatBuild(status: BuildStatus): string {
+export function formatBuild(status: BuildStatus, kind: JobKind = "build"): string {
   const result = status.result;
   return [
-    `Build ${status.id} · ${status.state} · ${status.title}`,
+    `${kind === "job" ? "Task" : "Build"} ${status.id} · ${status.state} · ${status.title}`,
     result ? `Exit: ${result.exitCode ?? "not recorded"}${result.signal ? ` · ${result.signal}` : ""}` : undefined,
     result?.startedAt ? `Duration: ${Math.max(0, (result.finishedAt - result.startedAt) / 1000).toFixed(1)}s` : undefined,
     `Log${result && !result.logSaved ? " (not confirmed saved)" : ""}: ${status.logPath}`,
@@ -46,7 +46,11 @@ interface ActiveSession {
 }
 
 /** Only presentation and delivery run in Pi; quitting never signals a build. */
-export function registerBuildTasks(pi: ExtensionAPI, runtime = { root: buildRoot, launch: launchBuild }) {
+export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => string; launch: typeof launchBuild }, kind: JobKind = "build") {
+  const taskRuntime = runtime ?? { root: () => taskRoot(kind), launch: launchBuild };
+  const noun = kind === "job" ? "task" : "build";
+  const toolName = kind === "job" ? "sigma_job" : "sigma_build";
+  const toolLabel = kind === "job" ? "Pi Sigma Task" : "Pi Sigma Build";
   let active: ActiveSession | undefined;
   const observers = new Set<() => void>();
   const pending = new Map<string, { session: ActiveSession; generation: number; status: BuildStatus }>();
@@ -73,7 +77,7 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime = { root: buildRoot
       const ready = [...pending.values()].filter((item) => item.session === session && item.generation === session.generation);
       pending.clear();
       if (!ready.length) return;
-      const content = ready.map(({ status }) => formatBuild(status)).join("\n\n")
+      const content = ready.map(({ status }) => formatBuild(status, kind)).join("\n\n")
         + "\nContinue only the next step already authorized in the original user task. Do not start another build unless authorized.";
       void Promise.resolve(pi.sendMessage({ customType: "sigma-build-result", content, display: true }, {
         triggerTurn: true, deliverAs: "followUp",
@@ -97,7 +101,7 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime = { root: buildRoot
     const report = (status: BuildStatus) => {
       if (active !== session || generation !== session.generation) return;
       try {
-        if (session.ctx.hasUI) session.ctx.ui.notify(formatBuild(status), status.state === "succeeded" ? "info" : "warning");
+        if (session.ctx.hasUI) session.ctx.ui.notify(formatBuild(status, kind), status.state === "succeeded" ? "info" : "warning");
         if (continueAfter && status.result?.logSaved && (status.state === "succeeded" || status.state === "failed")) {
           pending.set(job.id, { session, generation, status });
           deliverContinuation();
@@ -152,41 +156,53 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime = { root: buildRoot
   });
 
   pi.registerTool({
-    name: "sigma_build", label: "Pi Sigma Build",
-    description: "Start an authorized non-interactive local build in a non-focused Herdr tab, or read that build's status by ID. Start returns without waiting for the build. It never runs a child agent.",
-    promptSnippet: "Start an authorized visible local build or inspect its saved result without waiting",
-    promptGuidelines: [
-      "Use sigma_build only for an already authorized local build/compile (including in an approved plan), with a concrete cwd, argv, and task timeout. Do not use sigma_build for installation, privilege escalation, remote work, or ordinary shell commands.",
-      "Set sigma_build continueAfter only when the user task has an authorized next step depending on this result. If you need it, end the turn; do not poll sigma_build or retry an ambiguous submission. An acknowledgement is not a build result.",
-    ],
+    name: toolName, label: toolLabel,
+    description: kind === "job"
+      ? "Run an authorized long non-interactive local task (e.g. download, extraction, verification, or upload) in a non-focused Herdr tab. Start requires cwd, argv, and timeoutSeconds and returns without waiting. Status takes the full task ID. No child agent is started."
+      : "Start an authorized non-interactive local build in a non-focused Herdr tab, or read that build's status by ID. Start returns without waiting for the build. It never runs a child agent.",
+    promptSnippet: kind === "job"
+      ? "Run an authorized long local task in a non-focused Herdr tab or inspect its saved status"
+      : "Start an authorized visible local build or inspect its saved result without waiting",
+    promptGuidelines: kind === "job"
+      ? [
+        "In a Herdr Pi parent session, use sigma_job for authorized non-interactive local tasks that are long-running or would need a separate terminal for progress or to survive closing the view (e.g. download, extraction, verification, or local upload steps). Do not launch these via the bash tool or by opening Kitty or tmux yourself. Use sigma_build for builds and bash for ordinary short commands. Installation, privilege escalation, interactive work, and remote execution follow their own workflows.",
+        "For sigma_job start, pass an absolute cwd, argv for a real program such as pi-download or an existing script, and timeoutSeconds. Do not pass inline shell commands or credentials.",
+        "If sigma_job, its dependencies, or a visible Herdr tab are unavailable, explain the limitation and ask before switching launchers. If submission is uncertain, inspect the original task by ID rather than starting it again.",
+        "A sigma_job submission receipt is not a result. Set continueAfter:true only when the originating user task has an authorized next step that depends on the result. If you need it, end the turn and do not poll.",
+      ]
+      : [
+        "Use sigma_build only for an already authorized local build/compile (including in an approved plan), with a concrete cwd, argv, and task timeout. Do not use sigma_build for installation, privilege escalation, remote work, or ordinary shell commands.",
+        "Set sigma_build continueAfter only when the user task has an authorized next step depending on this result. If you need it, end the turn; do not poll sigma_build or retry an ambiguous submission. An acknowledgement is not a build result.",
+      ],
     parameters: Parameters,
     async execute(_callId, params, signal, _onUpdate, ctx) {
       try {
         const owner = buildOwner(ctx);
-        if (!owner) throw new Error("Pi Sigma Build requires a persisted parent session");
-        const root = runtime.root();
+        if (!owner) throw new Error(`${toolLabel} requires a persisted parent session`);
+        const root = taskRuntime.root();
         if (params.action === "status") {
           const { dir, job } = ownedJob(root, params.id ?? "", owner);
           const status = readBuildStatus(dir, job);
-          return { content: [{ type: "text" as const, text: formatBuild(status) }], details: { status } };
+          return { content: [{ type: "text" as const, text: formatBuild(status, jobKind(job)) }], details: { status } };
         }
         if (params.action !== "start" || !params.cwd || !params.argv || !params.timeoutSeconds) {
           throw new Error("Start requires cwd, argv, and timeoutSeconds");
         }
         const session = active;
         const generation = session?.generation ?? 0;
-        const { dir, job } = await runtime.launch(root, owner, {
-          cwd: params.cwd, argv: params.argv, label: params.label, keepTab: params.keepTab, timeoutSeconds: params.timeoutSeconds,
+        const { dir, job } = await taskRuntime.launch(root, owner, {
+          cwd: params.cwd, argv: params.argv, label: params.label, keepTab: params.keepTab,
+          timeoutSeconds: params.timeoutSeconds, kind,
         }, loadSettings().settings.builds.tmuxPath, signal);
         const status = readBuildStatus(dir, job);
         observe(dir, job, session, generation, params.continueAfter === true && !signal?.aborted);
         return {
-          content: [{ type: "text" as const, text: `${formatBuild(status)}\n${status.result ? "Result recorded in /tasks." : "Submission is not proof of completion. View or cancel this build in /tasks."}` }],
+          content: [{ type: "text" as const, text: `${formatBuild(status, jobKind(job))}\n${status.result ? "Result recorded in /tasks." : `Submission is not proof of completion. View or cancel this ${noun} in /tasks.`}` }],
           details: { status },
           isError: status.state === "not_started",
         };
       } catch (error) {
-        return { content: [{ type: "text" as const, text: `Pi Sigma Build: ${String(error instanceof Error ? error.message : error).slice(0, 500)}` }], details: {}, isError: true };
+        return { content: [{ type: "text" as const, text: `${toolLabel}: ${String(error instanceof Error ? error.message : error).slice(0, 500)}` }], details: {}, isError: true };
       }
     },
   });
@@ -194,25 +210,25 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime = { root: buildRoot
   return {
     list(ctx: ExtensionContext): BuildStatus[] {
       const owner = buildOwner(ctx);
-      return owner ? listBuilds(runtime.root(), owner) : [];
+      return owner ? listBuilds(taskRuntime.root(), owner) : [];
     },
     async select(ctx: ExtensionCommandContext, id: string): Promise<void> {
       const owner = buildOwner(ctx);
       if (!owner) return;
-      const root = runtime.root();
+      const root = taskRuntime.root();
       try {
         const { dir, job } = ownedJob(root, id, owner);
         const status = readBuildStatus(dir, job);
         const actions = ["Details", "Open Herdr tab"];
-        if (status.state === "submitted" || status.state === "running") actions.push("Cancel build");
-        const action = await ctx.ui.select(`Build ${status.state} · ${status.title}`, actions);
-        if (action === "Details") ctx.ui.notify(formatBuild(status), "info");
+        if (status.state === "submitted" || status.state === "running") actions.push(`Cancel ${noun}`);
+        const action = await ctx.ui.select(`${noun === "task" ? "Task" : "Build"} ${status.state} · ${status.title}`, actions);
+        if (action === "Details") ctx.ui.notify(formatBuild(status, jobKind(job)), "info");
         if (action === "Open Herdr tab") await openBuildView(root, id, owner);
-        if (action === "Cancel build" && await ctx.ui.confirm("Cancel this build?", `${status.title} · ${id}`)) {
-          ctx.ui.notify(requestBuildCancel(root, id, owner) ? "Cancellation requested; /tasks will show the recorded outcome." : "The build no longer accepts cancellation.", "info");
+        if (action === `Cancel ${noun}` && await ctx.ui.confirm(`Cancel this ${noun}?`, `${status.title} · ${id}`)) {
+          ctx.ui.notify(requestBuildCancel(root, id, owner) ? `Cancellation requested; /tasks will show the recorded outcome.` : `The ${noun} no longer accepts cancellation.`, "info");
         }
       } catch (error) {
-        ctx.ui.notify(`Pi Sigma Build: ${String(error instanceof Error ? error.message : error).slice(0, 500)}`, "warning");
+        ctx.ui.notify(`${toolLabel}: ${String(error instanceof Error ? error.message : error).slice(0, 500)}`, "warning");
       }
     },
   };

@@ -4,7 +4,7 @@ import { EventEmitter, once } from "node:events";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerBuildTasks } from "../runtime/builds/extension.ts";
-import { claimBuildStart, createBuildDir, listBuilds, ownedJob, readBuildStatus, writeBuildJson, type BuildJob, type BuildOwner, type BuildResult } from "../runtime/builds/store.ts";
+import { claimBuildStart, createBuildDir, jobKind, listBuilds, ownedJob, readBuildStatus, sessionName, taskRoot, writeBuildJson, type BuildJob, type BuildOwner, type BuildResult } from "../runtime/builds/store.ts";
 import { canAutoCloseBuildView, findExecutable, requestBuildCancel } from "../runtime/builds/terminal.ts";
 import { isolateAgentDir } from "./isolate-agent-dir.ts";
 import { tempDir, test } from "./temp-dir.ts";
@@ -41,6 +41,19 @@ test("build state belongs to its originating Pi session, starts only once, and u
   writeBuildJson(dir, "result.json", { ...success, outcome: "failed", exitCode: 17 });
   assert.equal(listBuilds(root, owner)[0]?.result?.exitCode, 17);
   assert(!requestBuildCancel(root, job.id, owner));
+});
+
+test("job manifests default to builds and expose their own root and tmux session", () => {
+  const root = tempDir("psb-");
+  const owner = { sessionId: "origin", sessionFile: join(root, "origin.jsonl") };
+  const legacy = jobFixture(root, owner);
+  assert.equal(jobKind(legacy.job), "build");
+  assert.equal(sessionName(legacy.job), "build");
+  assert.match(taskRoot("build"), /\/builds$/);
+  assert.match(taskRoot("job"), /\/jobs$/);
+  const job = { ...legacy.job, kind: "job" as const };
+  assert.equal(jobKind(job), "job");
+  assert.equal(sessionName(job), "job");
 });
 
 test("auto-close requires recorded output, an actual outcome, and definitely unfocused tab", () => {
