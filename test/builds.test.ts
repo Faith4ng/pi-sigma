@@ -100,27 +100,34 @@ test("result notices honor continuation opt-out and explicit requests", async (t
   const newUserTask = () => hook.get("before_agent_start")!({ messageType: "user" }, ctx);
   const settle = () => hook.get("agent_settled")!({ aborted: false }, ctx);
 
-  async function launchedResult(continueAfter: boolean) {
+  async function launch(continueAfter: boolean) {
     assert(!(await execute("fixture", { action: "start", cwd: root, argv: ["true"], timeoutSeconds: 20, continueAfter }, undefined, undefined, ctx)).isError);
+  }
+
+  async function finish(result: BuildResult = success): Promise<string> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 2_000);
     try {
       const notice = once(events, "notice", { signal: controller.signal });
-      writeBuildJson(last.dir, "result.json", success);
-      assert.match((await notice)[0], /Exit: 0/);
+      writeBuildJson(last.dir, "result.json", result);
+      const [text] = await notice;
+      assert.ok(text.split("\n").includes(`Exit: ${result.exitCode}`), text);
+      return text;
     } finally {
       clearTimeout(timer);
     }
   }
 
   newUserTask();
-  await launchedResult(false);
+  await launch(false);
+  await finish();
   settle();
   assert.equal(pushes.length, 0, "a run-only request displays a notice but makes no new turn");
 
   newUserTask();
   idle = false;
-  await launchedResult(true);
+  await launch(true);
+  await finish();
   assert.equal(pushes.length, 0, "does not interrupt an active turn");
   idle = true;
   settle();
@@ -129,11 +136,22 @@ test("result notices honor continuation opt-out and explicit requests", async (t
 
   newUserTask();
   idle = false;
-  await launchedResult(true);
+  await launch(true);
+  await finish();
   hook.get("input")!({ source: "interactive" }, ctx);
   idle = true;
   settle();
   assert.equal(pushes.length, 1, "new input invalidates the old continuation");
+
+  newUserTask();
+  await launch(true);
+  hook.get("input")!({ source: "interactive" }, ctx);
+  newUserTask();
+  settle();
+  const notice = await finish({ ...success, outcome: "failed", exitCode: 17 });
+  assert.match(notice, /· failed ·/);
+  settle();
+  assert.equal(pushes.length, 1, "a superseded build reports its failure without resuming the old task");
 });
 
 test("sigma_job wakes the originating task by default and can be made display-only", async (t) => {

@@ -99,9 +99,11 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => str
       observers.delete(dispose);
     };
     const report = (status: BuildStatus) => {
-      if (active !== session || generation !== session.generation) return;
+      if (active !== session) return;
       try {
         if (session.ctx.hasUI) session.ctx.ui.notify(formatBuild(status, kind), status.state === "succeeded" ? "info" : "warning");
+        // Superseding the user task prevents continuation, not notification.
+        if (generation !== session.generation) return;
         if (continueAfter && status.result?.logSaved && (status.state === "succeeded" || status.state === "failed")) {
           pending.set(job.id, { session, generation, status });
           deliverContinuation();
