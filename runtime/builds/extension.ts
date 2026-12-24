@@ -14,7 +14,7 @@ const Parameters = Type.Object({
   label: Type.Optional(Type.String({ maxLength: 70 })),
   keepTab: Type.Optional(Type.Boolean({ description: "Keep the finished Herdr tab if the user asked to retain it" })),
   timeoutSeconds: Type.Optional(Type.Integer({ minimum: 1, maximum: 86_400, description: "Time limit in seconds. Required for start." })),
-  continueAfter: Type.Optional(Type.Boolean({ description: "Only when the originating task needs an already authorized next step that depends on the result" })),
+  continueAfter: Type.Optional(Type.Boolean({ description: "Finished runs continue the originating task by default; set false for display-only" })),
 }, { additionalProperties: false });
 
 export function buildOwner(ctx: ExtensionContext): BuildOwner | undefined {
@@ -168,11 +168,11 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => str
         "In a Herdr Pi parent session, use sigma_job for authorized non-interactive local tasks that are long-running or would need a separate terminal for progress or to survive closing the view (e.g. download, extraction, verification, or local upload steps). Do not launch these via the bash tool or by opening Kitty or tmux yourself. Use sigma_build for builds and bash for ordinary short commands. Installation, privilege escalation, interactive work, and remote execution follow their own workflows.",
         "For sigma_job start, pass an absolute cwd, argv for a real program such as pi-download or an existing script, and timeoutSeconds. Do not pass inline shell commands or credentials.",
         "If sigma_job, its dependencies, or a visible Herdr tab are unavailable, explain the limitation and ask before switching launchers. If submission is uncertain, inspect the original task by ID rather than starting it again.",
-        "A sigma_job submission receipt is not a result. Set continueAfter:true only when the originating user task has an authorized next step that depends on the result. If you need it, end the turn and do not poll.",
+        "A sigma_job submission receipt is not a result. A finished job wakes this same task by default; end the turn and do not poll. Set continueAfter:false only when the result is display-only and needs no follow-up.",
       ]
       : [
         "Use sigma_build only for an already authorized local build/compile (including in an approved plan), with a concrete cwd, argv, and task timeout. Do not use sigma_build for installation, privilege escalation, remote work, or ordinary shell commands.",
-        "Set sigma_build continueAfter only when the user task has an authorized next step depending on this result. If you need it, end the turn; do not poll sigma_build or retry an ambiguous submission. An acknowledgement is not a build result.",
+        "A finished sigma_build wakes this same task by default; end the turn and do not poll. Set continueAfter:false only when the result is display-only and needs no follow-up. An acknowledgement is not a build result.",
       ],
     parameters: Parameters,
     async execute(_callId, params, signal, _onUpdate, ctx) {
@@ -195,7 +195,9 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => str
           timeoutSeconds: params.timeoutSeconds, kind,
         }, loadSettings().settings.builds.tmuxPath, signal);
         const status = readBuildStatus(dir, job);
-        observe(dir, job, session, generation, params.continueAfter === true && !signal?.aborted);
+        // A run is normally started because its result unblocks the current task. Require
+        // an explicit false to make it display-only, regardless of job/build.
+        observe(dir, job, session, generation, params.continueAfter !== false && !signal?.aborted);
         return {
           content: [{ type: "text" as const, text: `${formatBuild(status, jobKind(job))}\n${status.result ? "Result recorded in /tasks." : `Submission is not proof of completion. View or cancel this ${noun} in /tasks.`}` }],
           details: { status },

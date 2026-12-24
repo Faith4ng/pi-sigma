@@ -74,7 +74,7 @@ test("a bad configured tmux path is an error, never a silent PATH fallback", () 
   assert.match(findExecutable("tmux", process.execPath), /^\//);
 });
 
-test("result notices do not wake a model unless the originating user task asked to continue", async (t) => {
+test("result notices honor continuation opt-out and explicit requests", async (t) => {
   const root = tempDir("psb-");
   const owner = { sessionId: "origin", sessionFile: join(root, "origin.jsonl") };
   const events = new EventEmitter();
@@ -134,4 +134,54 @@ test("result notices do not wake a model unless the originating user task asked 
   idle = true;
   settle();
   assert.equal(pushes.length, 1, "new input invalidates the old continuation");
+});
+
+test("sigma_job wakes the originating task by default and can be made display-only", async (t) => {
+  const root = tempDir("psb-");
+  const owner = { sessionId: "origin", sessionFile: join(root, "origin.jsonl") };
+  const events = new EventEmitter();
+  const hook = new Map<string, (...args: any[]) => void>();
+  const pushes: unknown[] = [];
+  let execute: (...args: any[]) => Promise<{ isError?: boolean }>;
+  let last: ReturnType<typeof jobFixture>;
+  const ctx = {
+    hasUI: true, sessionManager: { getSessionFile: () => owner.sessionFile, getSessionId: () => owner.sessionId },
+    isIdle: () => true, hasPendingMessages: () => false, ui: { notify: (text: string) => events.emit("notice", text) },
+  } as unknown as ExtensionContext;
+  registerBuildTasks({
+    on: (name: string, fn: (...args: any[]) => void) => hook.set(name, fn),
+    registerTool: (tool: { execute: typeof execute }) => { execute = tool.execute; },
+    sendMessage: (message: unknown, options: unknown) => { pushes.push({ message, options }); },
+  } as unknown as ExtensionAPI, {
+    root: () => root,
+    launch: async (_root, launchOwner) => {
+      last = jobFixture(root, launchOwner);
+      last.job.kind = "job";
+      return last;
+    },
+  }, "job");
+  t.after(() => hook.get("session_shutdown")?.());
+  hook.get("session_start")!({}, ctx);
+
+  async function startAndFinish(continueAfter: boolean | undefined) {
+    assert(!(await execute("fixture", { action: "start", cwd: root, argv: ["true"], timeoutSeconds: 20, continueAfter }, undefined, undefined, ctx)).isError);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2_000);
+    try {
+      const notice = once(events, "notice", { signal: controller.signal });
+      writeBuildJson(last.dir, "result.json", success);
+      await notice;
+    } finally {
+      clearTimeout(timer);
+    }
+    hook.get("agent_settled")!({ aborted: false }, ctx);
+  }
+
+  hook.get("before_agent_start")!({ messageType: "user" }, ctx);
+  await startAndFinish(undefined);
+  assert.equal(pushes.length, 1, "a completed job resumes the original task without an explicit flag");
+
+  hook.get("before_agent_start")!({ messageType: "user" }, ctx);
+  await startAndFinish(false);
+  assert.equal(pushes.length, 1, "continueAfter:false keeps the job display-only");
 });
