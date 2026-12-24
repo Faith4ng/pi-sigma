@@ -83,7 +83,7 @@ export function doneGraceMs(): number {
 
 // ---------------------------------------------------------------- panes
 
-/** Finished child-tab retention; 0 closes it as soon as the report lands. */
+/** Shared finished-tab retention for subagents and jobs. */
 export function finishedPaneTtlMs(): number {
   return currentSettings().panes.finishedPaneTtlMs;
 }

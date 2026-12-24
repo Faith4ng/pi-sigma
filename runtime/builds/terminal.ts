@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { detectContext, Herdr, herdrCliAsync, isHerdrNotFoundError, statusAsync, type TabInfo } from "../herdr.ts";
 import {
-  createBuildDir, jobKind, ownedJob, readBuildJson, readBuildStatus, sessionName, tmuxSocket, writeBuildJson,
+  createBuildDir, hasSavedBuildOutcome, jobKind, ownedJob, readBuildJson, readBuildStatus, sessionName, tmuxSocket, writeBuildJson,
   type BuildJob, type BuildOwner, type BuildResult, type BuildView, type JobKind,
 } from "./store.ts";
 
@@ -21,6 +21,7 @@ export interface BuildInput {
   argv: string[];
   label?: string;
   keepTab?: boolean;
+  finishedPaneTtlMs?: number;
   timeoutSeconds: number;
   kind?: JobKind;
   stopGraceMs?: number;
@@ -107,9 +108,13 @@ function tmuxArgs(dir: string, ...args: string[]): string[] {
   return ["-f", "/dev/null", "-S", tmuxSocket(dir), ...args];
 }
 
-export async function tmuxCommand(job: BuildJob, dir: string, ...args: string[]): Promise<string> {
-  const { stdout } = await exec(job.tmux, tmuxArgs(dir, ...args), { timeout: CLI_LIMIT_MS, maxBuffer: 32 * 1024 });
+async function runTmuxCommand(job: BuildJob, dir: string, args: string[], signal?: AbortSignal): Promise<string> {
+  const { stdout } = await exec(job.tmux, tmuxArgs(dir, ...args), { timeout: CLI_LIMIT_MS, maxBuffer: 32 * 1024, signal });
   return stdout;
+}
+
+export function tmuxCommand(job: BuildJob, dir: string, ...args: string[]): Promise<string> {
+  return runTmuxCommand(job, dir, args);
 }
 
 function attachCommand(job: BuildJob, dir: string, start: boolean): string {
@@ -169,6 +174,7 @@ export async function launchBuild(
     version: 1, id: randomUUID(), owner, cwd: spec.cwd, title: spec.label!, argv: spec.argv, path: process.env.PATH,
     keepTab: spec.keepTab === true,
     kind: spec.kind,
+    finishedPaneTtlMs: spec.kind === "job" ? spec.finishedPaneTtlMs : undefined,
     stopGraceMs: spec.stopGraceMs,
     createdAt: now, deadlineAt: now + spec.timeoutSeconds * 1_000, tmux,
     herdr: { binary: findExecutable("herdr", process.env.HERDR_BIN_PATH), socket: context.socketPath, identity },
@@ -204,11 +210,12 @@ function finishedLabel(view: BuildView): string {
 }
 
 /** The manifest is a receipt for exact IDs, not permission to close by label. */
-async function inspectView(job: BuildJob, view: BuildView): Promise<TabInfo | undefined> {
+async function inspectView(job: BuildJob, view: BuildView, signal?: AbortSignal): Promise<TabInfo | undefined> {
   checkHerdr(job);
+  const opts = { timeoutMs: CLI_LIMIT_MS, signal };
   try {
-    const pane = (await herdrCliAsync(["pane", "get", view.paneId], { timeoutMs: CLI_LIMIT_MS }))?.pane;
-    const tab = (await herdrCliAsync(["tab", "get", view.tabId], { timeoutMs: CLI_LIMIT_MS }))?.tab as TabInfo | undefined;
+    const pane = (await herdrCliAsync(["pane", "get", view.paneId], opts))?.pane;
+    const tab = (await herdrCliAsync(["tab", "get", view.tabId], opts))?.tab as TabInfo | undefined;
     if (!tab || tab.tab_id !== view.tabId || tab.workspace_id !== view.workspaceId || tab.pane_count !== 1
       || (tab.label !== view.label && tab.label !== finishedLabel(view)) || pane?.pane_id !== view.paneId
       || pane?.tab_id !== view.tabId || pane?.workspace_id !== view.workspaceId) {
@@ -219,7 +226,7 @@ async function inspectView(job: BuildJob, view: BuildView): Promise<TabInfo | un
     // A missing pane alone does not prove that the whole tab was closed.
     if (!isHerdrNotFoundError(error)) throw error;
     try {
-      await herdrCliAsync(["tab", "get", view.tabId], { timeoutMs: CLI_LIMIT_MS });
+      await herdrCliAsync(["tab", "get", view.tabId], opts);
     } catch (tabError) {
       if (isHerdrNotFoundError(tabError)) return undefined;
       throw tabError;
@@ -229,30 +236,45 @@ async function inspectView(job: BuildJob, view: BuildView): Promise<TabInfo | un
 }
 
 export function canAutoCloseBuildView(focused: boolean | undefined, view: BuildView, result: BuildResult, now = Date.now()): boolean {
-  return result.logSaved && result.outcome !== "unknown" && result.outcome !== "not_started"
-    && focused === false && (view.openingUntil ?? 0) <= now;
+  return hasSavedBuildOutcome(result) && focused === false && (view.openingUntil ?? 0) <= now;
 }
 
-export async function finishBuildView(dir: string, job: BuildJob, result: BuildResult): Promise<"closed" | "kept" | "detached"> {
+function sameView(a: BuildView, b: BuildView): boolean {
+  return a.tabId === b.tabId && a.paneId === b.paneId && a.workspaceId === b.workspaceId && a.label === b.label;
+}
+
+export async function finishBuildView(
+  dir: string, job: BuildJob, result: BuildResult,
+  options?: { deferClose?: boolean; expectedView?: BuildView; signal?: AbortSignal },
+): Promise<"closed" | "kept" | "detached"> {
+  const signal = options?.signal;
   const view = readBuildJson<BuildView>(dir, "view.json");
-  if (!view || !await inspectView(job, view)) return "detached";
+  if (!view) return "detached";
+  if (options?.expectedView && !sameView(view, options.expectedView)) {
+    throw new Error("The recorded task view changed; the new tab was left alone");
+  }
+  if (!await inspectView(job, view, signal)) return "detached";
   const herdr = new Herdr();
   herdr.owned.link(view.paneId, view.tabId);
-  const { pid } = await herdr.processInfoAsync(view.paneId);
-  const clients = (await tmuxCommand(job, dir, "list-clients", "-F", "#{client_pid}")).trim().split(/\s+/);
+  const { pid } = await herdr.processInfoAsync(view.paneId, signal);
+  const clients = (await runTmuxCommand(job, dir, ["list-clients", "-F", "#{client_pid}"], signal)).trim().split(/\s+/);
   if (!pid || !clients.includes(String(pid))) {
     throw new Error("The build pane is no longer displaying its tmux client");
   }
-  // Re-read focus after process discovery, just before a possible close.
-  const tab = await inspectView(job, view);
+  // Re-read focus and the view receipt after process discovery, just before a possible close.
+  const tab = await inspectView(job, view, signal);
   const current = readBuildJson<BuildView>(dir, "view.json");
-  if (!tab || current?.tabId !== view.tabId || current.paneId !== view.paneId) return "kept";
+  if (!tab) return "detached";
+  if (!current || !sameView(current, view)) throw new Error("The recorded task view changed; its tab was left alone");
   checkHerdr(job);
-  if (!job.keepTab && canAutoCloseBuildView(tab.focused, current, result)) {
-    await herdr.closeTabAsync(view.tabId);
+  signal?.throwIfAborted();
+  if (!options?.deferClose && !job.keepTab && canAutoCloseBuildView(tab.focused, current, result)) {
+    await herdr.closeTabAsync(view.tabId, signal);
     return "closed";
   }
-  await herdrCliAsync(["tab", "rename", view.tabId, finishedLabel(view)], { timeoutMs: CLI_LIMIT_MS });
+  if (tab.label !== finishedLabel(view)) {
+    await herdrCliAsync(["tab", "rename", view.tabId, finishedLabel(view)], { timeoutMs: CLI_LIMIT_MS, signal });
+  }
   return "kept";
 }
 

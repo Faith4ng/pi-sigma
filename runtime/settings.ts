@@ -64,7 +64,7 @@ export interface SupervisionSettings {
 }
 
 export interface PaneSettings {
-  /** Finished child tab retention; 0 closes it as soon as the report lands. Source: `FINISHED_PANE_TTL_MS`. */
+  /** Finished subagent and job tab retention; 0 attempts cleanup immediately. */
   finishedPaneTtlMs: number;
 }
 

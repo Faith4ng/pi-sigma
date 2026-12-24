@@ -80,7 +80,8 @@ shell/node 入口；验证本身不经过 npm，也不触发它的 `pre*`/`post*
 `sigma_build` 供持久的 Linux 父会话运行**已获授权的非交互式本地构建和编译**，`sigma_job` 用同一套 runner 承载**其他已获授权的长时本地任务**（下载、解压、校验、上传步骤等）。两者都不占子代理名额，不接管普通 `bash`、安装、提权或远端命令，也不是沙箱。它在当前 Herdr 工作区创建不抢焦点的 `build: …` / `job: …` tab；无法创建可查看的 tab 时不降级为隐藏运行。命令以明确的 `cwd`、`argv` 和 `timeoutSeconds` 派发，不接受内联 shell 命令，也不接受 `sudo`/`ssh` 等提权或远端程序。不要在 argv 里传凭据（argv 会记入任务台账）。
 
 - **关 tab 不等于取消**：每次任务有独立的 `tmux` server 和会话。误关 tab 或退出 Pi 都不取消已开始的任务，也不延长时限；在同一个 Herdr server 中，从原 Pi 会话的 `/tasks` 可接回同一次运行。取消或到达时限时，runner 向受管进程组发出终止信号，必要时强制停止，不自动重试。构建的强停宽限为 1 秒，`sigma_job` 为 30 秒，便于下载/解压进程写完中断报告。主机关机、tmux server 被停止或命令自行脱离进程组，不在保证范围内。
-- **先保存再关**：构建状态位于 `$XDG_STATE_HOME/pi-sigma/builds/<id>/`，长任务位于 `…/pi-sigma/jobs/<id>/`（默认在 `~/.local/state/` 下）。`build.log` 实时保存输出，`result.json` 记录结果、时间和实际观察到的退出码或信号。结果不明、日志不完整、tab 正在被看、设置了 `keepTab: true` 或无法确认 tab 归属/焦点时不自动关。查询焦点与关闭不是原子操作。
+- **先保存再关**：构建状态位于 `$XDG_STATE_HOME/pi-sigma/builds/<id>/`，长任务位于 `…/pi-sigma/jobs/<id>/`（默认在 `~/.local/state/` 下）。`build.log` 实时保存输出，`result.json` 记录结果、时间和实际观察到的退出码或信号。结果不明、日志不完整、tab 正在被看或无法确认 tab 归属/焦点时不自动关。查询焦点与关闭不是原子操作。
+- **完成后的 job tab**：新 `sigma_job` 与 subagent 共用 `panes.finishedPaneTtlMs`（默认保留 5 分钟，0 表示结果保存后立即尝试关闭）。长任务在提交时记下时长，由独立 runner 在完成后计时，不因 `/reload` 或切换会话而中断。Pi 正常退出时只提前回收本进程已经完成、且能确认可安全关闭的 job tab；仍在运行的任务不受影响，完成后照常计时。新 job 不再接受永久保留的 `keepTab` 参数，不追溯处理旧标签页。关闭后结果和日志路径仍可在 `/tasks` 查看。`sigma_build` 仍按原规则完成即尝试关闭，支持显式 `keepTab: true`。
 - **滚动输出**：在 `build:` / `job:` tab 里用滚轮或触控板回看 tmux 的输出。若 `Ctrl+b` 能传给 tmux，也可以再按 `[` 进入回看，用 `PageUp` / `PageDown` 翻页，按 `q` 退出；Herdr 的默认前缀也是 `Ctrl+b`，可能先拦截它。超出滚动缓冲区的输出可在 `build.log` 查看。
 - **按原任务回传**：`sigma_job` 和 `sigma_build` 完成时会通知仍打开的原会话，默认也会唤醒仍有效的原任务；`continueAfter: false` 只通知。同一会话收到新消息、中止当前回合或用 `/tree` 切换分支后，仍会显示旧任务的完成通知，但不会自动续办。切换会话或重新加载后，可在原会话的 `/tasks` 查看结果，不再自动投递。不自动读取整份日志或清理历史日志。
 - **环境与文件**：runner 继承调用方环境（仅删除 `HERDR_*` / `PI_SIGMA_*`）并把 `PATH` 固定为派发时的值，因此任务脚本需要的变量应在脚本内显式设置。任务产物及其日志默认不删除。
@@ -374,7 +375,7 @@ assistant `stopReason:"aborted"`；tool 写 `toolResult.details.status:"aborted"
     "doneGraceMs": 30000         // done 无报告的宽限窗，0 = 立即判定
   },
   "panes": {
-    "finishedPaneTtlMs": 300000  // 完成的子代理 tab 保留时长，0 = 报告落地即关
+    "finishedPaneTtlMs": 300000  // 完成的子代理和 job tab 保留时长，0 = 保存结果后立即尝试关闭
   },
   "builds": {
     "tmuxPath": ""              // 非空须为绝对可执行路径；空字符串从 PATH 查找

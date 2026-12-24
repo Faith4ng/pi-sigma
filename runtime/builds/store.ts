@@ -20,6 +20,8 @@ export interface BuildJob {
   path?: string;
   title: string;
   keepTab?: boolean;
+  /** Present on jobs that use the shared finished-tab policy. */
+  finishedPaneTtlMs?: number;
   createdAt: number;
   deadlineAt: number;
   tmux: string;
@@ -56,6 +58,17 @@ export interface BuildResult {
   note?: string;
 }
 
+export interface BuildViewResult {
+  state: "retained" | "closed" | "kept" | "detached" | "unconfirmed";
+  view?: BuildView;
+  note?: string;
+}
+
+export function hasSavedBuildOutcome(result: BuildResult | undefined): boolean {
+  return result?.logSaved === true && (result.outcome === "succeeded" || result.outcome === "failed"
+    || result.outcome === "timed_out" || result.outcome === "cancelled");
+}
+
 export interface BuildStatus {
   id: string;
   title: string;
@@ -65,6 +78,7 @@ export interface BuildStatus {
   logPath: string;
   result?: BuildResult;
   note?: string;
+  viewNote?: string;
 }
 
 const JOB_ID = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/;
@@ -180,7 +194,16 @@ export function readBuildStatus(dir: string, job: BuildJob): BuildStatus {
   const base = { id: job.id, title: job.title, cwd: job.cwd, deadlineAt: job.deadlineAt, logPath: logPath(dir) };
   try {
     const result = readBuildJson<BuildResult>(dir, "result.json");
-    if (result) return { ...base, state: result.outcome, result };
+    if (result) {
+      let viewNote: string | undefined;
+      if (jobKind(job) === "job") {
+        try {
+          const view = readBuildJson<BuildViewResult>(dir, "view-result.json");
+          if (view?.state === "unconfirmed") viewNote = view.note;
+        } catch { /* View bookkeeping cannot invalidate a recorded task result. */ }
+      }
+      return { ...base, state: result.outcome, result, ...(viewNote ? { viewNote } : {}) };
+    }
     const launch = readBuildJson<{ note: string }>(dir, "dispatch.json");
     const start = readBuildJson<BuildStart>(dir, "started.json");
     if (start) {

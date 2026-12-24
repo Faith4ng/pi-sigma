@@ -6,7 +6,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { registerBuildTasks } from "../runtime/builds/extension.ts";
 import { claimBuildStart, createBuildDir, jobKind, listBuilds, ownedJob, readBuildStatus, sessionName, taskRoot, writeBuildJson, type BuildJob, type BuildOwner, type BuildResult } from "../runtime/builds/store.ts";
 import { canAutoCloseBuildView, findExecutable, requestBuildCancel } from "../runtime/builds/terminal.ts";
-import { isolateAgentDir } from "./isolate-agent-dir.ts";
+import { loadSettings, saveSettings } from "../runtime/settings.ts";
+import { isolateAgentDir, resetSettingsFile } from "./isolate-agent-dir.ts";
 import { tempDir, test } from "./temp-dir.ts";
 
 isolateAgentDir();
@@ -64,6 +65,7 @@ test("auto-close requires recorded output, an actual outcome, and definitely unf
   assert(!canAutoCloseBuildView(undefined, view, success, 10));
   assert(!canAutoCloseBuildView(false, view, { ...success, logSaved: false }, 10));
   assert(!canAutoCloseBuildView(false, view, { ...success, outcome: "unknown" }, 10));
+  assert(!canAutoCloseBuildView(false, view, { ...success, outcome: "not_started" }, 10));
   assert(!canAutoCloseBuildView(false, { ...view, openingUntil: 11 }, success, 10));
   assert(canAutoCloseBuildView(false, { ...view, openingUntil: 11 }, success, 12));
 });
@@ -155,6 +157,10 @@ test("result notices honor continuation opt-out and explicit requests", async (t
 });
 
 test("sigma_job wakes the originating task by default and can be made display-only", async (t) => {
+  const settings = loadSettings().settings;
+  settings.panes.finishedPaneTtlMs = 30_000;
+  t.after(resetSettingsFile);
+  assert(saveSettings(settings));
   const root = tempDir("psb-");
   const owner = { sessionId: "origin", sessionFile: join(root, "origin.jsonl") };
   const events = new EventEmitter();
@@ -168,11 +174,16 @@ test("sigma_job wakes the originating task by default and can be made display-on
   } as unknown as ExtensionContext;
   registerBuildTasks({
     on: (name: string, fn: (...args: any[]) => void) => hook.set(name, fn),
-    registerTool: (tool: { execute: typeof execute }) => { execute = tool.execute; },
+    registerTool: (tool: { execute: typeof execute; parameters: { properties: object } }) => {
+      assert(!Object.hasOwn(tool.parameters.properties, "keepTab"), "new jobs cannot permanently pin a tab");
+      execute = tool.execute;
+    },
     sendMessage: (message: unknown, options: unknown) => { pushes.push({ message, options }); },
   } as unknown as ExtensionAPI, {
     root: () => root,
-    launch: async (_root, launchOwner) => {
+    launch: async (_root, launchOwner, input) => {
+      assert.equal(input.finishedPaneTtlMs, 30_000, "sigma_job uses the shared retention setting");
+      assert.equal(input.keepTab, false);
       last = jobFixture(root, launchOwner);
       last.job.kind = "job";
       return last;

@@ -698,11 +698,11 @@ export class Herdr {
     this.owned.releaseTab(tabId);
   }
 
-  async closeTabAsync(tabId: string): Promise<void> {
+  async closeTabAsync(tabId: string, signal?: AbortSignal): Promise<void> {
     this.requireAvailable();
     this.owned.assertTab(tabId);
     this.assertCloseableTab(tabId);
-    await closeTabCli(() => herdrCliAsync(["tab", "close", tabId]));
+    await closeTabCli(() => herdrCliAsync(["tab", "close", tabId], { signal }));
     this.owned.releaseTab(tabId);
   }
 
@@ -941,9 +941,9 @@ export class Herdr {
     return this.unwrapProcessInfo(herdrCli(["pane", "process-info", "--pane", paneId]));
   }
 
-  async processInfoAsync(paneId: string): Promise<{ pid?: number; name?: string; argv?: string[] }> {
+  async processInfoAsync(paneId: string, signal?: AbortSignal): Promise<{ pid?: number; name?: string; argv?: string[] }> {
     this.requireAvailable(); this.owned.assertPane(paneId);
-    return this.unwrapProcessInfo(await herdrCliAsync(["pane", "process-info", "--pane", paneId]));
+    return this.unwrapProcessInfo(await herdrCliAsync(["pane", "process-info", "--pane", paneId], { signal }));
   }
 
   private unwrapProcessInfo(result: any): { pid?: number; name?: string; argv?: string[] } {

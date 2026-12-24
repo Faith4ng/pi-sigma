@@ -288,8 +288,8 @@ export const SIGMA_SETTING_FIELDS: readonly SigmaSettingField[] = [
     group: "panes",
     label: { zh: "完成 pane 保留时长", en: "Finished pane retention" },
     description: {
-      zh: "已完成的子 pane 可跳回查看的时长；0 表示报告落地后立即关闭。",
-      en: "How long a finished child tab stays jumpable; 0 closes it as soon as the report lands.",
+      zh: "已完成的子代理与 job 标签页保留时长；0 表示结果保存后立即尝试关闭。",
+      en: "How long finished subagent and job tabs are retained; 0 attempts cleanup as soon as the result is saved.",
     },
     control: ms(0, 86_400_000, [0, 60_000, 300_000, 600_000]),
   },

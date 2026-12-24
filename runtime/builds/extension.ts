@@ -3,18 +3,22 @@ import { resolve } from "node:path";
 import { Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { loadSettings } from "../settings.ts";
+import { closeFinishedJobViewsForSessionShutdown, rememberJobView } from "./retention.ts";
 import { jobKind, listBuilds, ownedJob, readBuildStatus, taskRoot, type BuildJob, type BuildOwner, type BuildStatus, type JobKind } from "./store.ts";
 import { launchBuild, openBuildView, requestBuildCancel } from "./terminal.ts";
 
-const Parameters = Type.Object({
+const JobParameters = Type.Object({
   action: Type.Union([Type.Literal("start"), Type.Literal("status")], { description: "Submit a new run or inspect an existing run from this session" }),
   id: Type.Optional(Type.String({ description: "Full run ID from the submission receipt or /tasks. Required for status." })),
   cwd: Type.Optional(Type.String({ description: "Absolute authorized working directory. Required for start." })),
   argv: Type.Optional(Type.Array(Type.String({ maxLength: 8192 }), { minItems: 1, maxItems: 64, description: "Executable and arguments (or an interpreter and existing script). No inline shell commands or credentials. Required for start." })),
   label: Type.Optional(Type.String({ maxLength: 70 })),
-  keepTab: Type.Optional(Type.Boolean({ description: "Keep the finished Herdr tab if the user asked to retain it" })),
   timeoutSeconds: Type.Optional(Type.Integer({ minimum: 1, maximum: 86_400, description: "Time limit in seconds. Required for start." })),
   continueAfter: Type.Optional(Type.Boolean({ description: "Finished runs continue the originating task by default; set false for display-only" })),
+}, { additionalProperties: false });
+const BuildParameters = Type.Object({
+  ...JobParameters.properties,
+  keepTab: Type.Optional(Type.Boolean({ description: "Keep the finished Herdr tab if the user asked to retain it" })),
 }, { additionalProperties: false });
 
 export function buildOwner(ctx: ExtensionContext): BuildOwner | undefined {
@@ -35,6 +39,7 @@ export function formatBuild(status: BuildStatus, kind: JobKind = "build"): strin
     result?.startedAt ? `Duration: ${Math.max(0, (result.finishedAt - result.startedAt) / 1000).toFixed(1)}s` : undefined,
     `Log${result && !result.logSaved ? " (not confirmed saved)" : ""}: ${status.logPath}`,
     result?.note ?? status.note,
+    status.viewNote ? `Tab cleanup not confirmed: ${status.viewNote}` : undefined,
   ].filter(Boolean).join("\n");
 }
 
@@ -138,7 +143,10 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => str
     const owner = buildOwner(ctx);
     if (owner) active = { owner, ctx, generation: 0, eligible: false };
   });
-  pi.on("session_shutdown", clearSession);
+  pi.on("session_shutdown", async (event) => {
+    clearSession();
+    if (kind === "job") await closeFinishedJobViewsForSessionShutdown(event?.reason);
+  });
   pi.on("session_tree", invalidateUserTask);
   pi.on("input", (event) => {
     if (event.source !== "extension") invalidateUserTask();
@@ -171,12 +179,13 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => str
         "For sigma_job start, pass an absolute cwd, argv for a real program such as pi-download or an existing script, and timeoutSeconds. Do not pass inline shell commands or credentials.",
         "If sigma_job, its dependencies, or a visible Herdr tab are unavailable, explain the limitation and ask before switching launchers. If submission is uncertain, inspect the original task by ID rather than starting it again.",
         "A sigma_job submission receipt is not a result. A finished job wakes this same task by default; end the turn and do not poll. Set continueAfter:false only when the result is display-only and needs no follow-up.",
+        "Finished sigma_job tabs use the same retention setting as subagent tabs. Saved results remain available in /tasks after the tab closes.",
       ]
       : [
         "Use sigma_build only for an already authorized local build/compile (including in an approved plan), with a concrete cwd, argv, and task timeout. Do not use sigma_build for installation, privilege escalation, remote work, or ordinary shell commands.",
         "A finished sigma_build wakes this same task by default; end the turn and do not poll. Set continueAfter:false only when the result is display-only and needs no follow-up. An acknowledgement is not a build result.",
       ],
-    parameters: Parameters,
+    parameters: kind === "job" ? JobParameters : BuildParameters,
     async execute(_callId, params, signal, _onUpdate, ctx) {
       try {
         const owner = buildOwner(ctx);
@@ -192,10 +201,14 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => str
         }
         const session = active;
         const generation = session?.generation ?? 0;
+        const settings = loadSettings().settings;
         const { dir, job } = await taskRuntime.launch(root, owner, {
-          cwd: params.cwd, argv: params.argv, label: params.label, keepTab: params.keepTab,
+          cwd: params.cwd, argv: params.argv, label: params.label,
+          keepTab: kind === "build" && "keepTab" in params && params.keepTab === true,
+          finishedPaneTtlMs: kind === "job" ? settings.panes.finishedPaneTtlMs : undefined,
           timeoutSeconds: params.timeoutSeconds, kind,
-        }, loadSettings().settings.builds.tmuxPath, signal);
+        }, settings.builds.tmuxPath, signal);
+        if (kind === "job") rememberJobView(dir, job);
         const status = readBuildStatus(dir, job);
         // A run is normally started because its result unblocks the current task. Require
         // an explicit false to make it display-only, regardless of job/build.

@@ -6,7 +6,8 @@ import { resolve } from "node:path";
 import { finished } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { bindRunnerHerdr, finishBuildView, tmuxCommand } from "./terminal.ts";
+import { finalizeBuildView } from "./retention.ts";
+import { bindRunnerHerdr, tmuxCommand } from "./terminal.ts";
 import {
   cancellationRequested, claimBuildStart, jobKind, logPath, readBuildJson, readJob, sessionName, writeBuildJson,
   type BuildJob, type BuildOutcome, type BuildResult,
@@ -196,11 +197,7 @@ async function runBuild(dir: string): Promise<void> {
   const result: BuildResult = { ...evidence, startedAt, finishedAt, logSaved: await logFinished && drained };
   writeBuildJson(dir, "result.json", result);
   try {
-    writeBuildJson(dir, "view-result.json", { state: await finishBuildView(dir, job, result) });
-  } catch (error) {
-    const note = String(error instanceof Error ? error.message : error).slice(0, 300);
-    process.stderr.write(`[sigma ${jobKind(job)}] View cleanup: ${note}\n`);
-    try { writeBuildJson(dir, "view-result.json", { state: "unconfirmed", note }); } catch { /* result.json is independent */ }
+    await finalizeBuildView(dir, job, result);
   } finally {
     if (result.logSaved && result.outcome !== "unknown") {
       // If the view is kept, this removes its finished tmux session once the
