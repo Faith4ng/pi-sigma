@@ -177,6 +177,11 @@ async function runBuild(dir: string): Promise<void> {
     await tmuxCommand(job, dir, "set-option", "-w", "-t", `${sessionName(job)}:`, "remain-on-exit", "on");
     const [branch, head] = await Promise.all([gitValue(job.cwd, "--abbrev-ref", "HEAD"), gitValue(job.cwd, "HEAD")]);
     print(`[sigma ${jobKind(job)}] ${job.id}\nStart: ${new Date(startedAt).toISOString()} · branch: ${branch} · HEAD: ${head}\n`);
+    // Use an explicit pane target in the private session so tmux handles wheel events in its scrollback.
+    await tmuxCommand(job, dir, "set-option", "-t", `=${sessionName(job)}:`, "mouse", "on").catch((error) => {
+      const note = String(error instanceof Error ? error.message : error).trim().replace(/\s+/g, " ").slice(0, 300);
+      print(`[sigma ${jobKind(job)}] Could not enable mouse scrolling: ${note}\n`);
+    });
     mayHaveStarted = true;
     execution = await executeBuild(dir, job, log);
   } catch (error) {

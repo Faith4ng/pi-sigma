@@ -142,6 +142,8 @@ async function main() {
     const attached = new Herdr();
     attached.owned.link(viewAt(jobDir).paneId, viewAt(jobDir).tabId);
     assert(await attached.waitPaneOutputAsync(viewAt(jobDir).paneId, "fixture: started", 4_000));
+    assert.equal((await tmuxCommand(job, jobDir, "show-options", "-v", "-t", "=build:", "mouse")).trim(), "on",
+      "the private tmux session keeps mouse scrolling enabled after reattach");
     writeFileSync(join(dir, "release"), "go");
     const failed = await resultAt(jobDir);
     assert.equal(failed.outcome, "failed");
