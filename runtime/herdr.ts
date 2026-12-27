@@ -1228,6 +1228,23 @@ interface Pending {
 const MAX_RECONNECT_ATTEMPTS = 8 as const;
 
 /**
+ * Windows herdr exposes its API socket as a named pipe whose pipe name is the
+ * full filesystem-style socket path (`\\.\pipe\C:\Users\...\herdr.sock`).
+ * Node's net module requires the `\\.\pipe\` namespace prefix on Windows;
+ * handing it the bare path fails with ENOTSOCK, which silently disabled the
+ * child generation heartbeat, blocked labels and subscription wakeups. Keep
+ * POSIX paths and already-namespaced pipes untouched so this is idempotent.
+ */
+export function connectableHerdrSocketPath(
+  socketPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform !== "win32") return socketPath;
+  if (socketPath.startsWith("\\\\.\\pipe\\") || socketPath.startsWith("\\\\?\\pipe\\")) return socketPath;
+  return `\\\\.\\pipe\\${socketPath.replace(/^\\\\\?\\/, "")}`;
+}
+
+/**
  * NDJSON client. A subscribed connection is an event-only stream in real
  * Herdr; authoritative reads use separate clients or CLI calls.
  *
@@ -1275,7 +1292,7 @@ export class HerdrSocket extends EventEmitter {
     super();
     this.setMaxListeners(64);
     if (!socketPath) throw new HerdrError("HERDR_SOCKET_PATH is unset", "unavailable");
-    this.socketPath = socketPath;
+    this.socketPath = connectableHerdrSocketPath(socketPath);
   }
 
   connect(): Promise<void> {

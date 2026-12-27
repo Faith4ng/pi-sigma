@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import net from "node:net";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { test } from "./temp-dir.ts";
-import { HerdrSocket } from "../runtime/herdr.ts";
+import { connectableHerdrSocketPath, HerdrSocket } from "../runtime/herdr.ts";
 
 /** A transport with independently controllable connect/data/close ordering. */
 class Transport extends EventEmitter {
@@ -26,19 +26,46 @@ class Transport extends EventEmitter {
   }
 }
 
-function setup(t: Parameters<Parameters<typeof test>[1]>[0], autoConnect = false) {
+function setup(
+  t: Parameters<Parameters<typeof test>[1]>[0],
+  autoConnect = false,
+  socketPath = "/tmp/synthetic-herdr-socket",
+) {
   const transports: Transport[] = [];
-  t.mock.method(net, "createConnection", (() => {
+  const dialedPaths: string[] = [];
+  t.mock.method(net, "createConnection", ((path: string) => {
+    dialedPaths.push(path);
     const transport = new Transport(); transports.push(transport);
     if (autoConnect) queueMicrotask(() => transport.emit("connect"));
     return transport;
   }) as unknown as typeof net.createConnection);
-  const client = new HerdrSocket("/tmp/synthetic-herdr-socket");
+  const client = new HerdrSocket(socketPath);
   t.after(() => client.close());
-  return { client, transports,
+  return { client, transports, dialedPaths,
     async connect() { const pending = client.connect(); transports.at(-1)!.emit("connect"); await pending; },
   };
 }
+
+test("connectableHerdrSocketPath prefixes bare Windows paths exactly once", () => {
+  const raw = "C:\\Users\\user\\AppData\\Roaming\\herdr\\herdr.sock";
+  assert.equal(connectableHerdrSocketPath(raw, "win32"), `\\\\.\\pipe\\${raw}`);
+  assert.equal(connectableHerdrSocketPath(`\\\\.\\pipe\\${raw}`, "win32"), `\\\\.\\pipe\\${raw}`);
+  assert.equal(connectableHerdrSocketPath("\\\\?\\pipe\\herdr", "win32"), "\\\\?\\pipe\\herdr");
+  assert.equal(connectableHerdrSocketPath(`\\\\?\\${raw}`, "win32"), `\\\\.\\pipe\\${raw}`);
+  assert.equal(connectableHerdrSocketPath("/tmp/herdr.sock", "linux"), "/tmp/herdr.sock");
+});
+
+test("HerdrSocket dials through the connectable Windows path", async (t) => {
+  const raw = "C:\\Users\\user\\AppData\\Roaming\\herdr\\herdr.sock";
+  const h = setup(t, false, raw);
+  await h.connect();
+  assert.equal(h.dialedPaths[0], connectableHerdrSocketPath(raw));
+  if (process.platform === "win32") {
+    assert.equal(h.dialedPaths[0], `\\\\.\\pipe\\${raw}`);
+  } else {
+    assert.equal(h.dialedPaths[0], raw);
+  }
+});
 
 test("concurrent connect and RPC calls share one dialing transport", async (t) => {
   const h = setup(t);
