@@ -423,10 +423,23 @@ function isMissingPathError(error: unknown): boolean {
   return Boolean(error && typeof error === "object" && "code" in error && (error as { code?: string }).code === "ENOENT");
 }
 
+/**
+ * On Windows the stock per-user system temp directory lives inside the profile
+ * (`%LOCALAPPDATA%\Temp` -> `C:\Users\<name>\AppData\Local\Temp`), so the
+ * POSIX "temp must not live under ~" invariant rejects every default Windows
+ * install. Accept exactly that standard user temp directory there; the profile
+ * itself and arbitrary directories under home remain rejected.
+ */
+function isWindowsUserTemp(root: string, home: string): boolean {
+  if (process.platform !== "win32") return false;
+  const localAppData = process.env.LOCALAPPDATA?.trim() || join(home, "AppData", "Local");
+  return root === canonicalPath(join(localAppData, "Temp"));
+}
+
 export function safeTempRoot(): string {
   const root = canonicalPath(tmpdir());
   const home = canonicalPath(homedir());
-  if (root === home || isWithin(home, root)) {
+  if (root === home || (isWithin(home, root) && !isWindowsUserTemp(root, home))) {
     throw new WorkspacePolicyError("system temp directory resolves inside ~; Pi Sigma refuses to create task scratch there");
   }
   return root;
