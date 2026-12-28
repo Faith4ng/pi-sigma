@@ -17,6 +17,7 @@ import { CHILD_CONTEXT_SOURCES, createAttemptId, makeChildPrompt, makeChildSessi
 import { looksLikeProviderQuotaError, classifyProviderFailure, nextModelTier } from "./model-chain.ts";
 import { loadRoleProfile } from "./role-profile.ts";
 import { parseSelfReport } from "./self-report.ts";
+import { openLibrarianSearchBridge, type LibrarianSearchDispatch } from "./librarian-search-bridge.ts";
 import { findSessionFile, GENERATION_PHASE, newestSessionFile, PANE_LIVENESS_PHASE, runPaneChild, TOOL_PHASE, transcriptToolInFlightMs } from "./pane-runner.ts";
 import { toolInFlightEnabled, toolInFlightMaxMs } from "./child/generation-bridge.ts";
 import { reportSuppressed, runGuarded } from "./timer-guard.ts";
@@ -134,10 +135,12 @@ export const STALLED_TICK_MS = Math.max(250, positiveMs(process.env.PI_SIGMA_STA
 interface SubmitOptions {
   allowedReadRoots?: string[];
   allowedWriteRoots?: string[];
+  webSearch?: LibrarianSearchDispatch;
   onUpdate?: (task: TaskRecord, update: ProgressUpdate) => void;
 }
 
 interface ReviveOptions {
+  webSearch?: LibrarianSearchDispatch;
   onUpdate?: (task: TaskRecord, update: ProgressUpdate) => void;
 }
 
@@ -1180,6 +1183,7 @@ export class TaskManager {
     this.taskOptions.set(task.taskId, {
       allowedReadRoots: permissionRoots.readRoots,
       allowedWriteRoots: permissionRoots.writeRoots,
+      webSearch: reviveOptions.webSearch,
       onUpdate: reviveOptions.onUpdate,
     });
     this.persist(task);
@@ -1424,6 +1428,28 @@ export class TaskManager {
     }
   }
 
+  private async runChildAttempt(options: ChildRunOptions, webSearch?: LibrarianSearchDispatch): Promise<ChildRunResult> {
+    const runChild = this.options.runChild ?? runPaneChild;
+    if (!webSearch || options.role !== "librarian" || !options.profile?.tools.includes("web_search") || options.signal.aborted) {
+      return runChild(options);
+    }
+    let grant: Awaited<ReturnType<typeof openLibrarianSearchBridge>>;
+    try {
+      // This root also appears in blockedReadRoots. Only the extension can
+      // read the grant; the model or a sibling cannot use a file tool for it.
+      grant = await openLibrarianSearchBridge(dirname(this.options.store.dir), webSearch, options.signal);
+    } catch {
+      // Preserve the child's local research tools if IPC is unavailable.
+      // web_search reports the missing capability and never dials on its own.
+      return runChild(options);
+    }
+    try {
+      return await runChild({ ...options, webSearchGrantPath: grant.grantPath });
+    } finally {
+      await grant.close();
+    }
+  }
+
   private async runTask(
     task: TaskRecord,
     signal: AbortSignal,
@@ -1546,7 +1572,7 @@ export class TaskManager {
       this.persist(task);
       this.emitProgress(task, { phase: task.currentPhase }, submitOptions);
 
-      const result = await (this.options.runChild ?? runPaneChild)({
+      const result = await this.runChildAttempt({
         role: task.role,
         taskId: task.taskId,
         prompt: task.prompt,
@@ -1654,7 +1680,7 @@ export class TaskManager {
           const channel = this.followUpChannels.get(task.taskId);
           if (channel?.attemptId === attempt.attemptId) this.followUpChannels.delete(task.taskId);
         },
-      });
+      }, submitOptions.webSearch);
 
       const activeChannel = this.followUpChannels.get(task.taskId);
       if (activeChannel?.attemptId === attempt.attemptId) this.followUpChannels.delete(task.taskId);

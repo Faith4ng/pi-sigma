@@ -3,8 +3,9 @@ import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
-import { decodeHtml, toReadableText } from "./readable-text.ts";
+import { toReadableText } from "./readable-text.ts";
 import { abortable, checkRunning } from "../run-lifecycle.ts";
+import { LIBRARIAN_SEARCH_GRANT_ENV, requestLibrarianSearch } from "../librarian-search-bridge.ts";
 import { boundedResponse, cancelResponse, requestBudget, WebResponseError, type WebResponseLimits } from "./web-response.ts";
 import { createPinnedDispatcher, pinnedFetch as fetch } from "./pinned-web-transport.ts";
 import type { Dispatcher } from "undici";
@@ -12,16 +13,35 @@ import type { Dispatcher } from "undici";
 const MAX_RETURN_CHARS = 300_000;
 const MAX_REDIRECTS = 5;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-const DUCKDUCKGO_ENDPOINT = "https://html.duckduckgo.com/html/";
-const EXA_MCP_ENDPOINT = "https://mcp.exa.ai/mcp";
-const TAVILY_ENDPOINT = "https://api.tavily.com/search";
+const WEB_SEARCH_DEFAULT_LIMIT = 5;
+const WEB_SEARCH_MIN_LIMIT = 1;
+const WEB_SEARCH_MAX_LIMIT = 10;
 
-export const WEB_PROVIDER_ORDER = ["exa", "tavily", "duckduckgo"] as const;
-export type WebProviderName = typeof WEB_PROVIDER_ORDER[number];
+export interface WebSearchBridgeFailure {
+  backend?: string;
+  code: string;
+  message: string;
+}
 
-export interface WebResearchProvider {
-  readonly name: WebProviderName;
-  search(query: string, limit: number, signal?: AbortSignal): Promise<SearchResult[]>;
+export interface WebSearchBridgeRequest {
+  query: string;
+  limit?: number;
+  objective?: string;
+}
+
+export type WebSearchBridgeResult =
+  | { ok: true; backend: string; text: string; failures: readonly WebSearchBridgeFailure[] }
+  | { ok: false; failures: readonly WebSearchBridgeFailure[] };
+
+export type WebSearchBridgeRequester = (
+  grantPath: string,
+  request: WebSearchBridgeRequest,
+  signal?: AbortSignal,
+) => Promise<WebSearchBridgeResult>;
+
+export interface WebSearchToolOptions {
+  requestSearch?: WebSearchBridgeRequester;
+  env?: Readonly<Record<string, string | undefined>>;
 }
 
 export interface SafeFetchResult {
@@ -29,15 +49,6 @@ export interface SafeFetchResult {
   finalUrl: string;
   redirects: number;
   body: { bytes: number; truncated: boolean };
-}
-
-export interface SearchExecution {
-  results: SearchResult[];
-  provider: WebProviderName;
-  failures: Array<{
-    provider: WebProviderName;
-    category: WebFailureCategory;
-  }>;
 }
 
 type SafeRedirectScope = "any-public" | "same-origin";
@@ -52,7 +63,7 @@ export class WebFetchPolicyError extends Error {
   }
 }
 
-export type WebFailureCategory = "policy" | "dns" | "timeout" | "tls" | "http" | "network" | "auth" | "rate_limit";
+export type WebFailureCategory = "policy" | "dns" | "timeout" | "tls" | "http" | "network";
 
 class WebRequestError extends Error {
   readonly category: WebFailureCategory;
@@ -88,24 +99,27 @@ const resolveHostAddresses: WebHostResolver = async (hostname) => {
 const searchParameters = Type.Object({
   query: Type.String({ description: "Search query" }),
   limit: Type.Optional(Type.Number({ description: "Maximum results, default 5" })),
+  objective: Type.Optional(Type.String({ description: "Optional research objective" })),
 });
 
 const fetchParameters = Type.Object({
   url: Type.String({ description: "HTTP or HTTPS URL" }),
 });
 
-const webSearch = makeSearchTool("web_search", "Web Search", "Search the configured guarded provider chain; returns titles, URLs, and snippets.");
+const webSearch = createWebSearchTool();
 const webFetch = makeFetchTool("web_fetch", "Web Fetch", "Fetch an HTTP(S) page and return readable text for source verification.");
 
-function makeSearchTool(name: string, label: string, description: string) {
+export function createWebSearchTool(options: WebSearchToolOptions = {}) {
+  const requestSearch: WebSearchBridgeRequester = options.requestSearch
+    ?? ((grantPath, request, signal) => requestLibrarianSearch(grantPath, request, signal));
   return defineTool({
-    name,
-    label,
-    description,
+    name: "web_search",
+    label: "Web Search",
+    description: "Search the web using the owning Pi session's approved search backend; returns web results and backend diagnostics.",
     parameters: searchParameters,
     // Read-style card: folded shows only the call line, expanded shows the result.
     renderCall(args, theme) {
-      return new Text(`${theme.fg("toolTitle", theme.bold(name))} ${theme.fg("accent", JSON.stringify(args.query))}`, 0, 0);
+      return new Text(`${theme.fg("toolTitle", theme.bold("web_search"))} ${theme.fg("accent", JSON.stringify(args.query))}`, 0, 0);
     },
     renderResult(result, { expanded }, theme, context) {
       if (!expanded && !context.isError) return new Text("", 0, 0);
@@ -116,34 +130,137 @@ function makeSearchTool(name: string, label: string, description: string) {
       return new Text(`\n${theme.fg("toolOutput", text)}`, 0, 0);
     },
     async execute(_toolCallId, params, signal) {
-      const limit = Math.max(1, Math.min(10, Math.floor(params.limit ?? 5)));
+      if (signal?.aborted) throw abortReason(signal);
+      const query = typeof params?.query === "string" ? params.query.trim() : "";
+      if (!query) throw new Error("web_search requires a non-empty query");
+      const limit = normalizeSearchLimit(params?.limit);
+      const objective = typeof params?.objective === "string" ? params.objective.trim() : "";
+      const env = options.env ?? process.env;
+      const grantPath = env[LIBRARIAN_SEARCH_GRANT_ENV]?.trim() ?? "";
+      if (!grantPath) throw new Error("web_search is unavailable: this attempt has no librarian search grant. Start or resume it from a Pi Sigma parent with a search backend configured.");
+      const request: WebSearchBridgeRequest = objective
+        ? { query, limit, objective }
+        : { query, limit };
+      throwIfAborted(signal);
+      let result: WebSearchBridgeResult;
       try {
-        const preferredProvider = configuredWebProvider();
-        const execution = await searchWithFallback(preferredProvider, params.query, limit, signal);
-        const results = execution.results.slice(0, limit);
-        const confidence = searchConfidence(params.query, results);
-        const formatted = results.map(formatSearchResult).join("\n\n");
-        const fallbackNotice = execution.failures.length > 0
-          ? `${execution.failures.map((failure) => providerFallbackNotice(failure.provider, failure.category, execution.provider)).join("\n")}\n\n`
-          : "";
-        return {
-          content: [{ type: "text", text: results.length > 0
-            ? `${fallbackNotice}${confidence === "low" ? "[Pi Sigma: low-confidence search results; verify relevance before relying on them]\n\n" : ""}${formatted}`
-            : `${fallbackNotice}No web results found.` }],
-          details: {
-            query: params.query,
-            preferredProvider,
-            provider: execution.provider,
-            failures: execution.failures,
-            results,
-            confidence,
-          },
-        };
+        result = await requestSearch(grantPath, request, signal);
       } catch (error) {
-        throw normalizeWebError(error, "");
+        if (signal?.aborted) throw abortReason(signal, error);
+        throw new Error(`web_search failed: librarian search request failed (${safeErrorCode(error)})`);
       }
+      throwIfAborted(signal);
+      const raw = result as unknown as Record<string, unknown> | null | undefined;
+      if (!raw || typeof raw !== "object" || typeof raw.ok !== "boolean") {
+        throw new Error("web_search failed: librarian search returned an invalid response");
+      }
+      const backend = safeLabel(raw.backend, "unknown", 64);
+      const failures = sanitizeFailures(raw.failures, query, grantPath);
+      const noResultsOnly = raw.ok !== true
+        && failures.length > 0
+        && failures.every((failure) => failure.code === "no-results");
+      if (raw.ok !== true && !noResultsOnly) {
+        throw new Error(`web_search failed: ${formatFailureList(failures)}`);
+      }
+      const text = typeof raw.text === "string" ? raw.text : "";
+      const diagnostics = failures.length > 0
+        ? raw.ok === true
+          ? formatFallbackDiagnostics(failures, backend)
+          : formatNoResultsDiagnostics(failures)
+        : "";
+      const empty = text.trim().length === 0;
+      const body = empty ? "No web results found." : text;
+      return {
+        content: [{ type: "text", text: diagnostics ? `${diagnostics}\n\n${body}` : body }],
+        details: { backend, failures, empty },
+      };
     },
   });
+}
+
+function normalizeSearchLimit(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return WEB_SEARCH_DEFAULT_LIMIT;
+  return Math.max(WEB_SEARCH_MIN_LIMIT, Math.min(WEB_SEARCH_MAX_LIMIT, Math.floor(value)));
+}
+
+function abortReason(signal: AbortSignal, fallback?: unknown): unknown {
+  return signal.reason ?? fallback ?? new DOMException("The operation was aborted.", "AbortError");
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortReason(signal);
+}
+
+function safeLabel(value: unknown, fallback: string, max: number): string {
+  if (typeof value !== "string") return fallback;
+  const cleaned = value
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/[^A-Za-z0-9_.:-]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, max);
+  return cleaned || fallback;
+}
+
+function safeErrorCode(error: unknown): string {
+  if (!error || typeof error !== "object") return "bridge_error";
+  const value = error as { code?: unknown; name?: unknown };
+  const raw = typeof value.code === "string" && value.code.trim()
+    ? value.code
+    : typeof value.name === "string" && value.name.trim()
+      ? value.name
+      : "bridge_error";
+  return safeLabel(raw, "bridge_error", 64);
+}
+
+function sanitizeFailures(raw: unknown, query: string, grantPath: string): WebSearchBridgeFailure[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((entry): WebSearchBridgeFailure[] => {
+    if (!entry || typeof entry !== "object") return [];
+    const value = entry as Record<string, unknown>;
+    return [{
+      ...(typeof value.backend === "string" && value.backend.trim()
+        ? { backend: safeLabel(value.backend, "unknown", 64) }
+        : {}),
+      code: safeLabel(value.code, "error", 64),
+      message: sanitizeDiagnostic(typeof value.message === "string" ? value.message : "", query, grantPath),
+    }];
+  });
+}
+
+function sanitizeDiagnostic(value: string, query: string, grantPath: string): string {
+  let text = value.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+  text = text.replace(/https?:\/\/[^\s"'<>]+/gi, "[url]");
+  const secrets = [grantPath, query, safeEncode(query)]
+    .filter((secret): secret is string => Boolean(secret));
+  for (const secret of secrets) text = text.split(secret).join("[redacted]");
+  return text.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 240);
+}
+
+function safeEncode(value: string): string {
+  try {
+    return encodeURIComponent(value);
+  } catch {
+    return "";
+  }
+}
+
+function formatFailureLine(failure: WebSearchBridgeFailure): string {
+  const label = failure.backend ?? "unknown backend";
+  return `${label} [${failure.code}]${failure.message ? `: ${failure.message}` : ""}`;
+}
+
+function formatFailureList(failures: readonly WebSearchBridgeFailure[]): string {
+  return failures.length > 0
+    ? failures.map(formatFailureLine).join("; ")
+    : "librarian search backend failed";
+}
+
+function formatFallbackDiagnostics(failures: readonly WebSearchBridgeFailure[], servedBy: string): string {
+  return `[Pi Sigma: librarian search fallback; served by ${servedBy}] ${formatFailureList(failures)}`;
+}
+
+function formatNoResultsDiagnostics(failures: readonly WebSearchBridgeFailure[]): string {
+  return `[Pi Sigma: librarian search returned no results] ${formatFailureList(failures)}`;
 }
 
 function makeFetchTool(name: string, label: string, description: string) {
@@ -183,234 +300,6 @@ function makeFetchTool(name: string, label: string, description: string) {
       }
     },
   });
-}
-
-class DuckDuckGoProvider implements WebResearchProvider {
-  readonly name = "duckduckgo" as const;
-  readonly #options: WebProviderOptions;
-
-  constructor(options: WebProviderOptions = {}) {
-    this.#options = options;
-  }
-
-  async search(query: string, _limit: number, signal?: AbortSignal): Promise<SearchResult[]> {
-    const endpoint = `${DUCKDUCKGO_ENDPOINT}?q=${encodeURIComponent(query)}`;
-    const response = (await fetchSafeUrl(
-      endpoint,
-      signal,
-      this.#options.fetchImpl ?? fetch,
-      this.#options.resolveHost ?? resolveHostAddresses,
-      this.#options.policy ?? parseEgressTrustPolicy(),
-      {}, "any-public", { ...this.#options.requestLimits, truncate: false },
-    )).response;
-    if (!response.ok) { cancelResponse(response); throw new WebRequestError(`web search returned HTTP ${response.status}`, "http"); }
-    return parseDuckDuckGo(await response.text());
-  }
-}
-
-export interface WebProviderOptions {
-  requestLimits?: WebResponseLimits;
-  fetchImpl?: typeof fetch;
-  resolveHost?: WebHostResolver;
-  policy?: EgressTrustPolicy;
-  env?: Readonly<Record<string, string | undefined>>;
-}
-
-export type ExaProviderOptions = WebProviderOptions;
-
-interface ExaMcpContext {
-  requestLimits?: WebResponseLimits;
-  fetchImpl: typeof fetch;
-  resolveHost: WebHostResolver;
-  policy: EgressTrustPolicy;
-  env: Readonly<Record<string, string | undefined>>;
-  sessionId?: string;
-  sessionPromise?: Promise<void>;
-  initialized: boolean;
-}
-
-class TavilyProvider implements WebResearchProvider {
-  readonly name = "tavily" as const;
-  readonly #options: WebProviderOptions;
-
-  constructor(options: WebProviderOptions = {}) {
-    this.#options = options;
-  }
-
-  async search(query: string, limit: number, signal?: AbortSignal): Promise<SearchResult[]> {
-    const key = tavilyApiKey(this.#options.env);
-    if (!key) throw new WebRequestError("Tavily requires TAVILY_API_KEY", "auth");
-    const fetched = await fetchSafeUrl(
-      TAVILY_ENDPOINT,
-      signal,
-      this.#options.fetchImpl ?? fetch,
-      this.#options.resolveHost ?? resolveHostAddresses,
-      this.#options.policy ?? parseEgressTrustPolicy(),
-      {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
-        body: JSON.stringify({
-          query,
-          max_results: limit,
-          search_depth: "basic",
-          include_answer: false,
-          include_raw_content: false,
-        }),
-      },
-      "same-origin",
-      { ...this.#options.requestLimits, truncate: false },
-    );
-    const raw = await fetched.response.text();
-    let payload: unknown;
-    try {
-      payload = JSON.parse(raw);
-    } catch {
-      payload = undefined;
-    }
-    // Parse successful results before inspecting text for failure keywords: result
-    // content can legitimately discuss authorization, quotas, or rate limits.
-    if (fetched.response.ok && isRecord(payload) && Array.isArray(payload.results)) {
-      return payload.results.flatMap((entry): SearchResult[] => {
-        if (!isRecord(entry) || typeof entry.url !== "string" || !entry.url) return [];
-        const title = (typeof entry.title === "string" && entry.title ? entry.title : entry.url).slice(0, 150);
-        const snippet = typeof entry.content === "string" ? entry.content.replace(/\s+/g, " ").trim().slice(0, 300) : undefined;
-        return [{ title, url: entry.url, snippet }];
-      });
-    }
-    const failureText = raw.slice(0, 500);
-    const category = fetched.response.status === 401 || fetched.response.status === 403 || looksLikeTavilyAuthFailure(failureText)
-      ? "auth"
-      : fetched.response.status === 429 || looksLikeTavilyRateLimit(failureText)
-        ? "rate_limit"
-        : "http";
-    if (!fetched.response.ok) {
-      throw new WebRequestError(`Tavily returned HTTP ${fetched.response.status}: ${raw.slice(0, 200)}`, category);
-    }
-    throw new WebRequestError(`Tavily returned invalid results: ${raw.slice(0, 200)}`, category);
-  }
-}
-
-class ExaProvider implements WebResearchProvider {
-  readonly name = "exa" as const;
-  readonly #context: ExaMcpContext;
-
-  constructor(options: ExaProviderOptions = {}) {
-    this.#context = {
-      fetchImpl: options.fetchImpl ?? fetch,
-      resolveHost: options.resolveHost ?? resolveHostAddresses,
-      policy: options.policy ?? parseEgressTrustPolicy(),
-      env: options.env ?? process.env,
-      initialized: false,
-      requestLimits: options.requestLimits,
-    };
-  }
-
-  async search(query: string, limit: number, signal?: AbortSignal): Promise<SearchResult[]> {
-    const payload = await exaMcpRequest(this.#context, "tools/call", {
-      name: "web_search_exa",
-      arguments: { query, numResults: limit },
-    }, signal);
-    const raw = mcpText(payload);
-    // Parse first: a successful answer may legitimately mention 401, "unauthorized",
-    // "rate limit" or "quota" in its result text, and classifying on raw text before
-    // parsing would turn those searches into a silent DuckDuckGo fallback.
-    const results = parseExaSearchResults(raw);
-    if (results.length > 0) return results;
-    const failureText = `${raw}\n${safeJson(payload)}`;
-    if (looksLikeExaAuthFailure(failureText)) {
-      throw new WebRequestError("Exa API key was rejected (401); check EXA_API_KEY", "auth");
-    }
-    if (looksLikeExaRateLimit(failureText)) {
-      throw new WebRequestError("Exa rate limit or quota was exhausted; configure EXA_API_KEY or check its credits", "rate_limit");
-    }
-    if (isRecord(payload) && payload.isError === true) {
-      const detail = raw.slice(0, 500) || "unknown tool error";
-      throw new WebRequestError(`Exa MCP search failed: ${detail}`, "network");
-    }
-    if (looksLikeExaServiceFailure(failureText)) {
-      throw new WebRequestError("Exa MCP reported an unavailable service", "http");
-    }
-    return results;
-  }
-}
-
-export function configuredWebProvider(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): WebProviderName {
-  const value = env.PI_SIGMA_WEB_PROVIDER?.trim().toLowerCase();
-  if (!value) return "exa";
-  if ((WEB_PROVIDER_ORDER as readonly string[]).includes(value)) return value as WebProviderName;
-  throw new WebFetchPolicyError(`invalid PI_SIGMA_WEB_PROVIDER: ${value}; legal values are ${WEB_PROVIDER_ORDER.join(" | ")}`);
-}
-
-export function tavilyApiKey(env: Readonly<Record<string, string | undefined>> = process.env): string {
-  return env.TAVILY_API_KEY?.trim() ?? "";
-}
-
-export function providerOrder(
-  requested: WebProviderName,
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): WebProviderName[] {
-  return [requested, ...WEB_PROVIDER_ORDER.filter((name) => name !== requested)]
-    .filter((name) => name !== "tavily" || Boolean(tavilyApiKey(env)));
-}
-
-export function createWebResearchProvider(
-  name: WebProviderName = configuredWebProvider(),
-  options: WebProviderOptions = {},
-): WebResearchProvider {
-  if (name === "exa") return new ExaProvider(options);
-  if (name === "tavily") return new TavilyProvider(options);
-  return new DuckDuckGoProvider(options);
-}
-
-export function exaApiKey(env: Readonly<Record<string, string | undefined>> = process.env): string {
-  return env.EXA_API_KEY?.trim() ?? "";
-}
-
-export function providerFallbackNotice(
-  failedProvider: WebProviderName,
-  category: WebFailureCategory,
-  servedBy: WebProviderName,
-): string {
-  const advice = category === "auth"
-    ? ` Check or replace ${failedProvider === "tavily" ? "TAVILY_API_KEY" : "EXA_API_KEY"}.`
-    : category === "rate_limit"
-      ? ` Configure ${failedProvider === "tavily" ? "TAVILY_API_KEY" : "EXA_API_KEY"} or check its quota/credits.`
-      : "";
-  return `[Pi Sigma: ${failedProvider} failed (${category}); served by ${servedBy}]${advice}`;
-}
-
-export async function searchWithFallback(
-  preferredProvider: WebProviderName,
-  query: string,
-  limit: number,
-  signal?: AbortSignal,
-  options: WebProviderOptions = {},
-): Promise<SearchExecution> {
-  const env = options.env ?? process.env;
-  const order = providerOrder(preferredProvider, env);
-  const failures: SearchExecution["failures"] = [];
-  for (let index = 0; index < order.length; index += 1) {
-    const provider = order[index];
-    try {
-      const results = await createWebResearchProvider(provider, options).search(query, limit, signal);
-      if (results.length > 0 || index === order.length - 1) return { provider, results, failures };
-    } catch (error) {
-      if (signal?.aborted || isAbortError(error)) throw error;
-      const normalized = normalizeWebError(error, providerEndpoint(provider, query));
-      failures.push({ provider, category: normalized.category });
-    }
-  }
-  const detail = failures.map(({ provider, category }) => `${provider} [${category}]`).join("; ");
-  const lastCategory = failures.at(-1)?.category ?? "network";
-  throw new WebFetchPolicyError(`web search failed: ${detail}`, lastCategory);
-}
-
-function providerEndpoint(provider: WebProviderName, query: string): string {
-  if (provider === "exa") return EXA_MCP_ENDPOINT;
-  if (provider === "tavily") return TAVILY_ENDPOINT;
-  return `${DUCKDUCKGO_ENDPOINT}?q=${encodeURIComponent(query)}`;
 }
 
 /** Validate the URL and every address its hostname currently resolves to. */
@@ -530,148 +419,6 @@ export async function fetchSafeUrl(
     redirects += 1;
   }
   } catch (error) { budget.dispose(); throw error; }
-}
-
-interface ExaMcpResponse {
-  payload: unknown;
-  sessionId?: string;
-}
-
-async function exaMcpRequest(context: ExaMcpContext, method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
-  await ensureExaSession(context, signal);
-  const body = JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method, params });
-  const headers = exaMcpHeaders(context.env);
-  if (context.sessionId) headers.set("mcp-session-id", context.sessionId);
-
-  const fetched = await fetchSafeUrl(
-    EXA_MCP_ENDPOINT,
-    signal,
-    context.fetchImpl,
-    context.resolveHost,
-    context.policy,
-    { method: "POST", headers, body },
-    "same-origin",
-    { ...context.requestLimits, truncate: false },
-  );
-  assertExaHttpOk(fetched.response);
-
-  const response = parseMcpEnvelope(await fetched.response.text());
-  const responseSessionId = fetched.response.headers.get("mcp-session-id") ?? undefined;
-  if (responseSessionId) context.sessionId = responseSessionId;
-  if (isRecord(response) && response.error) {
-    const detail = isRecord(response.error) && typeof response.error.message === "string"
-      ? response.error.message
-      : "unknown MCP error";
-    throw new WebRequestError(`Exa MCP error: ${detail}`, "network");
-  }
-  return isRecord(response) && "result" in response ? response.result : response;
-}
-
-async function ensureExaSession(context: ExaMcpContext, signal?: AbortSignal): Promise<void> {
-  if (context.initialized) return;
-  if (!context.sessionPromise) {
-    context.sessionPromise = (async () => {
-      const initialized = await exaMcpRequestWithoutSession(context, "initialize", {
-        protocolVersion: "2025-03-26",
-        capabilities: {},
-        clientInfo: { name: "pi-sigma", version: "0.1" },
-      }, signal);
-      const result = initialized.payload;
-      const sessionFromBody = isRecord(result) && typeof result.sessionId === "string" ? result.sessionId : undefined;
-      context.sessionId = initialized.sessionId ?? sessionFromBody;
-      context.initialized = true;
-    })().finally(() => {
-      context.sessionPromise = undefined;
-    });
-  }
-  await abortable(context.sessionPromise, signal);
-  checkRunning(signal);
-}
-
-async function exaMcpRequestWithoutSession(
-  context: ExaMcpContext,
-  method: string,
-  params: Record<string, unknown>,
-  signal?: AbortSignal,
-): Promise<ExaMcpResponse> {
-  const body = JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method, params });
-  const headers = exaMcpHeaders(context.env);
-  const fetched = await fetchSafeUrl(
-    EXA_MCP_ENDPOINT,
-    signal,
-    context.fetchImpl,
-    context.resolveHost,
-    context.policy,
-    { method: "POST", headers, body },
-    "same-origin",
-    { ...context.requestLimits, truncate: false },
-  );
-  assertExaHttpOk(fetched.response);
-  const payload = parseMcpEnvelope(await fetched.response.text());
-  const responseSessionId = fetched.response.headers.get("mcp-session-id") ?? undefined;
-  if (isRecord(payload) && payload.error) {
-    const detail = isRecord(payload.error) && typeof payload.error.message === "string"
-      ? payload.error.message
-      : "unknown MCP error";
-    throw new WebRequestError(`Exa MCP error: ${detail}`, "network");
-  }
-  return { payload: isRecord(payload) && "result" in payload ? payload.result : payload, sessionId: responseSessionId };
-}
-
-function exaMcpHeaders(env: Readonly<Record<string, string | undefined>>): Headers {
-  const headers = new Headers({
-    "content-type": "application/json",
-    accept: "application/json, text/event-stream",
-  });
-  const key = exaApiKey(env);
-  if (key) headers.set("authorization", `Bearer ${key}`);
-  return headers;
-}
-
-function assertExaHttpOk(response: Response): void {
-  if (response.ok) return;
-  cancelResponse(response);
-  const auth = response.status === 401 || response.status === 403;
-  throw new WebRequestError(
-    auth ? "Exa API key was rejected; check EXA_API_KEY" : `Exa MCP returned HTTP ${response.status}`,
-    auth ? "auth" : "http",
-  );
-}
-
-function parseMcpEnvelope(raw: string): unknown {
-  const events: unknown[] = [];
-  for (const line of raw.split(/\r?\n/)) {
-    if (!line.startsWith("data:")) continue;
-    try {
-      events.push(JSON.parse(line.slice("data:".length).trim()));
-    } catch {
-      // Ignore non-JSON SSE comments and partial events.
-    }
-  }
-  const responseEvent = [...events].reverse().find((event) => isRecord(event) && ("result" in event || "error" in event));
-  if (responseEvent) return responseEvent;
-  if (events.length > 0) return events.at(-1);
-  try {
-    return JSON.parse(raw);
-  } catch {
-    throw new WebRequestError("Exa MCP returned an invalid JSON response", "network");
-  }
-}
-
-function mcpText(payload: unknown): string {
-  if (typeof payload === "string") return payload;
-  if (!isRecord(payload)) return "";
-  const content = payload.content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .filter((part): part is Record<string, unknown> => isRecord(part))
-    .map((part) => typeof part.text === "string" ? part.text : "")
-    .filter(Boolean)
-    .join("\n");
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
 
 export function isBlockedHostname(hostname: string): boolean {
@@ -845,11 +592,6 @@ export function normalizeWebError(error: unknown, input: string): WebFetchPolicy
   return new WebFetchPolicyError(`web request failed [${category}] host=${host}: ${detail}`, category);
 }
 
-function isAbortError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  return error.name === "AbortError" || /\babort(?:ed)?\b/i.test(error.message);
-}
-
 function webHost(input: string): string {
   try {
     return new URL(input).hostname || "unknown";
@@ -927,124 +669,5 @@ export default function registerLibrarianTools(pi: ExtensionAPI): void {
   // error and corrects itself.
   pi.registerTool(webSearch);
   pi.registerTool(webFetch);
-}
-
-export interface SearchResult {
-  title: string;
-  url: string;
-  snippet?: string;
-  published?: string;
-}
-
-function parseDuckDuckGo(html: string): SearchResult[] {
-  const results: SearchResult[] = [];
-  const pattern = /<a[^>]*class=["'][^"']*result__a[^"']*["'][^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(html)) !== null) {
-    const url = decodeRedirectUrl(match[1]);
-    const title = cleanHtml(match[2]);
-    if (!title || !url) continue;
-    const tail = html.slice(match.index, match.index + 5000);
-    const snippetMatch = tail.match(/class=["'][^"']*result__snippet[^"']*["'][^>]*>([\s\S]*?)<\/a?>/i);
-    results.push({ title, url, snippet: snippetMatch ? cleanHtml(snippetMatch[1]) : undefined });
-  }
-  return results;
-}
-
-function parseExaSearchResults(raw: string): SearchResult[] {
-  const results: SearchResult[] = [];
-  const blocks = raw.split(/\n---\n/).filter(Boolean);
-  for (const block of blocks) {
-    const titleMatch = block.match(/^Title:\s*(.+)$/m);
-    const urlMatch = block.match(/^URL:\s*(.+)$/m);
-    if (!titleMatch || !urlMatch) continue;
-
-    const title = titleMatch[1].trim();
-    const url = urlMatch[1].trim();
-    if (!title || !url) continue;
-
-    const publishedMatch = block.match(/^Published:\s*(.+)$/m);
-    const highlightsStart = block.indexOf("Highlights:");
-    let snippet: string | undefined;
-    if (highlightsStart !== -1) {
-      const highlightLines = block
-        .slice(highlightsStart + "Highlights:".length)
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => line && line !== "..." && line.length > 20);
-      snippet = highlightLines[0]?.slice(0, 150);
-    }
-    results.push({
-      title,
-      url,
-      snippet,
-      published: publishedMatch?.[1].trim(),
-    });
-  }
-  return results;
-}
-
-function looksLikeTavilyAuthFailure(raw: string): boolean {
-  return /\b(?:invalid\s+api\s+key|unauthorized|forbidden)\b/i.test(raw);
-}
-
-function looksLikeTavilyRateLimit(raw: string): boolean {
-  return /(?:rate[ -]?limit|quota|credits?|exhausted)/i.test(raw);
-}
-
-function looksLikeExaAuthFailure(raw: string): boolean {
-  return /\b(?:401|invalid\s+api\s+key|unauthorized|forbidden)\b/i.test(raw);
-}
-
-function looksLikeExaRateLimit(raw: string): boolean {
-  return /(?:rateLimited|rate[ -]?limit(?:ed)?|quota|credits?|exhausted)/i.test(raw);
-}
-
-function looksLikeExaServiceFailure(raw: string): boolean {
-  return !raw.trim()
-    || /\b(?:429|api\s*key|credits?|exhausted|forbidden|insufficient|quota|rate[ -]?limit(?:ed)?|too many requests|unauthorized|unavailable)\b/i.test(raw);
-}
-
-function safeJson(value: unknown): string {
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return "";
-  }
-}
-
-function decodeRedirectUrl(raw: string): string {
-  const decoded = decodeHtml(raw);
-  try {
-    const url = new URL(decoded, "https://duckduckgo.com");
-    const redirected = url.searchParams.get("uddg");
-    return redirected ? decodeURIComponent(redirected) : decoded;
-  } catch {
-    return decoded;
-  }
-}
-
-function cleanHtml(raw: string): string {
-  return decodeHtml(raw.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim());
-}
-
-function formatSearchResult(result: SearchResult): string {
-  return [
-    result.title,
-    `URL: ${result.url}`,
-    result.published && result.published !== "N/A" ? `Published: ${result.published.slice(0, 10)}` : "",
-    result.snippet ? `Snippet: ${result.snippet}` : "",
-  ].filter(Boolean).join("\n");
-}
-
-function searchConfidence(query: string, results: readonly SearchResult[]): "normal" | "low" {
-  if (results.length === 0) return "low";
-  const terms = query.toLowerCase().split(/\s+/).map((term) => term.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "")).filter((term) => Array.from(term).length >= 2);
-  if (terms.length === 0) return "low";
-  const relevant = results.filter((result) => {
-    const haystack = `${result.title} ${result.url} ${result.snippet ?? ""}`.toLowerCase();
-    return terms.some((term) => haystack.includes(term));
-  }).length;
-  return relevant >= Math.max(1, Math.ceil(results.length / 3)) ? "normal" : "low";
 }
 

@@ -37,7 +37,8 @@ import {
   toPaneLabel,
 } from "./herdr.ts";
 import { claimTab, classifyClaim, pruneTabClaims, readTabClaim, releaseTabClaim } from "./tab-claims.ts";
-import { doneGraceMs as configDoneGraceMs, egressTrust, finishedPaneTtlMs, trustedEgressCidrs, webProvider } from "./config.ts";
+import { doneGraceMs as configDoneGraceMs, egressTrust, finishedPaneTtlMs, trustedEgressCidrs } from "./config.ts";
+import { LIBRARIAN_SEARCH_GRANT_ENV } from "./librarian-search-bridge.ts";
 import { installedChildPiGate, PI_GATE_NPM_SHELL_ENV } from "./child-pi-gate.ts";
 import { decodeBlockedSignal, withWaitingMark } from "./blocked-policy.ts";
 // The wire format of the generation token has exactly one home — the child side
@@ -773,19 +774,15 @@ export function childEnv(options: ChildRunOptions, agentDir?: string): Record<st
     // the child would leave half of the feature on by accident.
     PI_SIGMA_TOOL_INFLIGHT: process.env.PI_SIGMA_TOOL_INFLIGHT ?? "",
     PI_SIGMA_TOOL_INFLIGHT_MAX_MS: process.env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS ?? "",
-    // Librarian egress trust is a *parent* decision: both explicit IPv4/IPv6
-    // CIDRs and proxy mode are forwarded because `createChildTab` supplies an
-    // explicit env map. Web credentials and the web provider selection are
-    // likewise selected by the parent, sent only to librarians, and cannot be
-    // added by a child session itself.
-    // Resolved here rather than copied raw: the parent is the only side that can
-    // see the settings document, and the child keeps its env-only reader.
-    PI_SIGMA_TRUSTED_EGRESS_CIDRS: trustedEgressCidrs(),
-    PI_SIGMA_EGRESS_TRUST: egressTrust(),
     ...(options.role === "librarian" ? {
-      EXA_API_KEY: process.env.EXA_API_KEY ?? "",
-      TAVILY_API_KEY: process.env.TAVILY_API_KEY ?? "",
-      PI_SIGMA_WEB_PROVIDER: webProvider(),
+      // This guard is for arbitrary-URL web_fetch, not the parent's MCP search.
+      PI_SIGMA_TRUSTED_EGRESS_CIDRS: trustedEgressCidrs(),
+      PI_SIGMA_EGRESS_TRUST: egressTrust(),
+      // Herdr passes --env on a CLI. Only the path to a mode-0600 grant in
+      // protected state goes here; no provider keys or bearer bytes.
+      ...(options.webSearchGrantPath && childToolBoundary(options).includes("web_search")
+        ? { [LIBRARIAN_SEARCH_GRANT_ENV]: options.webSearchGrantPath }
+        : {}),
     } : {}),
   };
 }

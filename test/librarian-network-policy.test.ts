@@ -2,141 +2,262 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   assertSafeWebUrl,
-  createWebResearchProvider,
-  exaApiKey,
-  providerFallbackNotice,
+  createWebSearchTool,
   isBlockedIp,
   parseEgressTrustPolicy,
   WebFetchPolicyError,
   type EgressTrustPolicy,
+  type WebSearchBridgeRequest,
+  type WebSearchBridgeResult,
 } from "../runtime/child/librarian-tools.ts";
 
 const empty = (): EgressTrustPolicy => parseEgressTrustPolicy({});
-const publicResolver = async () => ["93.184.216.34"];
+const GRANT_PATH = "/private/attempts/attempt-1/librarian-search-grant";
+const grantEnv = { PI_SIGMA_LIBRARIAN_SEARCH_GRANT: GRANT_PATH };
 
-function mcpResponse(result: unknown, session = false): Response {
-  return new Response(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: 1, result })}\n\n`, {
-    status: 200,
-    headers: session ? { "mcp-session-id": "offline-test-session" } : {},
-  });
+interface RecordedCall {
+  grantPath: string;
+  request: WebSearchBridgeRequest;
+  signal?: AbortSignal;
 }
 
-function exaFetch(responses: Response[], captured: Headers[]): typeof fetch {
-  return (async (_input: string | URL | Request, init?: RequestInit) => {
-    captured.push(new Headers(init?.headers));
-    const response = responses.shift();
-    assert.ok(response, "unexpected MCP request");
-    return response;
-  }) as typeof fetch;
+function makeTool(
+  responder: WebSearchBridgeResult | (() => Promise<WebSearchBridgeResult>),
+  calls: RecordedCall[] = [],
+  env: Readonly<Record<string, string | undefined>> = grantEnv,
+) {
+  const tool = createWebSearchTool({
+    env,
+    requestSearch: async (grantPath, request, signal) => {
+      calls.push({ grantPath, request, signal });
+      return typeof responder === "function" ? responder() : responder;
+    },
+  });
+  return { tool, calls };
 }
 
-test("exaApiKey trims configured values and treats blank values as absent", () => {
-  assert.equal(exaApiKey({ EXA_API_KEY: "  test-key-not-real  " }), "test-key-not-real");
-  assert.equal(exaApiKey({ EXA_API_KEY: "   " }), "");
-  assert.equal(exaApiKey({}), "");
+function executeSearch(tool: unknown, params: Record<string, unknown>, signal?: AbortSignal): Promise<any> {
+  return (tool as {
+    execute: (id: string, params: Record<string, unknown>, signal?: AbortSignal) => Promise<any>;
+  }).execute("call-1", params, signal);
+}
+
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+test("web_search sends only query, clamped limit, and optional objective through the private grant", async () => {
+  const calls: RecordedCall[] = [];
+  const { tool } = makeTool({
+    ok: true,
+    backend: "exa",
+    text: "Title: Pi Sigma\nURL: https://results.example/pi-sigma",
+    failures: [],
+  }, calls);
+  const controller = new AbortController();
+  const result = await executeSearch(tool, {
+    query: "  pi sigma  ",
+    limit: 2.9,
+    objective: "  verify docs  ",
+    url: "https://should-not-forward.example/",
+    provider: "tavily",
+    grantPath: "/evil/grant",
+  }, controller.signal);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.grantPath, GRANT_PATH);
+  assert.equal(calls[0]!.signal, controller.signal);
+  assert.deepEqual(calls[0]!.request, { query: "pi sigma", limit: 2, objective: "verify docs" });
+  assert.match(result.content[0].text, /Title: Pi Sigma/);
+  assert.deepEqual(result.details, { backend: "exa", failures: [], empty: false });
+  const details = JSON.stringify(result.details);
+  assert.doesNotMatch(details, /pi sigma/);
+  assert.doesNotMatch(details, /search-grant/);
 });
 
-test("Exa initialize and tools/call both use the configured authorization header", async () => {
-  const captured: Headers[] = [];
-  const provider = createWebResearchProvider("exa", {
-    env: { EXA_API_KEY: " test-key-not-real " },
-    fetchImpl: exaFetch([
-      mcpResponse({ protocolVersion: "2025-03-26" }, true),
-      mcpResponse({ content: [{ type: "text", text: "Title: Pi Sigma\nURL: https://example.test/pi-sigma" }] }),
-    ], captured),
-    resolveHost: publicResolver,
-    policy: empty(),
-  });
-  assert.equal((await provider.search("pi-sigma", 2)).length, 1);
-  assert.equal(captured.length, 2);
-  for (const headers of captured) assert.equal(headers.get("authorization"), "Bearer test-key-not-real");
+test("web_search schema exposes only query, limit, and optional objective", () => {
+  const { tool } = makeTool({ ok: true, backend: "exa", text: "ok", failures: [] });
+  const schema = (tool as any).parameters;
+  assert.deepEqual(Object.keys(schema.properties).sort(), ["limit", "objective", "query"]);
+  assert.equal(schema.properties.query.type, "string");
+  assert.equal(schema.properties.limit.type, "number");
+  assert.equal(schema.properties.objective.type, "string");
+  assert.deepEqual([...(schema.required ?? [])], ["query"]);
 });
 
-test("Exa initialize and tools/call omit authorization when no key is configured", async () => {
-  const captured: Headers[] = [];
-  const provider = createWebResearchProvider("exa", {
-    env: { EXA_API_KEY: "  " },
-    fetchImpl: exaFetch([
-      mcpResponse({ protocolVersion: "2025-03-26" }, true),
-      mcpResponse({ content: [{ type: "text", text: "Title: Result\nURL: https://example.test/result" }] }),
-    ], captured),
-    resolveHost: publicResolver,
-    policy: empty(),
-  });
-  await provider.search("result", 1);
-  assert.equal(captured.length, 2);
-  for (const headers of captured) assert.equal(headers.has("authorization"), false);
+test("web_search clamps limits to 1..10 and omits blank objectives", async () => {
+  const calls: RecordedCall[] = [];
+  const { tool } = makeTool({ ok: true, backend: "exa", text: "ok", failures: [] }, calls);
+  const cases: Array<[number | undefined, number]> = [
+    [undefined, 5], [Number.NaN, 5], [Number.POSITIVE_INFINITY, 5],
+    [-4, 1], [0, 1], [1.9, 1], [2, 2], [10, 10], [99, 10],
+  ];
+  for (const [limit, expected] of cases) {
+    const params: Record<string, unknown> = { query: "limit check" };
+    if (limit !== undefined) params.limit = limit;
+    await executeSearch(tool, params);
+    assert.equal(calls.at(-1)!.request.limit, expected, String(limit));
+  }
+  await executeSearch(tool, { query: "objective check", objective: "   " });
+  assert.equal(calls.at(-1)!.request.query, "objective check");
+  assert.equal(Object.hasOwn(calls.at(-1)!.request, "objective"), false);
 });
 
-test("Exa rejects an invalid-key body as auth without exposing the configured key", async () => {
-  const fakeKey = "test-key-not-real";
-  const provider = createWebResearchProvider("exa", {
-    env: { EXA_API_KEY: fakeKey },
-    fetchImpl: exaFetch([
-      mcpResponse({ protocolVersion: "2025-03-26" }, true),
-      mcpResponse({ content: [{ type: "text", text: "web_search_exa error (401): Invalid API key" }], isError: true }),
-    ], []),
-    resolveHost: publicResolver,
-    policy: empty(),
+test("web_search rejects missing or blank queries without calling the bridge", async () => {
+  const calls: RecordedCall[] = [];
+  const { tool } = makeTool({ ok: true, backend: "exa", text: "unused", failures: [] }, calls);
+  for (const params of [{ query: "   " }, { query: 42 }, {}]) {
+    await assert.rejects(executeSearch(tool, params), (error: unknown) => {
+      const message = String((error as Error).message);
+      assert.match(message, /non-empty query/);
+      assert.doesNotMatch(message, new RegExp(escapeRegExp(GRANT_PATH)));
+      return true;
+    });
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("web_search fails closed when the attempt has no private search grant", async () => {
+  const calls: RecordedCall[] = [];
+  const { tool } = makeTool({ ok: true, backend: "exa", text: "unused", failures: [] }, calls, {});
+  await assert.rejects(executeSearch(tool, { query: "secret query" }), (error: unknown) => {
+    const message = String((error as Error).message);
+    assert.match(message, /no librarian search grant/);
+    assert.doesNotMatch(message, /secret query/);
+    assert.doesNotMatch(message, /search-grant|PI_SIGMA_LIBRARIAN_SEARCH_GRANT/);
+    return true;
   });
-  await assert.rejects(provider.search("result", 1), (error: unknown) => {
-    const actual = error as Error & { category?: string };
-    assert.equal(actual.category, "auth");
-    assert.doesNotMatch(actual.message, new RegExp(fakeKey));
+  assert.equal(calls.length, 0);
+});
+
+test("web_search reports an empty result distinctly from failure", async () => {
+  const { tool } = makeTool({ ok: true, backend: "exa", text: " \n\t", failures: [] });
+  const result = await executeSearch(tool, { query: "no hits" });
+  assert.equal(result.content[0].text, "No web results found.");
+  assert.deepEqual(result.details, { backend: "exa", failures: [], empty: true });
+});
+
+test("web_search treats an all-no-results failure as an empty result, not a search failure", async () => {
+  const { tool } = makeTool({
+    ok: false,
+    failures: [{ backend: "exa", code: "no-results", message: "Search backend returned no text results." }],
+  });
+  const result = await executeSearch(tool, { query: "nothing" });
+  assert.match(result.content[0].text, /\[Pi Sigma: librarian search returned no results\]/);
+  assert.match(result.content[0].text, /exa \[no-results\]/);
+  assert.match(result.content[0].text, /No web results found\./);
+  assert.equal(result.details.empty, true);
+});
+
+test("web_search failures include safe per-backend diagnostics without query, URL, or grant path", async () => {
+  const query = "needle-query-42";
+  const url = "https://leak.example/path?q=needle-query-42";
+  const { tool } = makeTool({
+    ok: false,
+    failures: [
+      { backend: "exa", code: "auth", message: `rejected ${url} for ${query} using ${GRANT_PATH}` },
+      { backend: "tavily", code: "rate_limit", message: "quota exhausted" },
+    ],
+  });
+  await assert.rejects(executeSearch(tool, { query }), (error: unknown) => {
+    const message = String((error as Error).message);
+    assert.match(message, /web_search failed/);
+    assert.match(message, /exa \[auth\]/);
+    assert.match(message, /tavily \[rate_limit\]/);
+    assert.match(message, /quota exhausted/);
+    assert.doesNotMatch(message, /No web results found/);
+    assert.doesNotMatch(message, new RegExp(escapeRegExp(query)));
+    assert.doesNotMatch(message, /leak\.example|https?:\/\//);
+    assert.doesNotMatch(message, new RegExp(escapeRegExp(GRANT_PATH)));
     return true;
   });
 });
 
-test("Exa recognizes MCP rateLimited metadata as rate_limit", async () => {
-  const provider = createWebResearchProvider("exa", {
-    env: {},
-    fetchImpl: exaFetch([
-      mcpResponse({ protocolVersion: "2025-03-26" }, true),
-      mcpResponse({ content: [{ type: "text", text: "No results" }], _meta: { "ai.exa/rateLimited": true } }),
-    ], []),
-    resolveHost: publicResolver,
-    policy: empty(),
+test("web_search shows safe fallback diagnostics alongside results", async () => {
+  const query = "fallback needle";
+  const { tool } = makeTool({
+    ok: true,
+    backend: "duckduckgo",
+    text: "Final result body",
+    failures: [
+      { backend: "exa", code: "auth", message: `failed for ${query} at https://secret.example/search?q=${encodeURIComponent(query)} (${GRANT_PATH})` },
+      { backend: "tavily", code: "network", message: "temporary upstream failure" },
+    ],
   });
-  await assert.rejects(provider.search("result", 1), (error: unknown) => {
-    assert.equal((error as { category?: string }).category, "rate_limit");
+  const result = await executeSearch(tool, { query });
+  const text = result.content[0].text;
+  assert.match(text, /\[Pi Sigma: librarian search fallback; served by duckduckgo\]/);
+  assert.match(text, /exa \[auth\]/);
+  assert.match(text, /tavily \[network\]/);
+  assert.match(text, /temporary upstream failure/);
+  assert.match(text, /Final result body/);
+  assert.doesNotMatch(text, new RegExp(escapeRegExp(query)));
+  assert.doesNotMatch(text, /secret\.example|https?:\/\//);
+  assert.doesNotMatch(text, new RegExp(escapeRegExp(GRANT_PATH)));
+  const serialized = JSON.stringify(result.details.failures);
+  assert.doesNotMatch(serialized, new RegExp(escapeRegExp(query)));
+  assert.doesNotMatch(serialized, /secret\.example|https?:\/\//);
+  assert.doesNotMatch(serialized, new RegExp(escapeRegExp(GRANT_PATH)));
+});
+
+test("web_search propagates the original abort reason instead of treating it as a search failure", async () => {
+  const preReason = new Error("pre-aborted");
+  const pre = new AbortController(); pre.abort(preReason);
+  const preCalls: RecordedCall[] = [];
+  const preTool = makeTool({ ok: false, failures: [] }, preCalls).tool;
+  await assert.rejects(executeSearch(preTool, { query: "aborted" }, pre.signal), (error) => error === preReason);
+  assert.equal(preCalls.length, 0);
+
+  const liveReason = new Error("caller stopped");
+  const live = new AbortController();
+  const liveCalls: RecordedCall[] = [];
+  const liveTool = createWebSearchTool({
+    env: grantEnv,
+    requestSearch: async (grantPath, request, signal) => {
+      liveCalls.push({ grantPath, request, signal });
+      return new Promise<WebSearchBridgeResult>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    },
+  });
+  const pending = executeSearch(liveTool, { query: "in flight" }, live.signal);
+  live.abort(liveReason);
+  await assert.rejects(pending, (error) => error === liveReason);
+  assert.equal(liveCalls.length, 1);
+});
+
+test("web_search does not accept a late bridge result after the caller aborts", async () => {
+  const reason = new Error("late abort");
+  const controller = new AbortController();
+  let resolveResult!: (value: WebSearchBridgeResult) => void;
+  const tool = createWebSearchTool({
+    env: grantEnv,
+    requestSearch: () => new Promise<WebSearchBridgeResult>((resolve) => { resolveResult = resolve; }),
+  });
+  const pending = executeSearch(tool, { query: "late" }, controller.signal);
+  await Promise.resolve();
+  controller.abort(reason);
+  resolveResult({ ok: true, backend: "exa", text: "late success", failures: [] });
+  await assert.rejects(pending, (error) => error === reason);
+});
+
+test("web_search keeps bridge transport exceptions free of query, URL, and grant path", async () => {
+  const query = "transport needle";
+  const calls: RecordedCall[] = [];
+  const tool = createWebSearchTool({
+    env: grantEnv,
+    requestSearch: async (grantPath, request, signal) => {
+      calls.push({ grantPath, request, signal });
+      const error = Object.assign(new Error(`ENOENT ${GRANT_PATH} ${query} https://private.example/x`), { code: "ENOENT" });
+      throw error;
+    },
+  });
+  await assert.rejects(executeSearch(tool, { query }), (error: unknown) => {
+    const message = String((error as Error).message);
+    assert.match(message, /librarian search request failed \(ENOENT\)/);
+    assert.doesNotMatch(message, new RegExp(escapeRegExp(query)));
+    assert.doesNotMatch(message, /private\.example|https?:\/\//);
+    assert.doesNotMatch(message, new RegExp(escapeRegExp(GRANT_PATH)));
     return true;
   });
-});
-
-test("Exa keeps results whose own text mentions 401, unauthorized, or rate limits", async () => {
-  const body = [
-    "Title: Handling 401 Unauthorized responses",
-    "URL: https://example.test/401",
-    "Highlights:",
-    "Always return 401 unauthorized for missing credentials and apply a rate limit per client.",
-    "---",
-    "Title: Rate limit and quota design",
-    "URL: https://example.test/rate-limit",
-    "Highlights:",
-    "A quota or credits model must document its rate limit headers.",
-  ].join("\n");
-  const provider = createWebResearchProvider("exa", {
-    env: { EXA_API_KEY: "test-key-not-real" },
-    fetchImpl: exaFetch([
-      mcpResponse({ protocolVersion: "2025-03-26" }, true),
-      mcpResponse({ content: [{ type: "text", text: body }] }),
-    ], []),
-    resolveHost: publicResolver,
-    policy: empty(),
-  });
-  const results = await provider.search("401 unauthorized rate limit", 2);
-  assert.equal(results.length, 2);
-  assert.equal(results[0]?.url, "https://example.test/401");
-  assert.equal(results[1]?.url, "https://example.test/rate-limit");
-});
-
-test("Exa fallback notices identify auth and rate-limit remediation", () => {
-  const auth = providerFallbackNotice("exa", "auth", "tavily");
-  assert.match(auth, /auth/);
-  assert.match(auth, /(?:check|replace).*EXA_API_KEY/i);
-  const rate = providerFallbackNotice("exa", "rate_limit", "duckduckgo");
-  assert.match(rate, /rate_limit/);
-  assert.match(rate, /EXA_API_KEY.*quota/i);
+  assert.equal(calls.length, 1);
 });
 
 test("default policy blocks private and fake-IP addresses in both families", () => {

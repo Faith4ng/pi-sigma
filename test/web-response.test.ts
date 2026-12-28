@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { boundedResponse, requestBudget } from "../runtime/child/web-response.ts";
-import { createWebResearchProvider, fetchSafeUrl, parseEgressTrustPolicy, searchWithFallback } from "../runtime/child/librarian-tools.ts";
+import { fetchSafeUrl, parseEgressTrustPolicy } from "../runtime/child/librarian-tools.ts";
 
 const policy = parseEgressTrustPolicy({});
 const resolvePublic = async () => ["93.184.216.34"];
@@ -115,28 +115,42 @@ test("a rejected redirect still cancels its body without fetching the blocked ta
   assert.equal(cancels, 1); assert.equal(requests, 1);
 });
 
-test("an independently cancelled search stops waiting for another caller's Exa initialization", async () => {
-  const controller = new AbortController(); let requests = 0;
-  const provider = createWebResearchProvider("exa", { policy, resolveHost: resolvePublic, requestLimits: { timeoutMs: 60 },
-    fetchImpl: asFetch(async () => { requests++; return fixture([], true).response; }) });
-  const first = assert.rejects(provider.search("first", 1), (error: any) => error.category === "timeout");
+test("an independently cancelled request stops waiting without cancelling another caller", async () => {
+  const controller = new AbortController();
+  let releaseFirst!: (response: Response) => void;
+  const requests: string[] = [];
+  const fetcher = asFetch(async (input) => {
+    const host = new URL(String(input)).hostname;
+    requests.push(host);
+    if (host === "first.example.test") return new Promise<Response>((resolve) => { releaseFirst = resolve; });
+    return new Response("second fixture");
+  });
+  const first = fetchSafeUrl("https://first.example.test/", controller.signal, fetcher, resolvePublic, policy);
+  const second = fetchSafeUrl("https://second.example.test/", undefined, fetcher, resolvePublic, policy);
   await delay(0);
-  const second = assert.rejects(provider.search("second", 1, controller.signal), /abort/i);
-  controller.abort(); await second; assert.equal(requests, 1); await first;
+  const cancelled = assert.rejects(first, /abort/i);
+  controller.abort();
+  await cancelled;
+  const secondFetched = await second;
+  assert.equal(await secondFetched.response.text(), "second fixture");
+  assert.deepEqual(requests.sort(), ["first.example.test", "second.example.test"]);
+  releaseFirst(new Response("late first fixture"));
+  await delay(0);
 });
 
-test("Exa initialize and tools/call reject oversized SSE even when truncation was requested", async () => {
-  for (const oversizedInitialization of [true, false]) {
-    let requests = 0, cancels = 0;
-    const provider = createWebResearchProvider("exa", { policy, resolveHost: resolvePublic, requestLimits: { maxBytes: 128, truncate: true },
-      fetchImpl: asFetch(async () => {
-        requests++;
-        if (!oversizedInitialization && requests === 1) return Response.json({ result: {} });
-        return new Response(new ReadableStream({ start(c) { c.enqueue(new Uint8Array(1024)); }, cancel() { cancels++; } }));
-      }) });
-    await assert.rejects(provider.search("fixture", 1), /partial JSON\/SSE was rejected/);
-    assert.equal(cancels, 1); assert.equal(requests, oversizedInitialization ? 1 : 2);
-  }
+test("fetchSafeUrl rejects or truncates oversized bodies according to the requested limit", async () => {
+  let requests = 0, cancels = 0;
+  const fetcher = asFetch(async () => {
+    requests++;
+    return new Response(new ReadableStream({ start(c) { c.enqueue(new Uint8Array(1024)); }, cancel() { cancels++; } }));
+  });
+  const rejected = await fetchSafeUrl("https://example.test/", undefined, fetcher, resolvePublic, policy, {}, "any-public", { maxBytes: 128 });
+  await assert.rejects(rejected.response.text(), /partial JSON\/SSE was rejected/);
+  assert.equal(cancels, 1); assert.equal(requests, 1);
+  const truncated = await fetchSafeUrl("https://example.test/", undefined, fetcher, resolvePublic, policy, {}, "any-public", { maxBytes: 128, truncate: true });
+  assert.equal((await truncated.response.arrayBuffer()).byteLength, 128);
+  assert.equal(truncated.body.truncated, true);
+  assert.equal(requests, 2);
 });
 
 test("redirect bodies are cancelled without waiting, and redirects share the original deadline", async () => {
@@ -151,26 +165,21 @@ test("redirect bodies are cancelled without waiting, and redirects share the ori
   assert.equal(cancels, requests, "including a redirect arriving after timeout");
 });
 
-test("providers reject oversized payloads and classify body deadlines for fallback", async () => {
-  const source = fixture([new Uint8Array(64)], true);
-  const large = createWebResearchProvider("tavily", { env: { TAVILY_API_KEY: "fixture-not-real" }, policy, resolveHost: resolvePublic,
-    fetchImpl: asFetch(async () => source.response), requestLimits: { maxBytes: 16 } });
-  await assert.rejects(large.search("fixture", 1), /exceeded 16 bytes/);
-  assert.equal(source.cancels(), 1);
-  const result = await searchWithFallback("duckduckgo", "fixture", 1, undefined,
-    { env: { TAVILY_API_KEY: "fixture-not-real" }, policy, resolveHost: resolvePublic, requestLimits: { timeoutMs: 30 },
-      fetchImpl: asFetch(async (url) => String(url).includes("duckduckgo") ? fixture([], true).response
-        : String(url).includes("exa.ai") ? new Response("", { status: 503 })
-        : Response.json({ results: [{ title: "fixture", url: "https://example.test/" }] })) });
-  assert.equal(result.provider, "tavily"); assert.equal(result.failures[0]?.category, "timeout");
+test("fetchSafeUrl rejects oversized payloads and classifies body deadlines as timeout", async () => {
+  const oversized = fixture([new Uint8Array(64)], true);
+  const large = await fetchSafeUrl("https://example.test/", undefined, asFetch(async () => oversized.response),
+    resolvePublic, policy, {}, "any-public", { maxBytes: 16 });
+  await assert.rejects(large.response.text(), /exceeded 16 bytes/);
+  assert.equal(oversized.cancels(), 1);
+
+  const hung = fixture([], true);
+  const timed = await fetchSafeUrl("https://example.test/", undefined, asFetch(async () => hung.response),
+    resolvePublic, policy, {}, "any-public", { timeoutMs: 30 });
+  await assert.rejects(timed.response.text(), (error: any) => error.category === "timeout");
+  assert.equal(hung.cancels(), 1);
 });
 
-test("HTTP error responses and unconsumed successful responses are cancelled", async () => {
-  let errorsCancelled = 0;
-  const provider = createWebResearchProvider("duckduckgo", { policy, resolveHost: resolvePublic,
-    fetchImpl: asFetch(async () => new Response(new ReadableStream({ cancel() { errorsCancelled++; } }), { status: 503 })) });
-  await assert.rejects(provider.search("fixture", 1), /503/);
-  assert.equal(errorsCancelled, 1);
+test("unconsumed successful responses are cancelled at the request deadline", async () => {
   const source = fixture([], true);
   await fetchSafeUrl("https://example.test/", undefined, asFetch(async () => source.response), resolvePublic, policy, {}, "any-public", { timeoutMs: 30 });
   await delay(50); assert.equal(source.cancels(), 1);

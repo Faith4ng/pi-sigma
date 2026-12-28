@@ -21,10 +21,10 @@ import {
   stalledThresholdMs,
   stalledThresholdMsFor,
   trustedEgressCidrs,
-  webProvider,
 } from "../runtime/config.ts";
 import {
   DEFAULT_SETTINGS,
+  currentSettings,
   defaultSettings,
   invalidateSettingsCache,
   loadSettings,
@@ -65,7 +65,7 @@ test("without a settings file every accessor answers with its default", (context
   assert.equal(interruptPushEnabled(), true);
   assert.equal(blockedRepeatMs(), 300_000);
   assert.equal(blockedNotifyLimit(), 6);
-  assert.equal(webProvider(), "exa");
+  assert.deepEqual(currentSettings().librarian.searchBackends, [{ tool: "mcp__exa__web_search_exa" }]);
   assert.equal(egressTrust(), "");
   assert.equal(trustedEgressCidrs(), "");
   assert.equal(cardPreviewLineCount(), 1);
@@ -115,7 +115,7 @@ test("environment variables no longer configure anything", (context) => {
   assert.equal(stalledPushLimit(), 2);
   assert.equal(blockedRepeatMs(), 300_000);
   assert.equal(blockedNotifyLimit(), 6);
-  assert.equal(webProvider(), "exa");
+  assert.deepEqual(currentSettings().librarian.searchBackends, [{ tool: "mcp__exa__web_search_exa" }]);
   assert.equal(egressTrust(), "");
   assert.equal(trustedEgressCidrs(), "");
   assert.deepEqual(modelFallbackBudget(), { cap: 2 });
@@ -129,7 +129,7 @@ test("a saved value reaches the runtime without a reload", (context) => {
   settings.supervision.stalledMs = 45_000;
   settings.notifications.stalledPush = false;
   settings.limits.modelFallbacks = 0;
-  settings.librarian.webProvider = "tavily";
+  settings.librarian.searchBackends = [{ tool: "mcp__docs__search" }];
   settings.display.cardLines = 5;
   assert.equal(saveSettings(settings, settingsPath()), true);
 
@@ -138,7 +138,7 @@ test("a saved value reaches the runtime without a reload", (context) => {
   assert.equal(stalledThresholdMsFor("fixer"), 300_000, "the other budget is untouched");
   assert.equal(stalledPushEnabled(), false);
   assert.deepEqual(modelFallbackBudget(), { cap: 0 });
-  assert.equal(webProvider(), "tavily");
+  assert.deepEqual(currentSettings().librarian.searchBackends, [{ tool: "mcp__docs__search" }]);
   assert.equal(cardPreviewLineCount(), 5);
 });
 

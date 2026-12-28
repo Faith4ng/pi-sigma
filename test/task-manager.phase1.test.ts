@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tempDir, test } from "./temp-dir.ts";
 import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
 import { TaskManager } from "../runtime/task-manager.ts";
+import { requestLibrarianSearch } from "../runtime/librarian-search-bridge.ts";
 import { submitAndWait } from "./manager-submit.ts";
 import type {
   ChildRunOptions,
@@ -125,6 +126,52 @@ function cleanup(harness: Harness): void {
   }
   rmSync(harness.root, { recursive: true, force: true });
 }
+
+test("the manager scopes a librarian search grant to the run, not the task ledger or other roles", async () => {
+  const harness = createHarness();
+  let grantPath = "";
+  let dispatchCalls = 0;
+  const search = async () => {
+    dispatchCalls += 1;
+    return { ok: true as const, backend: "fixture", text: "fixture results", failures: [] };
+  };
+  const run = successfulRunner(harness.calls);
+  harness.manager.rebind({ runChild: async (options) => {
+    if (options.role === "librarian") {
+      assert.ok(options.webSearchGrantPath);
+      grantPath = options.webSearchGrantPath;
+      assert.ok(options.blockedReadRoots?.includes(harness.root));
+      assert.equal((await requestLibrarianSearch(grantPath, { query: "source" }, options.signal)).ok, true);
+    } else {
+      assert.equal(options.webSearchGrantPath, undefined);
+    }
+    const result = await run(options);
+    if (options.role === "librarian" && result.sessionPath && !existsSync(result.sessionPath)) {
+      writeFileSync(result.sessionPath, "{}\n", { flag: "wx" });
+    }
+    return result;
+  } });
+  try {
+    const librarian = await submitAndWait(harness.manager,
+      { ...request(harness, "Find a public reference"), role: "librarian" }, new AbortController().signal, { webSearch: search });
+    assert.equal(librarian.task.status, "completed");
+    assert.ok(grantPath);
+    const firstGrantPath = grantPath;
+    assert.equal(existsSync(firstGrantPath), false);
+    const resumed = await harness.manager.revive({ taskId: librarian.task.taskId, message: "Find a second reference" },
+      new AbortController().signal, { webSearch: search });
+    assert.equal(resumed.task.status, "completed");
+    assert.notEqual(grantPath, firstGrantPath);
+    const explorer = await submitAndWait(harness.manager, request(harness), new AbortController().signal, { webSearch: search });
+    assert.equal(explorer.task.status, "completed");
+    assert.equal(dispatchCalls, 2);
+    assert.equal(existsSync(grantPath), false);
+    const persisted = JSON.stringify(harness.store.load());
+    assert.equal(persisted.includes(firstGrantPath) || persisted.includes(grantPath), false);
+  } finally {
+    cleanup(harness);
+  }
+});
 
 test("Job Board persists unreconciled reports and includeReport reconciles idempotently", async () => {
   const harness = createHarness();

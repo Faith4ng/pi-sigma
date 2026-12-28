@@ -63,7 +63,7 @@ test("a full document round-trips through save and load", (context) => {
   settings.panes.finishedPaneTtlMs = 60_000;
   settings.notifications.stalledPush = false;
   settings.limits.modelFallbacks = 1;
-  settings.librarian.webProvider = "tavily";
+  settings.librarian.searchBackends = ["exa-rest", { tool: "mcp__docs__search", queryParam: "phrase", limitParam: "top_k" }];
   assert.equal(saveSettings(settings), true);
   const loaded = loadSettings();
   assert.deepEqual(loaded.settings, settings);
@@ -91,7 +91,7 @@ test("broken fields clamp back to defaults while valid siblings survive", (conte
     limits: { maxActiveChildren: 999, maxAttempts: "nope", modelFallbacks: 7 },
     panes: { finishedPaneTtlMs: -5 },
     display: { cardLines: 500 },
-    librarian: { webProvider: "bing" },
+    librarian: { searchBackends: ["bash"], egressTrust: "proxy" },
   }), "utf8");
 
   const loaded = loadSettings();
@@ -100,7 +100,38 @@ test("broken fields clamp back to defaults while valid siblings survive", (conte
   assert.equal(loaded.settings.limits.modelFallbacks, 2);
   assert.equal(loaded.settings.panes.finishedPaneTtlMs, 0);
   assert.equal(loaded.settings.display.cardLines, 20);
-  assert.equal(loaded.settings.librarian.webProvider, "exa");
+  assert.deepEqual(loaded.settings.librarian.searchBackends, [], "invalid capability config must not grant default access");
+  assert.equal(loaded.settings.librarian.egressTrust, "proxy");
+  assert.match(loaded.warnings[0]!.message, /invalid librarian\.searchBackends/);
+});
+
+test("legacy search defaults migrate without overriding an existing provider choice or changing the file", (context) => {
+  useAgentDir(context);
+  const path = settingsPath();
+  for (const webProvider of ["exa", "tavily", "duckduckgo"]) {
+    const old = JSON.stringify({ version: 1, roleDefaultsVersion: 1, librarian: { webProvider, egressTrust: "proxy" } });
+    writeFileSync(path, old);
+    const { settings, warnings } = loadSettings();
+    assert.equal(readFileSync(path, "utf8"), old);
+    assert.equal(settings.librarian.egressTrust, "proxy");
+    assert.deepEqual(settings.librarian.searchBackends, webProvider === "exa" ? DEFAULT_SETTINGS.librarian.searchBackends : []);
+    assert.equal(warnings.length, webProvider === "exa" ? 0 : 1);
+  }
+});
+
+test("the search backend editor accepts ordered exact bindings and fails closed on a malformed edit", (context) => {
+  useAgentDir(context);
+  const base = defaultSettings();
+  const field = fieldsForGroup("librarian").find(({ key }) => key === "librarian.searchBackends")!;
+  const bindings = '["exa-rest", "mcp__docs__search", {"tool":"mcp__catalog__lookup","queryParam":"phrase"}]';
+  assert.deepEqual(applyEditedValue(base, field, bindings)?.librarian.searchBackends, [
+    "exa-rest", { tool: "mcp__docs__search" }, { tool: "mcp__catalog__lookup", queryParam: "phrase" },
+  ]);
+  assert.deepEqual(applyEditedValue(base, field, "[]")?.librarian.searchBackends, []);
+  assert.equal(applyEditedValue(base, field, '["exa-rest", "exa-rest"]'), undefined);
+  assert.equal(applyEditedValue(base, field, '[{"tool":"exa-rest","url":"https://example.test"}]'), undefined);
+  assert.equal(applyEditedValue(base, field, '["mcp__docs__*"]'), undefined);
+  assert.equal(applyEditedValue(base, field, "["), undefined);
 });
 
 test("an unparseable or wrongly versioned document degrades to defaults with one warning", (context) => {

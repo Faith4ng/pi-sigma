@@ -562,6 +562,8 @@ export interface ChildRunOptions {
   workspaceRoot?: string;
   scratchRoot?: string;
   childPrompt?: string;
+  /** File path only, never the per-attempt bearer or provider credentials. */
+  webSearchGrantPath?: string;
   /**
    * H3 role profile resolved once per attempt by the manager
    * (`role-profile.ts`). The pane runner uses `profile.tools` for `--tools`

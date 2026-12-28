@@ -44,7 +44,7 @@ import { claimTab, readTabClaim, releaseTabClaim, tabClaimsDir } from "../runtim
 import { isolateAgentDir } from "./isolate-agent-dir.ts";
 import { invalidateSettingsCache, loadSettings, saveSettings } from "../runtime/settings.ts";
 
-// The grace window and the librarian egress/provider values resolve through the
+// The grace window and the librarian egress policy resolve through the
 // settings layer, so the developer's real pi-sigma.json must not decide these
 // suites. Point the agent dir at a throwaway directory for the whole process.
 isolateAgentDir();
@@ -386,59 +386,26 @@ test("childEnv forwards the parent's egress trust mode, resolved from settings",
   assert.equal(childEnv(options).PI_SIGMA_EGRESS_TRUST, "");
 });
 
-test("childEnv forwards EXA_API_KEY only to librarians, including an absent-key empty value", () => {
-  const previous = process.env.EXA_API_KEY;
-  const options = (role: ChildRunOptions["role"]) => ({
-    role, taskId: "task", parentSessionPath: "parent", name: "child",
-  }) as ChildRunOptions;
-  try {
-    process.env.EXA_API_KEY = "test-key-not-real";
-    assert.equal(childEnv(options("librarian")).EXA_API_KEY, "test-key-not-real");
-    assert.equal("EXA_API_KEY" in childEnv(options("fixer")), false);
-    assert.equal("EXA_API_KEY" in childEnv(options("explorer")), false);
-    delete process.env.EXA_API_KEY;
-    assert.equal(childEnv(options("librarian")).EXA_API_KEY, "");
-  } finally {
-    if (previous === undefined) delete process.env.EXA_API_KEY;
-    else process.env.EXA_API_KEY = previous;
+test("childEnv forwards only a grant path, only to a librarian whose profile allows web_search", () => {
+  const options = (role: ChildRunOptions["role"]): ChildRunOptions => ({
+    role, taskId: "task", parentSessionPath: "parent", name: "child", prompt: "Fixture task",
+    cwd: "/tmp/fixture", sessionDir: "/tmp/fixture/sessions", sessionId: "fixture-session",
+    timeoutSeconds: 60, signal: new AbortController().signal, webSearchGrantPath: "/tmp/fixture/grant.json",
+  });
+  const librarian = options("librarian");
+  assert.equal(childEnv(librarian).PI_SIGMA_LIBRARIAN_SEARCH_GRANT, librarian.webSearchGrantPath);
+  const readOnlyProfile = { tools: ["read"], instructions: "Fixture instructions", source: "builtin" as const };
+  assert.equal(childEnv({ ...librarian, profile: readOnlyProfile }).PI_SIGMA_LIBRARIAN_SEARCH_GRANT, undefined);
+  for (const role of ["librarian", "explorer", "fixer"] as const) {
+    const env = childEnv(options(role));
+    for (const key of ["EXA_API_KEY", "TAVILY_API_KEY", "PI_SIGMA_WEB_PROVIDER"]) {
+      assert.equal(Object.hasOwn(env, key), false, `${role} must not receive ${key}`);
+    }
+    if (role !== "librarian") {
+      assert.equal(Object.hasOwn(env, "PI_SIGMA_LIBRARIAN_SEARCH_GRANT"), false);
+      assert.equal(Object.hasOwn(env, "PI_SIGMA_EGRESS_TRUST"), false);
+    }
   }
-});
-
-test("childEnv forwards TAVILY_API_KEY only to librarians, including an absent-key empty value", () => {
-  const previous = process.env.TAVILY_API_KEY;
-  const options = (role: ChildRunOptions["role"]) => ({
-    role, taskId: "task", parentSessionPath: "parent", name: "child",
-  }) as ChildRunOptions;
-  try {
-    process.env.TAVILY_API_KEY = "tavily-test-key-not-real";
-    assert.equal(childEnv(options("librarian")).TAVILY_API_KEY, "tavily-test-key-not-real");
-    assert.equal("TAVILY_API_KEY" in childEnv(options("fixer")), false);
-    assert.equal("TAVILY_API_KEY" in childEnv(options("explorer")), false);
-    delete process.env.TAVILY_API_KEY;
-    assert.equal(childEnv(options("librarian")).TAVILY_API_KEY, "");
-  } finally {
-    if (previous === undefined) delete process.env.TAVILY_API_KEY;
-    else process.env.TAVILY_API_KEY = previous;
-  }
-});
-
-test("childEnv forwards PI_SIGMA_WEB_PROVIDER only to librarians, resolved by the parent", () => {
-  const options = (role: ChildRunOptions["role"]) => ({
-    role, taskId: "task", parentSessionPath: "parent", name: "child",
-  }) as ChildRunOptions;
-  const settings = loadSettings().settings;
-  settings.librarian.webProvider = "duckduckgo";
-  saveSettings(settings);
-  invalidateSettingsCache();
-  assert.equal(childEnv(options("librarian")).PI_SIGMA_WEB_PROVIDER, "duckduckgo");
-  assert.equal("PI_SIGMA_WEB_PROVIDER" in childEnv(options("fixer")), false);
-  assert.equal("PI_SIGMA_WEB_PROVIDER" in childEnv(options("explorer")), false);
-  // An unset provider forwards the built-in default, not an empty string, so the
-  // child parses a legal value instead of falling back on its own.
-  settings.librarian.webProvider = "exa";
-  saveSettings(settings);
-  invalidateSettingsCache();
-  assert.equal(childEnv(options("librarian")).PI_SIGMA_WEB_PROVIDER, "exa");
 });
 
 test("a fresh child names a new session, a resumed child continues the file (D16/D17)", () => {

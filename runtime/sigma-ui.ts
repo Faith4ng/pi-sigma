@@ -70,7 +70,7 @@ export type ControlSpec =
   | { type: "boolean" }
   | { type: "enum"; options: readonly string[]; labels?: BilingualLabels }
   | { type: "number"; min: number; max: number; step: number; presets?: readonly number[]; unit?: "ms" | "seconds" | "minutes" | "count" }
-  | { type: "text"; placeholder?: string }
+  | { type: "text" | "json"; placeholder?: string }
   | { type: "model"; role: SigmaRole };
 
 /** Option value → display name, per language. */
@@ -344,22 +344,22 @@ export const SIGMA_SETTING_FIELDS: readonly SigmaSettingField[] = [
     control: { type: "number", min: 0, max: 100, step: 1, unit: "count" },
   },
   {
-    key: "librarian.webProvider",
+    key: "librarian.searchBackends",
     group: "librarian",
-    label: { zh: "搜索供应商", en: "Search provider" },
+    label: { zh: "搜索后端", en: "Search backends" },
     description: {
-      zh: "librarian 的 web_search 工具首选后端。",
-      en: "Preferred backend for the librarian's web_search tool.",
+      zh: '获准的父会话搜索后端，例如 ["exa-rest"] 或 MCP 工具全名；按顺序尝试，[] 禁用。',
+      en: 'Approved parent search backends, such as ["exa-rest"] or exact MCP tool names, in order. [] disables search.',
     },
-    control: { type: "enum", options: ["exa", "tavily", "duckduckgo"] },
+    control: { type: "json", placeholder: '["exa-rest"]' },
   },
   {
     key: "librarian.egressTrust",
     group: "librarian",
     label: { zh: "出网信任", en: "Egress trust" },
     description: {
-      zh: "信任透明代理的 fake-IP 网段，而不是拒绝它们。",
-      en: "Trust the transparent proxy's fake-IP ranges instead of rejecting them.",
+      zh: "仅 web_fetch：信任透明代理的 fake-IP 网段。",
+      en: "web_fetch only: trust the transparent proxy's fake-IP ranges.",
     },
     control: { type: "enum", options: [INHERIT, "proxy"], labels: { zh: "(不信任)", en: "(none)" } },
   },
@@ -368,8 +368,8 @@ export const SIGMA_SETTING_FIELDS: readonly SigmaSettingField[] = [
     group: "librarian",
     label: { zh: "额外放行 CIDR", en: "Extra egress CIDRs" },
     description: {
-      zh: "额外放行出网守卫的 CIDR，逗号分隔。",
-      en: "Comma-separated CIDRs additionally allowed through the egress guard.",
+      zh: "仅 web_fetch：额外放行的 CIDR，逗号分隔。",
+      en: "web_fetch only: additional allowed CIDRs, comma-separated.",
     },
     control: { type: "text", placeholder: "198.18.0.0/15,fdfe:dcba:9876::/48" },
   },
@@ -594,6 +594,8 @@ export function formatFieldValue(
       return typeof raw === "string" ? raw : copy.inherit;
     case "text":
       return typeof raw === "string" && raw !== "" ? raw : copy.none;
+    case "json":
+      return JSON.stringify(raw) ?? copy.none;
     case "enum": {
       const value = typeof raw === "string" ? raw : typeof raw === "number" ? String(raw) : INHERIT;
       return optionLabel(field.control, value, language, copy);
@@ -634,8 +636,13 @@ export function applyEditedValue(
     if (typeof readPath(DEFAULT_SETTINGS, field.key) === "number") value = Number(raw);
   }
   if (control.type === "model" && raw !== INHERIT && !raw.trim()) return undefined;
+  if (control.type === "json") {
+    try { value = JSON.parse(raw); } catch { return undefined; }
+  }
   const next = pruneRoles(withPath(settings, field.key, value === INHERIT ? undefined : value));
-  return clampSettings(next);
+  const warnings: Parameters<typeof clampSettings>[1] = [];
+  const normalized = clampSettings(next, warnings);
+  return control.type === "json" && warnings.length ? undefined : normalized;
 }
 
 export interface SigmaUiCallbacks {
@@ -964,9 +971,10 @@ export class SigmaSettingsUi implements Component, Focusable {
         : nextEnumValue(control.options, readPath(this.settings, field.key)));
       return;
     }
-    const input = new Input({ placeholder: control.type === "text" ? (control.placeholder ?? "") : "" });
+    const input = new Input({ placeholder: control.type === "text" || control.type === "json" ? (control.placeholder ?? "") : "" });
     input.focused = this.focused;
-    const current = readPath(this.settings, field.key);
+    const raw = readPath(this.settings, field.key);
+    const current = control.type === "json" ? JSON.stringify(raw) : raw;
     // Type the current value rather than setValue(): Input.setValue leaves the
     // cursor at column 0, so the first keystroke would prepend ("7" onto "3" = "73").
     if (current !== undefined) for (const char of String(current)) input.handleInput(char);

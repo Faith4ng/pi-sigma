@@ -166,7 +166,7 @@ frontmatter 的 `tools` 是**唯一真相源**——它同时决定 `--tools` �
 | 角色 | 工具 | 说明 |
 |---|---|---|
 | `explorer` | `read, grep, find, ls, self_report` | **没有 bash**，文件操作只读 |
-| `librarian` | `read, grep, find, ls, web_search, web_fetch, self_report` | 联网调研；web 工具由本仓库注册 |
+| `librarian` | `read, grep, find, ls, web_search, web_fetch, self_report` | 联网调研；搜索使用父会话获准的 Exa REST 或 Pi MCP，网页抓取单独校验 |
 | `fixer` | `read, grep, find, ls, edit, write, run, self_report` | `run` 是受限执行器（见 `runtime/child/exec-policy.ts`），不是任意 shell |
 
 `self_report` 只返回两项声明，不读写文件、不执行命令、不联网、不终结任务。只有角色工具表显式列出时才激活；
@@ -388,9 +388,9 @@ assistant `stopReason:"aborted"`；tool 写 `toolResult.details.status:"aborted"
     "blockedNotifyLimit": 6      // 每段等待最多通知几次，0 = 静默
   },
   "librarian": {
-    "webProvider": "exa",        // exa | tavily | duckduckgo
-    "egressTrust": "",           // "proxy" 信任 Clash/mihomo 的 fake-IP 段
-    "trustedEgressCidrs": ""     // 额外放行 CIDR，逗号分隔
+    "searchBackends": ["mcp__exa__web_search_exa"], // 也可选 ["exa-rest"]；按顺序尝试，[] 禁用
+    "egressTrust": "",           // 仅 web_fetch；"proxy" 信任 Clash/mihomo 的 fake-IP 段
+    "trustedEgressCidrs": ""     // 仅 web_fetch；额外放行 CIDR，逗号分隔
   },
   "display": {
     "cardLines": 1               // 报告卡折叠行数，1-20
@@ -412,6 +412,8 @@ assistant `stopReason:"aborted"`；tool 写 `toolResult.details.status:"aborted"
 | `reuseSessionsPerRole` / `reuseWindowMinutes` | 每个父会话的 manager 构造时 |
 | `blockedRepeatMs` / `blockedNotifyLimit` | 每段等待首次通知时锚定（中途改不重排已发节拍） |
 | `authorization.*` | 每个路径授权弹窗出现时快照（中途改不影响已弹出的那个弹窗） |
+| `librarian.searchBackends` | 每次派发或续跑时快照；工具的实际连接、权限和状态由父 Pi 决定 |
+| `librarian.egressTrust` / `librarian.trustedEgressCidrs` | `web_fetch` 策略在子进程启动时注入 |
 | 其余 | 每次读取即时生效 |
 
 **写坏的字段不会让扩展崩溃**：加载时逐字段校验，非法值收敛到合法范围或回退默认值。
@@ -460,29 +462,31 @@ path-policy 一律保留，`accept` 只作用于弹窗本身，不会放宽角�
 > 迁移提示：早期版本用 `PI_SIGMA_*` 环境变量配置。这些变量现在**被完全忽略**，
 > 请把它们的内容搬进 `pi-sigma.json`（面板里改一遍即可）。
 
-### librarian 的 web 搜索运营商链
+### librarian 的搜索与网页抓取
 
-`web_search` 的 canonical 顺序是 **Exa → Tavily → DuckDuckGo**。`librarian.webProvider` 决定主腿，
-合法值为 `exa | tavily | duckduckgo`，默认 `exa`；其余运营商仍按 canonical 顺序顺延。例如选 `duckduckgo` 时顺序为
-DuckDuckGo → Exa → Tavily。Exa 与 DuckDuckGo 恒可用；Tavily 仅在非空 `TAVILY_API_KEY` 存在时进入链。第一个非空结果胜出，
-主腿失败或返回空集都不会禁用后续运营商。
+`web_search({ query, limit?, objective? })` 由**父会话**执行，走 Pi 的 `tool_call` 权限检查。子会话不能指定服务地址、工具名或请求头，也不加载父会话的 MCP 工具。只向列表中明确批准的后端发送查询；最多四个，按顺序尝试，`[]` 禁用。权限拒绝或权限决策未完成时不会切到另一个后端。每次尝试有独立、随运行结束撤销的本地授权；换父会话或 `/reload` 后，旧子会话如需搜索，需从当前父会话重新派发或续跑。
 
-**凭据仍走环境变量**（密钥不应进入可分发、可提交的配置文件）：
+**直接使用 Exa（不需要 MCP）：**
 
-| 环境变量 | 默认 | 作用 |
-|---|---|---|
-| `EXA_API_KEY` | 空 | 有值时以 `Authorization: Bearer` 头发给 `mcp.exa.ai/mcp`（不放 URL 查询参数）；无值时 Exa 仍使用 keyless 共享端点 |
-| `TAVILY_API_KEY` | 空 | 非空时启用 Tavily，并以 `Authorization: Bearer` 头发给 `api.tavily.com/search` |
+1. 在 [Exa 控制台](https://dashboard.exa.ai/) 建立 API key。免费额度、消耗与账户限制以 [官方价格页](https://exa.ai/pricing) 为准；免费额度仍需要 key。
+2. 通过自己的密钥管理方式，将 `EXA_API_KEY` 只注入启动父 Pi 的进程环境。不要把 key 填入面板、`pi-sigma.json` 或会话；Sigma 不向子会话转发。给已运行的进程新增 key 需重新启动父 Pi，`/reload` 不会重新导入 shell 环境。
+3. 在 `/pi-sigma` → 网络检索 → 搜索后端填 `["exa-rest"]`，从新版父会话派发一个新的 `librarian`，让它用 `web_search` 查一条已知的公开资料。看到结果后，可在 `/mcp` 停用旧 Exa 服务；只选 `exa-rest` 不会回退到 MCP。
 
-- **只转发给 librarian**：`childEnv()` 仅在 `role === "librarian"` 时转发 `EXA_API_KEY`、`TAVILY_API_KEY` 与运营商选择；explorer/fixer 不会收到这三个键
-- 运营商选择与出网信任来自 `pi-sigma.json`：父进程解析后转发给子进程（子进程只有环境变量这一条通道），改完下次 spawn 生效
-- 失败按 `policy | dns | timeout | tls | http | network | auth | rate_limit` 分类；顺延成功时提示统一为
-  `[Pi Sigma: <failed provider> failed (<category>); served by <provider>]`，`auth` / `rate_limit` 还会附对应凭据或额度建议，且不会泄露 key
-- `web_fetch` **不走搜索运营商链**。网页/搜索每跳先校验全部 DNS 地址，然后只连接这份地址快照；HTTP(S) 代理 CONNECT 也固定 IP，原域名 Host、TLS/SNI 和证书校验保留。
-- 代理遵循大小写 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 与 `NO_PROXY`（小写优先），不支持 SOCKS/PAC，也不会因代理失败悄悄直连；fake-IP/CIDR 仍须原有显式信任。
-- 响应按解压后的字节数流式限长 2 MiB，网页标注截断、JSON/SSE 超限报错；30 秒期限覆盖 DNS、重定向、响应头与正文，结束/取消时释放本次连接。
-- 存放建议：`~/.config/zsh/secrets.zsh` + `chmod 600`；不要在交互式 shell 里直接 `export`，明文会留在 `.zsh_history`
-- 凭据改完要重启 pi：凭据取自父进程 `process.env`，`/reload` 不生效
+`exa-rest` 固定调用 [Exa Search API](https://exa.ai/docs/reference/search) 的 `lite` 模式，只返回有界的标题、链接和摘要；不实时抓取页面、不跟随重定向、不自动升级搜索档位。
+
+**继续使用 Pi MCP：** 在 `/mcp` 启用只读搜索工具（`deferred`、`codemode` 或已启用的 `direct`，不能是 `hidden`），再填实际注册的全名。原有默认 `mcp__exa__web_search_exa` 不变。常见参数会从当前 schema 匹配；命名不同时可显式映射：
+
+```json
+["mcp__exa__web_search_exa", { "tool": "mcp__docs__search", "queryParam": "phrase", "limitParam": "top_k" }]
+```
+
+无法提供的必填参数会报不兼容。MCP 连接未就绪时，先检查父会话的 `/mcp`；此时查询尚未发送，调整抓取 CIDR 不会修复搜索。
+
+旧 `librarian.webProvider` 及向子进程转发 `EXA_API_KEY` / `TAVILY_API_KEY` 的做法已退役。旧默认 Exa 迁移到同名 Pi MCP 搜索；旧 Tavily / DuckDuckGo 首选且未指定新列表时，不会自动转向其它服务。
+
+`web_fetch` **不使用搜索后端**，也不会因 URL 来自搜索结果就信任它。每跳先校验全部 DNS 地址，再固定连接地址；HTTP(S) 代理 CONNECT 同样固定 IP，保留 Host、TLS/SNI 和证书校验。`egressTrust` / `trustedEgressCidrs` 仅影响 `web_fetch`，不用于修复搜索。若真实目的地址无法验证，默认拒绝；不会暗中改用其它抓取服务。
+
+`web_fetch` 遵循大小写 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 与 `NO_PROXY`（小写优先），不支持 SOCKS/PAC 或代理失败后悄悄直连。响应按解压后的字节流式限长 2 MiB；30 秒期限覆盖 DNS、重定向、响应头与正文，结束或取消时释放连接。
 
 ## 部署形态（有意为之，别踩）
 

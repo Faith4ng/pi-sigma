@@ -11,14 +11,9 @@
  * I/O (the report card resolves on every repaint) and no parsing. A field the
  * file omits is simply its default.
  *
- * Two accessor families look like config but are not, and keep reading the
- * environment because they are runtime plumbing rather than user choice:
- *
- *  - the librarian values are resolved here and *forwarded* into a child's
- *    environment at spawn (`childEnv` in `pane-runner.ts`); the child reads
- *    `process.env` because that is the only channel it has;
- *  - `EXA_API_KEY` / `TAVILY_API_KEY` stay parent-owned secrets and are never
- *    written to a settings file.
+ * Librarian fetch policy is resolved here and forwarded as launch metadata.
+ * Search bindings stay in the parent; Pi's MCP runtime owns connections and
+ * credentials, not the child tool or this settings file.
  */
 import { currentSettings } from "./settings.ts";
 import type { ReuseConfig } from "./types.ts";
@@ -142,14 +137,7 @@ export function authorizationPolicy(): AuthorizationPolicy {
 
 // -------------------------------------------------------------- librarian
 
-export type WebProviderName = "exa" | "tavily" | "duckduckgo";
-
-/** Preferred search backend, forwarded to a librarian child at spawn. */
-export function webProvider(): WebProviderName {
-  return currentSettings().librarian.webProvider;
-}
-
-/** Egress trust mode, forwarded to a librarian child at spawn. */
+/** web_fetch egress trust mode, forwarded to a librarian child at spawn. */
 export function egressTrust(): "" | "proxy" {
   return currentSettings().librarian.egressTrust;
 }

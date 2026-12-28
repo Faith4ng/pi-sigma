@@ -6,7 +6,10 @@ import { resolve } from "node:path";
 import { installAutoName } from "./auto-name.ts";
 import { installSessionCompatibility, uninstallSessionCompatibility } from "./compatibility.ts";
 import { interruptPushEnabled, stalledPushEnabled, stalledPushLimit, authorizationPolicy } from "./config.ts";
-import { loadSettings } from "./settings.ts";
+import { currentSettings, loadSettings } from "./settings.ts";
+import { EXA_REST_BACKEND } from "./librarian-exa-search.ts";
+import { registerExaRestSearchTool } from "./librarian-exa-tool.ts";
+import { createLibrarianSearchDispatch, EXA_REST_TOOL_NAME } from "./librarian-search-dispatch.ts";
 import { modelFallbackBudget, resolveModelPlan } from "./model-chain.ts";
 import { vetModelReference } from "./model-default.ts";
 import { resolveRolePin } from "./role-override.ts";
@@ -373,6 +376,8 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
    */
   let activeSessionFile: string | undefined;
   let activePi: ExtensionAPI | undefined = pi;
+  let searchSession = new AbortController();
+  let exaRestToolRegistered = false;
   const pushPolicy = hostState(`push-policy:${import.meta.dirname}`, () => new ParentPushPolicy());
   const persistParentStop = (ctx: ExtensionContext, stopped: boolean): void => {
     try {
@@ -751,6 +756,16 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
         };
       }
 
+      // Search uses the parent's standard permission pipeline, regardless of
+      // backend. The per-attempt grant carries each child's search signal.
+      const backends = params.role === "librarian" ? currentSettings().librarian.searchBackends : undefined;
+      if (backends?.includes(EXA_REST_BACKEND) && !exaRestToolRegistered
+        && !pi.getAllTools().some(({ name }) => name === EXA_REST_TOOL_NAME)) {
+        registerExaRestSearchTool(pi, () => currentSettings().librarian.searchBackends.includes(EXA_REST_BACKEND));
+        exaRestToolRegistered = true;
+      }
+      const webSearch = backends ? createLibrarianSearchDispatch(pi, ctx, backends, searchSession.signal) : undefined;
+
       // Resume: continue a settled task in its preserved child session. Same
       // push discipline as a fresh spawn, so a resume never holds the turn open.
       //
@@ -802,6 +817,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
           },
           resumeSignal,
           {
+            webSearch,
             onUpdate: (task, update) => {
               ctx.ui.setStatus("pi-sigma", `${task.status} · resumed ${task.role} · ${update.phase} · /live`);
             },
@@ -868,6 +884,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
       const permissionOptions = {
         allowedReadRoots: spawnContext.authorizedReadRoots,
         allowedWriteRoots: spawnContext.authorizedWriteRoots,
+        webSearch,
       };
 
       // The only dispatch path: fire-and-forget with automatic push delivery.
@@ -1164,6 +1181,8 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
   });
 
   pi.on("session_start", (_event, ctx) => {
+    searchSession.abort();
+    searchSession = new AbortController();
     activeSessionFile = ctx.sessionManager.getSessionFile() ?? undefined;
     // P0 (Plan B): re-arm the registration-time API for the new session. This
     // extension's handlers keep firing across session boundaries on the same
@@ -1210,6 +1229,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
     // replacement or reload"). Retire it so every timer-side push degrades
     // silently to the Job Board instead of crashing; session_start re-arms it.
     activePi = undefined;
+    searchSession.abort();
     if (event.reason === "quit" || event.reason === "reload") {
       // These ends have no following session_start in this process. Stop every
       // runtime's stalled-supervision tick so a timer left behind cannot keep

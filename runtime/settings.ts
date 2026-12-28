@@ -28,6 +28,7 @@ import {
   type ThinkingEffort,
 } from "./model-default.ts";
 import { writeTextAtomically } from "./storage.ts";
+import { DEFAULT_MCP_SEARCH_BACKEND, normalizeLibrarianSearchBackends, type LibrarianSearchBackend } from "./librarian-search-dispatch.ts";
 import { ROLES, type SigmaRole } from "./types.ts";
 
 export interface RoleOverride {
@@ -82,11 +83,11 @@ export interface NotificationSettings {
 }
 
 export interface LibrarianSettings {
-  /** Preferred search backend. Source: `PI_SIGMA_WEB_PROVIDER`. */
-  webProvider: "exa" | "tavily" | "duckduckgo";
-  /** Trust the transparent proxy's fake-IP ranges. Source: `PI_SIGMA_EGRESS_TRUST`. */
+  /** Ordered list of explicitly approved parent search backends. */
+  searchBackends: LibrarianSearchBackend[];
+  /** Trust the transparent proxy's fake-IP ranges for web_fetch only. */
   egressTrust: "" | "proxy";
-  /** Extra CIDRs allowed through the egress guard, comma separated. Source: `PI_SIGMA_TRUSTED_EGRESS_CIDRS`. */
+  /** Extra CIDRs allowed by the web_fetch egress guard, comma separated. */
   trustedEgressCidrs: string;
 }
 
@@ -174,7 +175,7 @@ export const DEFAULT_SETTINGS: PiSigmaSettings = {
     blockedNotifyLimit: 6,
   },
   librarian: {
-    webProvider: "exa",
+    searchBackends: [{ ...DEFAULT_MCP_SEARCH_BACKEND }],
     egressTrust: "",
     trustedEgressCidrs: "",
   },
@@ -404,6 +405,12 @@ export function loadSettings(filePath: string = settingsPath()): LoadedSettings 
 
   const warnings: SettingsWarning[] = [];
   const clamped = clampSettings(deepMerge(defaultSettings(), parsed), warnings, filePath);
+  if (isPlainObject(parsed.librarian) && !Object.hasOwn(parsed.librarian, "searchBackends")
+    && (parsed.librarian.webProvider === "tavily" || parsed.librarian.webProvider === "duckduckgo")) {
+    // Do not silently redirect a legacy non-Exa choice to a different service.
+    clamped.librarian.searchBackends = [];
+    warnings.push({ role: "librarian", message: "The old librarian.webProvider setting is retired. Choose an approved backend under librarian.searchBackends in /pi-sigma." });
+  }
   if (Object.prototype.hasOwnProperty.call(parsed, "roleDefaultsVersion")) {
     if (parsed.roleDefaultsVersion !== 1) {
       warnings.push({
@@ -441,6 +448,10 @@ export function clampSettings(
   warnings: SettingsWarning[] = [],
   path: string = settingsPath(),
 ): PiSigmaSettings {
+  const searchBackends = normalizeLibrarianSearchBackends(merged.librarian.searchBackends);
+  if (!searchBackends) {
+    warnings.push({ role: "librarian", message: `${path} has invalid librarian.searchBackends; search is disabled until the ordered backend bindings are corrected.` });
+  }
   return {
     version: 1,
     // Normalized state uses the current schema. This is not proof of a disk
@@ -474,7 +485,7 @@ export function clampSettings(
       blockedNotifyLimit: numberAt(merged.notifications.blockedNotifyLimit, 6, 0, 100),
     },
     librarian: {
-      webProvider: enumAt(merged.librarian.webProvider, ["exa", "tavily", "duckduckgo"] as const, "exa"),
+      searchBackends: searchBackends ?? [],
       egressTrust: enumAt(merged.librarian.egressTrust, ["" as const, "proxy" as const], ""),
       trustedEgressCidrs: stringAt(merged.librarian.trustedEgressCidrs, ""),
     },
