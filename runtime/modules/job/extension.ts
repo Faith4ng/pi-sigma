@@ -49,10 +49,13 @@ export function buildOwner(ctx: ExtensionContext): BuildOwner | undefined {
 
 export function formatBuild(status: BuildStatus, kind: JobKind = "build"): string {
   const result = status.result;
+  const durationSeconds = result?.startedAt !== undefined && Number.isFinite(result.finishedAt) && Number.isFinite(result.startedAt)
+    ? Math.max(0, (result.finishedAt - result.startedAt) / 1000)
+    : undefined;
   return [
     `${kind === "job" ? "Task" : "Build"} ${status.id} · ${status.state} · ${status.title}`,
     result ? `Exit: ${result.exitCode ?? "not recorded"}${result.signal ? ` · ${result.signal}` : ""}` : undefined,
-    result?.startedAt ? `Duration: ${Math.max(0, (result.finishedAt - result.startedAt) / 1000).toFixed(1)}s` : undefined,
+    durationSeconds !== undefined ? `Duration: ${durationSeconds.toFixed(1)}s` : undefined,
     `Log${result && !result.logSaved ? " (not confirmed saved)" : ""}: ${status.logPath}`,
     result?.note ?? status.note,
     status.viewNote ? `Tab cleanup not confirmed: ${status.viewNote}` : undefined,

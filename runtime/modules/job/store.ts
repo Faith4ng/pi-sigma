@@ -64,9 +64,25 @@ export interface BuildViewResult {
   note?: string;
 }
 
+const BUILD_OUTCOMES: readonly BuildOutcome[] = ["succeeded", "failed", "timed_out", "cancelled", "not_started", "unknown"];
+
+function isBuildResult(value: unknown): value is BuildResult {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const entry = value as Record<string, unknown>;
+  return typeof entry.outcome === "string" && (BUILD_OUTCOMES as readonly string[]).includes(entry.outcome)
+    && typeof entry.finishedAt === "number" && Number.isFinite(entry.finishedAt)
+    && (entry.startedAt === undefined || (typeof entry.startedAt === "number" && Number.isFinite(entry.startedAt)))
+    && (entry.exitCode === null || (typeof entry.exitCode === "number" && Number.isInteger(entry.exitCode)))
+    && (entry.signal === null || typeof entry.signal === "string")
+    && typeof entry.logSaved === "boolean"
+    && (entry.note === undefined || typeof entry.note === "string");
+}
+
 export function hasSavedBuildOutcome(result: BuildResult | undefined): boolean {
-  return result?.logSaved === true && (result.outcome === "succeeded" || result.outcome === "failed"
-    || result.outcome === "timed_out" || result.outcome === "cancelled");
+  return isBuildResult(result)
+    && result.logSaved === true
+    && (result.outcome === "succeeded" || result.outcome === "failed"
+      || result.outcome === "timed_out" || result.outcome === "cancelled");
 }
 
 export interface BuildStatus {
@@ -193,8 +209,9 @@ export function cancellationRequested(dir: string): boolean {
 export function readBuildStatus(dir: string, job: BuildJob): BuildStatus {
   const base = { id: job.id, title: job.title, cwd: job.cwd, deadlineAt: job.deadlineAt, logPath: logPath(dir) };
   try {
-    const result = readBuildJson<BuildResult>(dir, "result.json");
-    if (result) {
+    const result = readBuildJson<unknown>(dir, "result.json");
+    if (result !== undefined) {
+      if (!isBuildResult(result)) throw new Error("Invalid build result record");
       let viewNote: string | undefined;
       if (jobKind(job) === "job") {
         try {
