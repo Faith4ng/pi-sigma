@@ -111,6 +111,8 @@
 3. **fixer 不得只吃不可信文本执行任务**：外部 issue/PR/网页正文不能作为任务的唯一输入；要碰就先拆成"先审后改"，或等沙箱。
    理由就是第 1 条：它的执行面等于我的执行面。
 
+用户的 Pi agent 目录若安装了 `extensions/pi-gate/index.ts`，Sigma 会仅为 Fixer 显式添加这个扩展，并为 `run` 的 npm 脚本调用接入其 shell 对接器。npm 选择脚本、处理参数后，对接器才检查实际的字面 shell 命令；找不到对接器、无法读取 shell 配置或 shell 不受支持时拒绝该 npm 验证，不裸跑。`--no-extensions`、角色工具白名单和 npm 的 `--ignore-scripts` 不变。Node 脚本、间接生成的命令和脚本的 OS 权限仍如上，不算沙箱。
+
 <a id="tab-claims"></a>
 
 ### 2.2. tab claim 围栏的四个残余窗口（故意留下，别"顺手修"）

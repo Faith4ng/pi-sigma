@@ -5,6 +5,7 @@ import { StringDecoder } from "node:string_decoder";
 import { chmodSync, mkdtempSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { ensureDirectoryWithoutSymlinks, safeTempRoot, WorkspacePolicyError } from "../path-policy.ts";
+import { PI_GATE_NPM_SHELL_ENV, prepareGuardedNpm } from "../child-pi-gate.ts";
 import { validateExecRequest } from "./exec-policy.ts";
 
 /**
@@ -281,11 +282,27 @@ export const runTool = defineTool({
       Math.max(1, Math.floor(params.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS)),
     );
     const [program, ...args] = decision.argv as [string, ...string[]];
+    const wrapper = program === "npm" && process.env.PI_SIGMA_CHILD === "1" && process.env.PI_SIGMA_ROLE === "fixer"
+      ? process.env[PI_GATE_NPM_SHELL_ENV]
+      : undefined;
+    const cancelledBeforeLaunch = () => ({
+      content: [{ type: "text" as const, text: "Verification cancelled before launch." }],
+      details: { status: "aborted", aborted: true, argv: decision.argv },
+    });
+    let launchArgs = args;
     let childEnv: NodeJS.ProcessEnv;
     try {
       childEnv = buildRunEnvironment(runHome(), program);
+      if (wrapper) {
+        if (signal?.aborted) return cancelledBeforeLaunch();
+        const guarded = await prepareGuardedNpm(wrapper, context.cwd, childEnv, signal);
+        if (signal?.aborted) return cancelledBeforeLaunch();
+        launchArgs = [guarded.option, ...args];
+        childEnv = guarded.env;
+      }
     } catch (error) {
       if (!(error instanceof WorkspacePolicyError)) throw error;
+      if (wrapper && signal?.aborted) return cancelledBeforeLaunch();
       return {
         content: [{ type: "text", text: `Pi Sigma blocked this command: ${error.message}` }],
         details: { status: "blocked", reason: error.message, requested: params.command },
@@ -321,7 +338,7 @@ export const runTool = defineTool({
       aborted: boolean;
       spawnError?: string;
     }>((resolvePromise) => {
-      const child = spawn(program, args, {
+      const child = spawn(program, launchArgs, {
         cwd: context.cwd,
         shell: false,
         detached: true,
