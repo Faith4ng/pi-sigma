@@ -371,11 +371,16 @@ export function validateExecRequest(
 
 /** Truncate large output without hiding the part that usually holds the error. */
 export function capOutput(text: string, maxChars = 20_000): { text: string; truncated: boolean } {
-  if (text.length <= maxChars) return { text, truncated: false };
-  const head = Math.floor(maxChars * 0.6);
-  const tail = maxChars - head;
+  // A zero/negative/fractional budget must stay a real bound: `slice(-0)` is
+  // the whole string, so a zero cap used to echo the entire output back.
+  const limit = Number.isFinite(maxChars) ? Math.max(0, Math.floor(maxChars)) : text.length;
+  if (text.length <= limit) return { text, truncated: false };
+  const head = Math.floor(limit * 0.6);
+  const tail = limit - head;
+  const headText = head > 0 ? text.slice(0, head) : "";
+  const tailText = tail > 0 ? text.slice(-tail) : "";
   return {
-    text: `${text.slice(0, head)}\n\n[... ${text.length - maxChars} chars elided ...]\n\n${text.slice(-tail)}`,
+    text: `${headText}\n\n[... ${text.length - limit} chars elided ...]\n\n${tailText}`,
     truncated: true,
   };
 }

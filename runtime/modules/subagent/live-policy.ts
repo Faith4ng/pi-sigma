@@ -62,10 +62,11 @@ export function findTaskById(
 ): TaskRecord | undefined {
   const value = idOrPrefix.trim();
   if (!value) return undefined;
-  const byTaskId =
-    tasks.find((task) => task.taskId === value)
-    ?? tasks.find((task) => task.taskId.startsWith(value));
-  if (byTaskId) return byTaskId;
+  const exact = tasks.find((task) => task.taskId === value);
+  if (exact) return exact;
+  const taskIdMatches = tasks.filter((task) => task.taskId.startsWith(value));
+  if (taskIdMatches.length === 1) return taskIdMatches[0];
+  if (taskIdMatches.length > 1) return undefined;
   // Fall back to the visible alias, but never guess: a prefix that names two
   // children is refused, exactly as an ambiguous task prefix is upstream.
   const byAlias = tasks.filter((task) =>

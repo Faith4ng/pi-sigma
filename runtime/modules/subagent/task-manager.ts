@@ -2143,10 +2143,12 @@ export function attemptDurationSeconds(
   const attempt = task.attempts?.[task.attempts.length - 1];
   const startedAt = attempt?.startedAt ?? task.startedAt;
   if (!startedAt) return undefined;
+  const start = Date.parse(startedAt);
+  if (!Number.isFinite(start)) return undefined;
   const endedAt = attempt?.finishedAt ?? task.finishedAt;
   const end = endedAt ? Date.parse(endedAt) : (now ?? Date.now());
   if (!Number.isFinite(end)) return undefined;
-  return Math.max(0, Math.round((end - Date.parse(startedAt)) / 1000));
+  return Math.max(0, Math.round((end - start) / 1000));
 }
 
 function elapsedSeconds(startedAt: string, now: number): number {
@@ -2266,7 +2268,7 @@ type BlockedView = Pick<TaskRecord, "status" | "blockedSince">;
  * blocked, because the wait it reported died with it.
  */
 export function isBlocked(task: BlockedView): boolean {
-  return task.blockedSince !== undefined && isChildActive(task.status);
+  return typeof task.blockedSince === "number" && Number.isFinite(task.blockedSince) && isChildActive(task.status);
 }
 
 /** How long the current wait has been up, computed at read time. */

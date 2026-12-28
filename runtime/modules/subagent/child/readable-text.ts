@@ -7,7 +7,12 @@ export function decodeHtml(raw: string): string {
     .replace(/&#39;|&apos;/g, "'")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
-    .replace(/&#(\d+);/g, (_, value) => String.fromCodePoint(Number(value)));
+    .replace(/&#(\d+);/g, (match, value) => {
+      const codePoint = Number(value);
+      return Number.isInteger(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff
+        ? String.fromCodePoint(codePoint)
+        : match;
+    });
 }
 
 const BLOCK_CLOSING_TAG = /<\/\s*(?:p|div|section|article|aside|header|footer|main|nav|ul|ol|li|dl|dt|dd|table|thead|tbody|tfoot|tr|td|th|h1|h2|h3|h4|h5|h6|blockquote|pre|figure|figcaption|form|fieldset|details|summary)\s*>/gi;
