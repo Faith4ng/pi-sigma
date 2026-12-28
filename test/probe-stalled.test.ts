@@ -47,7 +47,7 @@ import {
   cureMechanism,
   generationDiagnostic,
 } from "../scripts/probe-stalled.ts";
-import { DEFAULT_STALLED_THRESHOLD_MS } from "../runtime/task-manager.ts";
+import { DEFAULT_STALLED_THRESHOLD_MS } from "../runtime/modules/subagent/task-manager.ts";
 
 const probeSource = readFileSync(new URL("../scripts/probe-stalled.ts", import.meta.url), "utf8");
 /** Source lines that actually execute: doc comments are allowed to *name* a danger. */

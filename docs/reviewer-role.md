@@ -9,7 +9,7 @@
 从项目根引用模块。以下只展示配置，不执行派发。假设 `workspace` 是宿主核准的当前工作区真实绝对路径，其中 `src` **只有** `item.ts` 和 `peer.md` 两个已获准检查的文本文件。
 
 ```ts
-import { loadReviewerProfile, reviewerConfig, type ReviewerScope } from "./runtime/reviewer-role.ts";
+import { loadReviewerProfile, reviewerConfig, type ReviewerScope } from "./runtime/modules/reviewer/reviewer-role.ts";
 
 const profile = loadReviewerProfile(); // { source: "file" | "builtin", tools, instructions }
 function prepare(workspace: string) {
@@ -23,7 +23,7 @@ function prepare(workspace: string) {
 ```
 
 - `loadReviewerProfile(dir?)` 默认读 `runtime/agents/reviewer.md`；目录参数用于隔离检查。仅文件缺失时使用 `runtime/generated/role-fallbacks.ts` 的独立 `REVIEWER_PROFILE_FALLBACK`。非普通文件、链接、解析错误、模型或降级配置、与生成内容不符都报错。`reviewerConfig` 自行从默认目录加载，不接受外部档案、模型、工具列表或权限根。
-- `runtime/role-profile.ts` 的 `parseReviewerProfile` 和普通解析器共用 frontmatter 解析逻辑，审查档案只接受 `tools` 和非空正文。工具声明和正文只手工维护在 Markdown；另有代码固定的 `REVIEWER_TOOLS` 安全上限。源文件和回退都必须恰好包含 `read/grep/find/ls` 各一次。普通角色两张表不包含 reviewer，普通加载器拒绝该角色。档案变更后须由项目生成器更新回退，`--check` 只检查，不修复。
+- `runtime/sigma/role-profile.ts` 的 `parseReviewerProfile` 和普通解析器共用 frontmatter 解析逻辑，审查档案只接受 `tools` 和非空正文。工具声明和正文只手工维护在 Markdown；另有代码固定的 `REVIEWER_TOOLS` 安全上限。源文件和回退都必须恰好包含 `read/grep/find/ls` 各一次。普通角色两张表不包含 reviewer，普通加载器拒绝该角色。档案变更后须由项目生成器更新回退，`--check` 只检查，不修复。
 - `reviewerConfig(scope)` 返回冻结的 `role: "reviewer"`、`sameModel/fresh/isolated/readOnly: true`、`source`、`instructions`、`tools`、`extensions` 和 `env`。这些是宿主必须落实的要求，不是执行成功证明。不要传给普通 `ChildRunOptions`，也不要叠加普通角色的提示词、工具、扩展或环境。专用扩展列表只有 `runtime/child/access-guard.ts`。
 - 宿主提供明确授权的文件和目录名，不是递归根。`files` 至少一项，`directories` 可为空；两者合计至多 512 项，不得重复或互相冲突。每个目录至少有一个明确指定的直属文件。交付物之外的依赖也需单独授权；新发现的依赖未获准时，报告覆盖缺口，不能靠路径猜测或自行扩大范围。
 - `env` 由 `reviewerEnvironment` 生成，须原样传递。`PI_SIGMA_CHILD=1`、`PI_SIGMA_ROLE=reviewer`、`PI_SIGMA_WORKSPACE_ROOT` 与版本 1 的 `PI_SIGMA_REVIEWER_SCOPE` 对应。后者为规范 JSON（`version, role, workspace, files, directories, privateRootsHash`，至多 64 KiB）。`PI_SIGMA_ALLOWED_TOOLS` 固定为四工具 JSON，`PI_SIGMA_ALLOWED_READ_ROOTS`、`PI_SIGMA_ALLOWED_WRITE_ROOTS`、`PI_SIGMA_BLOCKED_READ_ROOTS` 均为 `[]`，`PI_SIGMA_SCRATCH_ROOT` 为空字符串。普通环境不是补充授权渠道。
@@ -33,7 +33,7 @@ function prepare(workspace: string) {
 
 ## 子端检查
 
-实际入口是 `runtime/child/access-guard.ts` 的默认导出 `registerAccessGuard`。它在解析普通权限根**之前**识别 reviewer 角色或专用范围，交给 `runtime/child/reviewer-guard.ts` 的 `reviewerGuard`。缺失或未知角色也不能直接使用普通工具环境。初始化失败仍注册拒绝所有调用的 `tool_call` 回调；事后修正环境不会激活这个回调。有效回调每次先重核配置、`ctx.cwd` 和私有根。发现不一致、私有根覆盖授权目标或无法复核时，该回调此后拒绝所有调用，即便移走私有根或恢复原环境也不重新放行。宿主须停止本次执行并重新核实授权。单次参数或材料检查失败只拒绝当次调用。获准时返回 `undefined`，拒绝时返回 `{ block: true, reason: "Pi Sigma reviewer blocked: …" }`，不回显文件内容或未授权条目名。
+实际入口是 `runtime/child/access-guard.ts` 的默认导出 `registerAccessGuard`。它在解析普通权限根**之前**识别 reviewer 角色或专用范围，交给 `runtime/modules/reviewer/child/reviewer-guard.ts` 的 `reviewerGuard`。缺失或未知角色也不能直接使用普通工具环境。初始化失败仍注册拒绝所有调用的 `tool_call` 回调；事后修正环境不会激活这个回调。有效回调每次先重核配置、`ctx.cwd` 和私有根。发现不一致、私有根覆盖授权目标或无法复核时，该回调此后拒绝所有调用，即便移走私有根或恢复原环境也不重新放行。宿主须停止本次执行并重新核实授权。单次参数或材料检查失败只拒绝当次调用。获准时返回 `undefined`，拒绝时返回 `{ block: true, reason: "Pi Sigma reviewer blocked: …" }`，不回显文件内容或未授权条目名。
 
 | 工具 | 对应示例的合法输入 | 范围限制 |
 | --- | --- | --- |
@@ -46,13 +46,13 @@ function prepare(workspace: string) {
 
 - 路径是工作区内的 NFC 相对名，最多 512 个 JS 字符单元。每段以字母、数字或下划线开头，后续还可含点和连字符。不接受隐藏段、`.`、`..`、绝对路径、`@`、`~`、URL、反斜杠或空段。工作区也须符合分段规则，不允许文件系统根、HOME 或系统临时顶层等宽根。私有状态、agent 目录和临时 `pi-sigma` 命名空间受保护，包括其嵌入工作区的真实目标。
 - 仅接受代码列出的源码、标记及文本后缀，以及单独明确授权、文件名严格为 `package.json` 的项目元数据。逐层核对目录和真实路径，拒绝符号链接、跨设备路径、多硬链接文件及设备、套接字等特殊目标。只对获准文件作有界、只读、不跟随末级链接的检查；单文件最多 1 MiB，须完整读取、身份一致且为 UTF-8 文本。拒绝敏感名称、私钥标记、Bearer 凭据和含用户信息的常见 URL 写法。
-- `runtime/child/reviewer-content.ts` 对包清单同时检查原文和解码后的每层字段及字符串，拒绝重复键、非法 JSON、没有包名、未知顶层字段、敏感内容和过深结构。仅作为证据读取，不执行脚本或解析依赖。其他 `.json`、锁文件、私有根和未授权同目录文件不因此可读。
+- `runtime/modules/reviewer/child/reviewer-content.ts` 对包清单同时检查原文和解码后的每层字段及字符串，拒绝重复键、非法 JSON、没有包名、未知顶层字段、敏感内容和过深结构。仅作为证据读取，不执行脚本或解析依赖。其他 `.json`、锁文件、私有根和未授权同目录文件不因此可读。
 - `hasProtectedContent` 检查完整赋值字段名，而不只看末尾。它识别 `PRIVATE_KEY`、`AWS_SECRET_ACCESS_KEY`、`clientSecretValue` 等复合名称，涵盖常见的引号、索引、驼峰、分隔符和逻辑赋值。只对 JS/TS 中有歧义的普通名称区分有限的类型、比较、计算索引、布尔判决和用量等写法。测试代码仍检查凭据；仅测试文件中所有者、租约或锁的 `token` 赋为固定占位符 `other/stale/expired` 的独立赋值视为模拟状态。不会跳过同一行的其他字段、未命中 `grep` 的行或 `find` 未选中的目录成员。这是保守的模式检查，不是完整语法分析或秘密识别器；仍可能误拒或漏检，宿主须事前筛选非敏感材料。
 - 目录授权本身不授予成员权限。`find/ls` 先核对整个直属成员集合及每个文件，合计最多 8 MiB。多出、缺失、嵌套、链接、受保护内容、检查期间发现变化或不能完整核实时，整次拒绝；不能靠过滤输出证明安全。混合目录中仍可单独授权安全文件作 `read/grep`，不授予该目录列举权限。
 
 ## 与 R1a 报告的衔接
 
-[审查档案](../runtime/agents/reviewer.md) 的后两段对应 [v1 实现](../runtime/reviewer-protocol.ts) 的 `report`、`finding`、`citation`、`argument`。宿主提供原始 `execution`、绑定的 `criteria[].clauses`、可核对的观察引用及 `appliesTo`，不能让模型自定观察范围或补造宿主事实。`quote` 必须来自对应输出，至多 256 个 Unicode 码点，少于 3 个时必须是完整输出。`measure` 以完整输出而非摘录复算，`checkReason` 逐一核销条款与观察的对应关系。`validateReview` 要求每项标准、每份交付的完整 `read` 及全部指定比较都有覆盖。缺项或伪造为 `invalid`；完整、真实地报告反证为 `rejected`，建议不影响结论。钩子放行本身不生成这些记录。
+[审查档案](../runtime/agents/reviewer.md) 的后两段对应 [v1 实现](../runtime/modules/reviewer/reviewer-protocol.ts) 的 `report`、`finding`、`citation`、`argument`。宿主提供原始 `execution`、绑定的 `criteria[].clauses`、可核对的观察引用及 `appliesTo`，不能让模型自定观察范围或补造宿主事实。`quote` 必须来自对应输出，至多 256 个 Unicode 码点，少于 3 个时必须是完整输出。`measure` 以完整输出而非摘录复算，`checkReason` 逐一核销条款与观察的对应关系。`validateReview` 要求每项标准、每份交付的完整 `read` 及全部指定比较都有覆盖。缺项或伪造为 `invalid`；完整、真实地报告反证为 `rejected`，建议不影响结论。钩子放行本身不生成这些记录。
 
 ## 责任边界
 

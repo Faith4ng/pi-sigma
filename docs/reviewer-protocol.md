@@ -1,6 +1,6 @@
 # Reviewer v1：宿主数据校验（R1a）
 
-`runtime/reviewer-protocol.ts` 只处理内存数据。它不注册角色、不执行工具、不派发、不授予权限、不写状态，也不决定 Goal 结案。以下 API 接受已解码的 `unknown`；对象字段封闭、必填，不转换类型。输入应是普通 JSON 数据，传输层需拒绝重复键并限制输入规模。除保留原样的工具 `output` 外，文本非空、无首尾空白、控制字符、格式字符或孤立代理项；摘要为 64 位小写十六进制 SHA-256。
+`runtime/modules/reviewer/reviewer-protocol.ts` 只处理内存数据。它不注册角色、不执行工具、不派发、不授予权限、不写状态，也不决定 Goal 结案。以下 API 接受已解码的 `unknown`；对象字段封闭、必填，不转换类型。输入应是普通 JSON 数据，传输层需拒绝重复键并限制输入规模。除保留原样的工具 `output` 外，文本非空、无首尾空白、控制字符、格式字符或孤立代理项；摘要为 64 位小写十六进制 SHA-256。
 
 ## 派发与核对
 
@@ -9,7 +9,7 @@
 ```ts
 import { createHash } from "node:crypto";
 import { supportsReviewer, bindReview, compareReviews, checkReceipt, checkStatus,
-  validateReview, type ReviewRequest, type ReviewHost, type ReviewReport } from "./runtime/reviewer-protocol.ts";
+  validateReview, type ReviewRequest, type ReviewHost, type ReviewReport } from "./runtime/modules/reviewer/reviewer-protocol.ts";
 
 const isolation = { role: "reviewer", fresh: true, isolated: true, readOnly: true } as const;
 const capable = supportsReviewer({ version: 1, kind: "capability", ...isolation, sameModel: true });

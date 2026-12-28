@@ -8,9 +8,9 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { Herdr, herdrCliAsync } from "../runtime/herdr.ts";
-import { sweepDeadChildTabs } from "../runtime/pane-runner.ts";
-import { claimTab, readTabClaim } from "../runtime/tab-claims.ts";
+import { Herdr, herdrCliAsync } from "../runtime/sigma/herdr.ts";
+import { sweepDeadChildTabs } from "../runtime/modules/subagent/pane-runner.ts";
+import { claimTab, readTabClaim } from "../runtime/sigma/tab-claims.ts";
 import { ProbeTabs } from "./probe-tabs.ts";
 
 export async function main(): Promise<void> {
@@ -52,7 +52,7 @@ export async function main(): Promise<void> {
     const unknown = await create(a, "σ reclaim unknown");
     const remote = await create(b, "σ reclaim other-workspace");
     claimTab(mine.tab.tab_id, { paneId: mine.pane.pane_id });
-    const claimsUrl = pathToFileURL(join(import.meta.dirname, "../runtime/tab-claims.ts")).href;
+    const claimsUrl = pathToFileURL(join(import.meta.dirname, "../runtime/sigma/tab-claims.ts")).href;
     const code = `import { claimTab } from ${JSON.stringify(claimsUrl)};
       for (const tab of JSON.parse(process.argv[1])) claimTab(tab.tab.tab_id, { paneId: tab.pane.pane_id });
       process.on("message", () => process.exit(0));

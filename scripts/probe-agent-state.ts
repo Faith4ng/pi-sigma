@@ -12,7 +12,7 @@
  * thing under test is "a pane child + herdr", so it calls `runPaneChild()`
  * directly and reads `herdr tab list` over the CLI, stripping the `result`
  * envelope by hand (`{"result":{"tabs":[…]}}`) so the probe can never inherit a
- * bug — or a silent fallback — from runtime/herdr.ts.
+ * bug — or a silent fallback — from runtime/sigma/herdr.ts.
  *
  *   node scripts/probe-agent-state.ts
  *
@@ -25,14 +25,14 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { makeChildPrompt } from "../runtime/child-prompt.ts";
+import { makeChildPrompt } from "../runtime/modules/subagent/child-prompt.ts";
 import {
   paneBackendAvailable,
   paneRunTarget,
   runPaneChild,
   sweepDeadChildTabs,
-} from "../runtime/pane-runner.ts";
-import { Herdr, detectContext } from "../runtime/herdr.ts";
+} from "../runtime/modules/subagent/pane-runner.ts";
+import { Herdr, detectContext } from "../runtime/sigma/herdr.ts";
 
 const herdrBin = process.env.HERDR_BIN_PATH || "herdr";
 const context = detectContext();
@@ -109,7 +109,7 @@ writeFileSync(parentSessionPath, "{}\n", "utf8");
 // Long enough that a real turn is still running when we poll: reading a 1k-line
 // source file and enumerating its exports costs the model several seconds.
 const task =
-  "用 read 工具读取 runtime/herdr.ts 的前 260 行，然后按出现顺序列出其中所有 `export` 的符号名"
+  "用 read 工具读取 runtime/sigma/herdr.ts 的前 260 行，然后按出现顺序列出其中所有 `export` 的符号名"
   + "（只列名字，最多 25 个）。不要使用除 read 以外的工具。";
 
 console.log(`[probe] agent=${agentName} label=${label} workspace=${workspaceId || "(default)"} sessionDir=${sessionDir}`);

@@ -45,7 +45,7 @@ shell/node 入口；验证本身不经过 npm，也不触发它的 `pre*`/`post*
 **为什么没有“同步等孩子”这个选项**：父回合是你唯一的对话通道，工具在飞时它一个字也发不出来；
 而过去解冻的唯一手段（ESC）会直接 `cancel` 孩子、丢掉它已经做完的活。所以“等”这个动作从模型手里收走了：
 需要报告就结束本轮，推送会唤醒你；想盯着看用 `/live`；想一次拿多份用 `subagent_status` 的 `collect`（它只读不等）。
-不变式由 `test/no-blocking-dispatch.test.ts` 守着。
+不变式由 `test/subagent/no-blocking-dispatch.test.ts` 守着。
 内部 `TaskManager.submit()`、阻塞 `collect()` 和 `CollectResult` 已退役；仓外直接调用者需迁移到
 `spawn()` + `awaitTerminal()` 并自行选择取消策略，或用非阻塞 `harvest()`。模型侧 `subagent_status.collect` 不变，旧参数和旧台账兼容保留。
 
@@ -109,7 +109,7 @@ shell/node 入口；验证本身不经过 npm，也不触发它的 `pre*`/`post*
 | `★` 前缀 | 标记“这一行已被 pin” | 只读标记；只有 `/board` 会显示（`/resume` 完全不知道 pin） |
 
 - **能改的键只有四个**：`↑/↓/Enter/Esc` 通过 `tui.select.*` 走 `~/.pi/agent/keybindings.json`；其余全部硬编码在
-  `runtime/picker.ts` 的 `handleInput()` 里，改配置文件无效。
+  `runtime/modules/subagent/picker.ts` 的 `handleInput()` 里，改配置文件无效。
 - **列表分阶段加载**：同一 Pi 进程内优先显示内存里的上次结果；首次打开先预览当前目录和已知子会话，再补齐全局索引。
   预览期间可浏览和搜索（结果可能不全），刷新完成后才可操作。面板打开时每 5 秒更新任务状态，磁盘全量索引约每 30 秒刷新一次；本地改名、删组等会使索引提前失效。
 - **pin 只改顺序，不改可见性**：树形态下被搬走的是 pinned 行**连同它当前展开的子树**，pinned 之间保持 `modified`
@@ -167,14 +167,14 @@ frontmatter 的 `tools` 是**唯一真相源**——它同时决定 `--tools` �
 |---|---|---|
 | `explorer` | `read, grep, find, ls, self_report` | **没有 bash**，文件操作只读 |
 | `librarian` | `read, grep, find, ls, web_search, web_fetch, self_report` | 联网调研；搜索使用父会话获准的 Exa REST 或 Pi MCP，网页抓取单独校验 |
-| `fixer` | `read, grep, find, ls, edit, write, run, self_report` | `run` 是受限执行器（见 `runtime/child/exec-policy.ts`），不是任意 shell |
+| `fixer` | `read, grep, find, ls, edit, write, run, self_report` | `run` 是受限执行器（见 `runtime/modules/subagent/child/exec-policy.ts`），不是任意 shell |
 
 `self_report` 只返回两项声明，不读写文件、不执行命令、不联网、不终结任务。只有角色工具表显式列出时才激活；
 调用可选，不能违反 Task 的禁工具要求，也不要求给 JSON/纯数字等正文加标题或尾注。
 缺档案时的生成 fallback 不含模型 pin；档案存在但损坏则拒绝，不静默降级。迁移后**缺 profile 不再丢角色默认模型**（模型单源在 `settings.roles`），但仍拿不到档案的 `tools`/instructions（改用内建）与 `modelFallbacks`。
 
 档案里出现未知工具名会**拒绝派发**，不会静默放宽边界。工具名集合是**代码白名单**
-（`KNOWN_CHILD_TOOLS`，`runtime/role-profile.ts`）——**profile 加不了 `bash`**，也不靠生成的 fallback 表自扩权，
+（`KNOWN_CHILD_TOOLS`，`runtime/sigma/role-profile.ts`）——**profile 加不了 `bash`**，也不靠生成的 fallback 表自扩权，
 那需要改代码。
 
 #### fixer `run` 的进程与环境边界
@@ -205,7 +205,7 @@ OS 用户权限运行，不受 read/write roots 约束（见[执行权限风险]
 socket，而沙箱 HOME 会让它去 `<scratch>/run-home/.config/herdr/herdr.sock` 找，于是所有 herdr 读数都报
 `server_not_running`（2026-09-10 实测：fixer 孩子用 `herdr agent list` 想读自己的 pane 页脚时撞到）。转发的是**路径**不是权限——
 孩子的 herdr 能力仍由 argv 白名单决定（只读 verb；`herdr tab close` 已从孩子白名单里移除：裸 CLI 关 tab 会绕过
-`runtime/herdr.ts` 的 claim 围栏，而孩子本来也不拥有 teardown）。
+`runtime/sigma/herdr.ts` 的 claim 围栏，而孩子本来也不拥有 teardown）。
 
 #### 孩子的默认模型：持久默认在 `settings.roles`
 
@@ -297,7 +297,7 @@ modelFallbacks:
    并不表示已发现或读取敏感文件；这不是放宽过滤规则。任何 `.git` metadata 与 `~/miniconda3`（可由 `PI_SIGMA_WRITE_DENY_ROOTS`
    扩展）永久不可写，`authorizedPaths` 不能覆盖这些禁令。
 
-### 并发与重试上限（`runtime/types.ts:2-4`）
+### 并发与重试上限（`runtime/modules/subagent/types.ts`）
 
 - 同时最多 **3** 个活跃孩子，多余的排队（`task-manager.ts:1110`）
 - 可重试类失败**自动**重派，最多 3 次尝试（`MAX_ATTEMPTS`）；手动 `resume` 不叠加自动重试（只跑一次）
@@ -315,7 +315,7 @@ herdr environment`），不会偷偷降级——headless rpc 后端已彻底删�
 pi 里只有扩展自己的对话框（`ctx.ui.select/confirm/input/editor/custom`）会真的挂住等人——内置工具
 越界一律返回错误、不弹框。所以本扩展的处理是：
 
-1. **孩子自己**往 herdr 写一个等待标签（`runtime/child/blocked-bridge.ts`，随 pi 的
+1. **孩子自己**往 herdr 写一个等待标签（`runtime/modules/subagent/child/blocked-bridge.ts`，随 pi 的
    `ui_prompt_start/end` 生灭）
 2. 父侧**独立于 agent 状态机**读这个标签：Job Board 显示 `awaiting input`、孩子 tab 标题加 `⏸`、
    桌面通知**首次立即 + 每 5 分钟一次、上限 6 次**后静默（等待态一直留在板上）
@@ -488,6 +488,19 @@ path-policy 一律保留，`accept` 只作用于弹窗本身，不会放宽角�
 
 `web_fetch` 遵循大小写 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 与 `NO_PROXY`（小写优先），不支持 SOCKS/PAC 或代理失败后悄悄直连。响应按解压后的字节流式限长 2 MiB；30 秒期限覆盖 DNS、重定向、响应头与正文，结束或取消时释放连接。
 
+## 源码结构
+
+`runtime/main.ts` 是唯一的 Pi 扩展入口，负责组装公共功能和三个模块。
+
+| 目录 | 职责 |
+|---|---|
+| [`runtime/sigma/`](./runtime/sigma/) | 公共配置、角色档案、Herdr 通信、路径与文件操作、会话兼容和 `/tasks` 界面 |
+| [`runtime/modules/subagent/`](./runtime/modules/subagent/) | Explorer、Librarian、Fixer 的派发和监督，子会话、报告、`/board` 和 `/live` |
+| [`runtime/modules/job/`](./runtime/modules/job/) | `sigma_build` 和 `sigma_job` 的 tmux 执行、台账、完成回唤和标签页回收 |
+| [`runtime/modules/reviewer/`](./runtime/modules/reviewer/) | [宿主绑定的独立只读审查](./docs/reviewer-runtime.md)，目前只向 Pi 1.11.0 开放，不是普通子角色 |
+
+`/tasks` 合并显示子任务、构建和长任务，各自保留原来的状态和操作。Reviewer 使用同一并发队列，但只通过宿主接口交付结果。`runtime/agents/` 仍是角色档案的编辑位置。测试按 `test/sigma/`、`test/subagent/`、`test/job/`、`test/reviewer/` 分组，测试入口和探针测试留在 `test/` 根目录。
+
 ## 部署形态（有意为之，别踩）
 
 本仓库是一个 **pi package**（`package.json` 的 `pi.extensions` 声明入口为 `./runtime/main.ts`），
@@ -514,6 +527,7 @@ path-policy 一律保留，`accept` 只作用于弹窗本身，不会放宽角�
 
 ```bash
 bash scripts/test.sh              # 角色漂移检查 + typecheck + 单测
+bash scripts/test.sh test/job/*.test.ts  # 示例：只跑 Job 组单测，仍检查角色漂移和类型
 node scripts/verify-test-temp-clean.ts # 运行完整验证链路并检查新增临时目录／共享 claim 泄漏
 bash scripts/check-install.sh     # 安装态校验（packages 登记 + 入口存在 + 无旧残留）
 node scripts/probe-builds.ts /absolute/path/to/tmux # 真实 Herdr + 独立测试 Pi，只执行无模型的短命令
@@ -551,7 +565,7 @@ node scripts/verify-pane-manager.ts  # TaskManager 驱动 pane：duplicate guard
 - hazat/pi-extension、amos Blomqvist 的 pi-extension subagents — 子代理生命周期分层
   （activity / status / session / done）与 `agents/*.md` 角色档案形态
 - tmux-pilot、libtmux 的自动化惯例 — pane 就绪的双条件判定与"永远带硬超时"
-  （*Timing is a guess; a marker is a fact*，见 `runtime/pane-runner.ts`）
+  （*Timing is a guess; a marker is a fact*，见 `runtime/modules/subagent/pane-runner.ts`）
 - herdr（本地 CLI）— pane / tab / agent 状态 / notify / 事件订阅，本项目的唯一后端
 - pi 官方 extension API 的边界即约束 — session 生命周期、stale-ctx 语义、**没有内置 subagent**
   （P0 修复 `8787834` 即源于此）

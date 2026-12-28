@@ -4,7 +4,7 @@
  * Part 1 measured an alarming transition: a child that emitted
  * `herdr:blocked active=true` and then `active=false` went
  * `idle → blocked → **done**`, never back to `idle`. `done` is terminal for the
- * supervisor (`runtime/pane-runner.ts` treats `idle|done` as "settle and read
+ * supervisor (`runtime/modules/subagent/pane-runner.ts` treats `idle|done` as "settle and read
  * the report"), so a released blocked episode that reports `done` with no report
  * in the transcript is a `missing_report` failure. Before wiring anything, this
  * finds out:
@@ -21,8 +21,8 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, realpathSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { Herdr, HerdrSocket, detectContext, toPaneLabel } from "../runtime/herdr.ts";
-import { herdrStateIntegration, paneRunCommand, waitForPaneAgent } from "../runtime/pane-runner.ts";
+import { Herdr, HerdrSocket, detectContext, toPaneLabel } from "../runtime/sigma/herdr.ts";
+import { herdrStateIntegration, paneRunCommand, waitForPaneAgent } from "../runtime/modules/subagent/pane-runner.ts";
 
 const herdrBin = process.env.HERDR_BIN_PATH || "herdr";
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));

@@ -9,12 +9,12 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFil
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { Herdr, herdrCliAsync, isHerdrNotFoundError } from "../runtime/herdr.ts";
-import { herdrStateIntegration, paneRunCommand, shellQuote } from "../runtime/pane-runner.ts";
-import { StateStore } from "../runtime/storage.ts";
-import { tabClaimsDir, pidAlive, type TabClaim } from "../runtime/tab-claims.ts";
-import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
-import { RESULT_CUSTOM_TYPE, INTERRUPTED_CUSTOM_TYPE } from "../runtime/report-card.ts";
+import { Herdr, herdrCliAsync, isHerdrNotFoundError } from "../runtime/sigma/herdr.ts";
+import { herdrStateIntegration, paneRunCommand, shellQuote } from "../runtime/modules/subagent/pane-runner.ts";
+import { StateStore } from "../runtime/modules/subagent/storage.ts";
+import { tabClaimsDir, pidAlive, type TabClaim } from "../runtime/sigma/tab-claims.ts";
+import { removeTaskScratchRoot } from "../runtime/sigma/path-policy.ts";
+import { RESULT_CUSTOM_TYPE, INTERRUPTED_CUSTOM_TYPE } from "../runtime/modules/subagent/report-card.ts";
 import { ProbeTabs } from "./probe-tabs.ts";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));

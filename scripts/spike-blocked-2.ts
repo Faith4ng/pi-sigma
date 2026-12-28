@@ -23,8 +23,8 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, realpathSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { Herdr, HerdrSocket, detectContext, toAgentName, toPaneLabel } from "../runtime/herdr.ts";
-import { herdrStateIntegration, paneRunCommand, waitForPaneAgent } from "../runtime/pane-runner.ts";
+import { Herdr, HerdrSocket, detectContext, toAgentName, toPaneLabel } from "../runtime/sigma/herdr.ts";
+import { herdrStateIntegration, paneRunCommand, waitForPaneAgent } from "../runtime/modules/subagent/pane-runner.ts";
 
 const herdrBin = process.env.HERDR_BIN_PATH || "herdr";
 

@@ -1,9 +1,9 @@
 import { appendFileSync, readFileSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { registerRoleSettingsCommand } from "../../runtime/role-settings.ts";
-import { readSessionRoleOverrides } from "../../runtime/session-role-settings.ts";
-import { SigmaLiveViewer } from "../../runtime/live-viewer.ts";
-import type { TaskRecord } from "../../runtime/types.ts";
+import { registerRoleSettingsCommand } from "../../runtime/sigma/role-settings.ts";
+import { readSessionRoleOverrides } from "../../runtime/sigma/session-role-settings.ts";
+import { SigmaLiveViewer } from "../../runtime/modules/subagent/live-viewer.ts";
+import type { TaskRecord } from "../../runtime/modules/subagent/types.ts";
 
 /** Uses the real settings command and real SDK session replacements, no mocks. */
 export default function parent(pi: ExtensionAPI): void {

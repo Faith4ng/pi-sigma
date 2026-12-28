@@ -6,13 +6,13 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { closeTabViaCli, detectContext, Herdr } from "../runtime/herdr.ts";
+import { closeTabViaCli, detectContext, Herdr } from "../runtime/sigma/herdr.ts";
 import { COUNT_TASK } from "./probe-stalled.ts";
-import { paneRunTarget, runPaneChild } from "../runtime/pane-runner.ts";
-import { StateStore } from "../runtime/storage.ts";
-import { releaseTabClaim } from "../runtime/tab-claims.ts";
-import { TaskManager } from "../runtime/task-manager.ts";
-import type { TaskRecord } from "../runtime/types.ts";
+import { paneRunTarget, runPaneChild } from "../runtime/modules/subagent/pane-runner.ts";
+import { StateStore } from "../runtime/modules/subagent/storage.ts";
+import { releaseTabClaim } from "../runtime/sigma/tab-claims.ts";
+import { TaskManager } from "../runtime/modules/subagent/task-manager.ts";
+import type { TaskRecord } from "../runtime/modules/subagent/types.ts";
 
 const repo = resolve(import.meta.dirname, "..");
 const runRoot = mkdtempSync(join(tmpdir(), "pi-sigma-interrupt-probe-"));
@@ -135,7 +135,7 @@ async function readyQuietTask(task: TaskRecord): Promise<{ tabId: string; paneId
   }, 90_000, `own child tab ${target.label}`);
   owned.push({ task, tabId });
   // `run` hands the spawned command a *private* TMPDIR inside the task's own
-  // scratch root (`runtime/child/fixer-exec.ts`), so the fixture's pid file is
+  // scratch root (`runtime/modules/subagent/child/fixer-exec.ts`), so the fixture's pid file is
   // always under `task.scratchRoot` but the exact layout belongs to that helper.
   // The key is the child's pid, which the runner only learns after the pane is
   // up - so wait for it instead of building a path out of `undefined`.

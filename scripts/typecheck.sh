@@ -5,7 +5,7 @@
 # only strips types), so a reference to a name that does not exist ships green
 # and explodes in the user's face — exactly what happened to `/live`, which threw
 # `alive is not defined` for every case except "exactly one active child"
-# (runtime/live-viewer.ts, caught only by hand).
+# (runtime/modules/subagent/live-viewer.ts, caught only by hand).
 #
 # `TS2307` for @earendil-works/* is expected and filtered: pi's own packages
 # live in the pi installation and resolve at runtime; vendoring their .d.ts here

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { TaskManager } from "../runtime/task-manager.ts";
-import { ROLES } from "../runtime/types.ts";
+import { TaskManager } from "../runtime/modules/subagent/task-manager.ts";
+import { ROLES } from "../runtime/sigma/roles.ts";
 
 export const SELF_REPORT_BODIES = {
   explorer: '  \n{"role":"explorer","value":42}\n\t ',

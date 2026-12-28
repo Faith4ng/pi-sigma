@@ -24,7 +24,7 @@
 import { readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { tabClaimsDir } from "../runtime/tab-claims.ts";
+import { tabClaimsDir } from "../runtime/sigma/tab-claims.ts";
 import { runTestProcess } from "./test-process.ts";
 
 // Direct node invocation does not get npm's implicit package-root cwd.

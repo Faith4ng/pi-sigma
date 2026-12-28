@@ -15,10 +15,10 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { StateStore } from "../runtime/storage.ts";
-import { TaskManager } from "../runtime/task-manager.ts";
-import { Herdr, detectContext } from "../runtime/herdr.ts";
-import { paneBackendAvailable, runPaneChild } from "../runtime/pane-runner.ts";
+import { StateStore } from "../runtime/modules/subagent/storage.ts";
+import { TaskManager } from "../runtime/modules/subagent/task-manager.ts";
+import { Herdr, detectContext } from "../runtime/sigma/herdr.ts";
+import { paneBackendAvailable, runPaneChild } from "../runtime/modules/subagent/pane-runner.ts";
 import { ProbeTabs } from "./probe-tabs.ts";
 
 const probeTabs = new ProbeTabs(new Herdr(detectContext()));

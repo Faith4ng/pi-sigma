@@ -1,0 +1,179 @@
+import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import registerPiSigma from "../../runtime/main.ts";
+import { hostState } from "../../runtime/sigma/host-runtime.ts";
+import { StateStore } from "../../runtime/modules/subagent/storage.ts";
+import { deliveredReportRounds, reportRoundKey } from "../../runtime/modules/subagent/result-delivery.ts";
+import type { TaskRecord } from "../../runtime/modules/subagent/types.ts";
+import { tempDir, test } from "../temp-dir.ts";
+
+// Sending is deliberately separate from persistence: Pi's sendMessage returns
+// void, and a queued steer can still be lost before reaching the session file.
+function api() {
+  const handlers = new Map<string, Function[]>(), tools = new Map<string, any>();
+  const messages: any[] = [];
+  const pi: any = {
+    events: { on() {} },
+    on(name: string, handler: Function) { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
+    registerTool(tool: any) { tools.set(tool.name, tool); },
+    registerCommand() {}, registerMessageRenderer() {}, appendEntry() {}, getSessionName: () => "fixture",
+    sendMessage(message: any) { messages.push(message); },
+  };
+  return { pi, messages, tools,
+    async emit(name: string, event: any, ctx?: any) { for (const handler of handlers.get(name) ?? []) await handler(event, ctx); },
+  };
+}
+
+function fixture(t: Parameters<Parameters<typeof test>[1]>[0], overrides: Partial<TaskRecord> = {}) {
+  const root = tempDir("sigma-result-delivery-"), parent = join(root, "parent.jsonl");
+  const previous = new Map(["HERDR_ENV", "HERDR_SOCKET_PATH", "PI_SIGMA_TMP_ROOT"].map((key) => [key, process.env[key]]));
+  process.env.HERDR_ENV = "0"; delete process.env.HERDR_SOCKET_PATH; process.env.PI_SIGMA_TMP_ROOT = root;
+  const store = new StateStore(root), reportPath = join(root, "report.md");
+  writeFileSync(reportPath, "preserved report");
+  const now = new Date().toISOString();
+  const task: TaskRecord = { taskId: "delivery-task", parentSessionPath: parent, parentCwd: root, role: "explorer",
+    taskTitle: "fixture", prompt: "fixture", status: "completed", createdAt: now, updatedAt: now, finishedAt: now,
+    attemptNumber: 0, attempts: [], timeoutSeconds: 60, authorizedPaths: [], reconciled: false, reportPath, ...overrides };
+  store.upsert(task);
+  const session = SessionManager.open(parent, root, root);
+  session.appendMessage({ role: "user", content: "fixture", timestamp: Date.now() });
+  const ctx: any = { cwd: root, hasUI: false, ui: { notify() {}, setStatus() {} }, sessionManager: session };
+  const runtimes = hostState(`runtimes:${join(import.meta.dirname, "../..", "runtime")}`, () => new Map<string, any>());
+  let extension: ReturnType<typeof api> | undefined;
+  const release = () => {
+    const runtime = runtimes.get(parent);
+    runtime?.manager.disposeWatch(); runtime?.manager.releaseOwnership(); runtimes.delete(parent);
+  };
+  const persist = (message: any) => ctx.sessionManager.appendCustomMessageEntry(
+    message.customType, message.content, message.display, message.details,
+  );
+  t.after(async () => {
+    await extension?.emit("session_shutdown", { reason: "reload" }, ctx);
+    release();
+    for (const [key, value] of previous) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  });
+  return { root, parent, task, store, ctx, runtimes, persist,
+    async start(cold = false) {
+      await extension?.emit("session_shutdown", { reason: "reload" }, ctx);
+      if (cold) {
+        // Drop the supervisor and all process-local delivery state. Reopen the
+        // actual JSONL file; do not reuse the old SessionManager's entries.
+        release(); ctx.sessionManager = SessionManager.open(parent, root, root);
+      }
+      extension = api(); registerPiSigma(extension.pi);
+      await extension.emit("session_start", {}, ctx); await nextTurn();
+      return extension;
+    },
+  };
+}
+
+test("cold restore uses historical sigma_result details without an envelope or new acknowledgement field", async (t) => {
+  const h = fixture(t);
+  h.persist({ customType: "sigma_result", content: "legacy report card", display: true,
+    details: { taskId: h.task.taskId, parentSessionPath: h.parent, status: "completed", report: "preserved report" } });
+  const extension = await h.start(true);
+  assert.equal(extension.messages.length, 0, "an already persisted report must not be injected again");
+  assert.equal(h.runtimes.get(h.parent).manager.list().length, 1, "delivery dedupe does not clear the board");
+  assert.equal(h.store.load().tasks[h.task.taskId].reconciled, false, "automatic delivery does not consume the board report");
+});
+
+test("reload restores a persisted receipt even if the in-memory delivery cache was lost", async (t) => {
+  const h = fixture(t), first = await h.start();
+  assert.equal(first.messages.length, 1);
+  h.persist(first.messages[0]);
+  h.runtimes.get(h.parent).delivered.clear();
+  const second = await h.start();
+  assert.equal(second.messages.length, 0);
+});
+
+test("sendMessage returning void is not durable delivery; cold restore resends only until the report lands", async (t) => {
+  const h = fixture(t), first = await h.start();
+  assert.equal(first.messages.length, 1);
+  assert.equal(h.ctx.sessionManager.getEntries().filter((entry: any) => entry.customType === "sigma_result").length, 0);
+  const pendingReload = await h.start();
+  assert.equal(pendingReload.messages.length, 0, "warm reload preserves in-process queued-send suppression");
+  const second = await h.start(true);
+  assert.equal(second.messages.length, 1, "a send without a persisted receipt must be recoverable");
+  h.persist(second.messages[0]);
+  const third = await h.start(true);
+  assert.equal(third.messages.length, 0);
+});
+
+test("an old round's receipt does not swallow a resumed round, whose own receipt survives cold restore", async (t) => {
+  const h = fixture(t, { reviveCount: 1 });
+  h.persist({ customType: "sigma_result", content: "first round", display: true,
+    details: { taskId: h.task.taskId, parentSessionPath: h.parent, reviveCount: 0 } });
+  const extension = await h.start(true);
+  assert.equal(extension.messages.length, 1);
+  assert.equal(extension.messages[0].details.reviveCount, 1);
+  h.persist(extension.messages[0]);
+  assert.equal((await h.start(true)).messages.length, 0);
+});
+
+test("copied receipts owned by another parent session cannot suppress this session's report", async (t) => {
+  const h = fixture(t);
+  h.persist({ customType: "sigma_result", content: "foreign report", display: true,
+    details: { taskId: h.task.taskId, parentSessionPath: join(h.root, "other-parent.jsonl"), reviveCount: 0 } });
+  assert.equal((await h.start(true)).messages.length, 1);
+});
+
+test("manually consumed terminal reports stay consumed across cold restore", async (t) => {
+  const h = fixture(t, { reconciled: true, reconciledAt: new Date().toISOString() });
+  assert.equal((await h.start(true)).messages.length, 0);
+});
+
+test("a status read consumes only its current terminal round, not a future resumed round", async (t) => {
+  const h = fixture(t), extension = await h.start();
+  await extension.tools.get("subagent_status").execute("tool", { taskId: h.task.taskId, includeReport: true }, undefined, undefined, h.ctx);
+  // Model the persisted terminal metadata from a later successful resume. This
+  // test exercises delivery, not child execution or the revive state machine.
+  const task = h.runtimes.get(h.parent).manager.get(h.task.taskId);
+  task.reviveCount = 1; task.reconciled = false; delete task.reconciledAt; h.store.upsert(task);
+  await extension.emit("session_start", {}, h.ctx); await nextTurn();
+  assert.equal(extension.messages.length, 2, "the old includeReport call cannot suppress a later round");
+  assert.equal(extension.messages[1].details.reviveCount, 1);
+});
+
+test("compaction cannot turn an old delivered report into an undelivered one", async (t) => {
+  const h = fixture(t), first = await h.start();
+  h.persist(first.messages[0]);
+  const kept = h.ctx.sessionManager.appendMessage({ role: "user", content: "next turn", timestamp: Date.now() });
+  h.ctx.sessionManager.appendCompaction("fixture summary", kept, 100);
+  assert.equal(h.ctx.sessionManager.buildSessionContext().messages.some((message: any) => message.customType === "sigma_result"), false);
+  assert.equal((await h.start(true)).messages.length, 0);
+});
+
+test("delivery is once per parent session, not once per history branch", async (t) => {
+  const h = fixture(t), first = await h.start();
+  const rootId = h.ctx.sessionManager.getEntries()[0].id;
+  h.persist(first.messages[0]);
+  h.ctx.sessionManager.branch(rootId);
+  h.ctx.sessionManager.appendMessage({ role: "user", content: "other branch", timestamp: Date.now() });
+  assert.equal(h.ctx.sessionManager.getBranch().some((entry: any) => entry.customType === "sigma_result"), false);
+  assert.equal((await h.start(true)).messages.length, 0);
+});
+
+test("receipt recovery ignores unrelated entries, malformed metadata and report-body imitations", () => {
+  const parent = "/tmp/receipt-parent.jsonl", details = { taskId: "task", parentSessionPath: parent, reviveCount: 0 };
+  const receipt = (data: unknown) => ({ type: "custom_message", customType: "sigma_result", details: data });
+  const entries: unknown[] = [null, 1, "sigma_result", {}, [], receipt(undefined), receipt(null), receipt([]),
+    ...["sigma_stalled", "sigma_interrupted", "other"].map((customType) => ({ ...receipt(details), customType })),
+    { ...receipt(details), type: "custom" }, { ...receipt(details), type: "message" },
+    ...[undefined, null, "", " ", 1].map((taskId) => receipt({ ...details, taskId })),
+    ...[undefined, null, "", " ", 1, "/tmp/foreign-parent.jsonl"].map((parentSessionPath) => receipt({ ...details, parentSessionPath })),
+    ...[null, "0", -1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1].map((reviveCount) => receipt({ ...details, reviveCount })),
+    { type: "custom_message", customType: "sigma_result", content: JSON.stringify(details) },
+  ];
+  assert.deepEqual([...deliveredReportRounds(entries, parent)], []);
+});
+
+test("receipt keys normalize owner paths, deduplicate copies and distinguish resume rounds", () => {
+  const details = { taskId: "task", parentSessionPath: "/tmp/receipt-parent.jsonl" };
+  const receipt = (data: unknown) => ({ type: "custom_message", customType: "sigma_result", details: data });
+  const entries = [receipt(details), receipt({ ...details, reviveCount: 0 }), receipt({ ...details, reviveCount: 1 }),
+    receipt({ ...details, parentSessionPath: "/tmp/nested/../receipt-parent.jsonl" })];
+  assert.deepEqual([...deliveredReportRounds(entries, details.parentSessionPath)], [reportRoundKey("task"), reportRoundKey("task", 1)]);
+});

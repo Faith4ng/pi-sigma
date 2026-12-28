@@ -21,7 +21,7 @@ import {
   status,
   toAgentName,
   toPaneLabel,
-} from "../runtime/herdr.ts";
+} from "../runtime/sigma/herdr.ts";
 
 const args = process.argv.slice(2);
 const DO_PROMPT = !args.includes("--no-prompt");

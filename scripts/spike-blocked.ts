@@ -8,7 +8,7 @@
  *   the `pane.agent_status_changed` event does that text arrive in on the parent
  *   side — `state_labels.blocked`, `message`, or `title`?
  *
- * The existing read side (`runtime/pane-runner.ts`, the `agentStatusChanged`
+ * The existing read side (`runtime/modules/subagent/pane-runner.ts`, the `agentStatusChanged`
  * handler) only looks at `state_labels.blocked ?? title`. If the text lands
  * somewhere else, that chain has to be widened — and guessing here would ship a
  * waiting-state banner with an empty reason.
@@ -37,12 +37,12 @@ import {
   detectContext,
   toAgentName,
   toPaneLabel,
-} from "../runtime/herdr.ts";
+} from "../runtime/sigma/herdr.ts";
 import {
   herdrStateIntegration,
   paneRunCommand,
   waitForPaneAgent,
-} from "../runtime/pane-runner.ts";
+} from "../runtime/modules/subagent/pane-runner.ts";
 
 /**
  * The argv flag chooses the channel under test. `cycle` is the `done`-landmine

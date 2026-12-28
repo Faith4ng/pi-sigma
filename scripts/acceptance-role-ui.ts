@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
-import { THINKING_EFFORT_LEVELS } from "../runtime/model-default.ts";
+import { THINKING_EFFORT_LEVELS } from "../runtime/sigma/model-default.ts";
 
 /** Real keyboard operations; callers bind every operation to one owned pane. */
 export async function exerciseRoleAxes(options: {

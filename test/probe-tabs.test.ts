@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ProbeTabs } from "../scripts/probe-tabs.ts";
-import { claimTab, readTabClaim, tabClaimsDir } from "../runtime/tab-claims.ts";
+import { claimTab, readTabClaim, tabClaimsDir } from "../runtime/sigma/tab-claims.ts";
 import { test, tempDir } from "./temp-dir.ts";
 
 function isolateClaims(t: Parameters<Parameters<typeof test>[1]>[0]): void {

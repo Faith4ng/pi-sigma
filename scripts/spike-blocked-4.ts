@@ -27,8 +27,8 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, realpathSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { Herdr, HerdrSocket, detectContext, toPaneLabel } from "../runtime/herdr.ts";
-import { paneRunCommand } from "../runtime/pane-runner.ts";
+import { Herdr, HerdrSocket, detectContext, toPaneLabel } from "../runtime/sigma/herdr.ts";
+import { paneRunCommand } from "../runtime/modules/subagent/pane-runner.ts";
 
 const herdrBin = process.env.HERDR_BIN_PATH || "herdr";
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));

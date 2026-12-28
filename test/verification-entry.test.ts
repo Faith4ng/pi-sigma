@@ -80,10 +80,10 @@ test("typecheck does not report success when the compiler exits silently with an
 for (const status of [0, 7]) {
   test(`the real zero-leak verifier runs from a subdirectory and preserves suite status ${status}`, async () => {
     const root = tempDir("sigma-verifier-entry-");
-    for (const dir of ["scripts", "runtime", "nested/caller", "tmp", "claims"]) mkdirSync(join(root, dir), { recursive: true });
+    for (const dir of ["scripts", "runtime/sigma", "nested/caller", "tmp", "claims"]) mkdirSync(join(root, dir), { recursive: true });
     for (const script of ["verify-test-temp-clean.ts", "test-process.ts"]) copyFileSync(join(sourceScripts, script), join(root, "scripts", script));
     writeFileSync(join(root, "package.json"), '{"type":"module"}');
-    writeFileSync(join(root, "runtime/tab-claims.ts"), "export function tabClaimsDir() { return process.env.FIXTURE_CLAIMS; }\n");
+    writeFileSync(join(root, "runtime/sigma/tab-claims.ts"), "export function tabClaimsDir() { return process.env.FIXTURE_CLAIMS; }\n");
     writeFileSync(join(root, "scripts/test.sh"), `printf '%s' "$PWD" > "$FIXTURE_MARKER"\nexit ${status}\n`);
     const marker = join(root, "suite-cwd");
     const result = await run(process.execPath, [join(root, "scripts/verify-test-temp-clean.ts")], join(root, "nested/caller"), {
@@ -98,13 +98,14 @@ for (const status of [0, 7]) {
 
 test("the shell entry checks drift, then types, then forwards focused arguments without npm", async () => {
   const root = tempDir("sigma-shell-entry-");
-  for (const dir of ["scripts", "bin", "test"]) mkdirSync(join(root, dir), { recursive: true });
+  for (const dir of ["scripts", "bin", "test/job"]) mkdirSync(join(root, dir), { recursive: true });
   copyFileSync(join(sourceScripts, "test.sh"), join(root, "scripts/test.sh"));
   const log = join(root, "calls");
   executable(join(root, "bin/node"), '#!/usr/bin/env bash\n{ printf node; printf "|%s" "$@"; printf "\\n"; } >> "$FIXTURE_LOG"\nif [ "$1" = scripts/generate-role-fallbacks.ts ]; then exit "${DRIFT_STATUS:-0}"; fi\n');
   executable(join(root, "bin/npm"), '#!/usr/bin/env bash\nprintf npm >> "$FIXTURE_LOG"\nexit 99\n');
   writeFileSync(join(root, "scripts/typecheck.sh"), 'printf "types\\n" >> "$FIXTURE_LOG"\n');
   writeFileSync(join(root, "test/one.test.ts"), "");
+  writeFileSync(join(root, "test/job/two.test.ts"), "");
   const env = { ...process.env, PATH: `${join(root, "bin")}:${process.env.PATH}`, FIXTURE_LOG: log };
   const result = await run("bash", [join(root, "scripts/test.sh"), "test/a name.test.ts", "--test-name-pattern=focused words"], join(root, "test"), env);
   assert.equal(result.status, 0, result.stderr);
@@ -118,5 +119,5 @@ test("the shell entry checks drift, then types, then forwards focused arguments 
   assert.equal(readFileSync(log, "utf8"), "node|scripts/generate-role-fallbacks.ts|--check\n", "drift must stop types and tests");
   writeFileSync(log, "");
   assert.equal((await run("bash", ["scripts/test.sh"], root, env)).status, 0);
-  assert.match(readFileSync(log, "utf8"), /--test-concurrency=1\|test\/one.test.ts\n$/);
+  assert.match(readFileSync(log, "utf8"), /--test-concurrency=1\|test\/one\.test\.ts\|test\/job\/two\.test\.ts\n$/);
 });

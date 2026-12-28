@@ -62,6 +62,10 @@
 - [角色守卫](reviewer-role.md) 在主控逐次执行，精确目标、私有根与元数据先检查，再经原 Pi `read` 或 `ls` 及最终结果钩子，按已检查的文件描述符字节复核。`grep` 是单文件字面量过滤，`find` 是闭合叶目录的精确成员过滤，只处理获准数据，另核对相应工具仍启用且来源为内置。没有外部搜索进程、安装或联网。`read` 不切 UTF-8 字符，32 KiB 一页，连续偏移，部分覆盖失效。R1b 的文件类型、1 MiB 单文件、目录和敏感内容限制继续有效。Pi 无法读取的超长行也不能补读。变更或无法证明一致即失效。
 - 默认不自动重试 SDK 或 Sigma 任务。仅消费方能决定业务结案。此功能不自动恢复任何历史任务。
 
+## 重构后的文件位置
+
+`runtime/main.ts` 调用 `runtime/modules/reviewer/extension.ts` 注册宿主端口。当前定向测试命令为 `bash scripts/test.sh test/reviewer/*.test.ts test/sigma/role-profile.test.ts`。下面保留当时的命令与结果，不代表对重构后的代码做过验证。
+
 ## 本次离线验证
 
 在独立临时 HOME、agent 目录和项目中执行，未用真实凭据或现有 Herdr 会话。

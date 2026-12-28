@@ -12,7 +12,7 @@ import { join } from "node:path";
  *
  * - the task text stays free of machine-specific paths, so the child cannot be
  *   talked into writing somewhere unexpected, and
- * - `run` hands commands an empty environment by design (`runtime/child/fixer-exec.ts`
+ * - `run` hands commands an empty environment by design (`runtime/modules/subagent/child/fixer-exec.ts`
  *   builds the child env from `PI_SIGMA_RUN_ENV_ALLOW`, default: nothing), so a
  *   fixture that asked for `PI_SIGMA_SCRATCH_ROOT` would die instantly - which is
  *   exactly what the first real run of this probe caught. The pid key needs no

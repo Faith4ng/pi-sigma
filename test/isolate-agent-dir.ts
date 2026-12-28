@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_SETTINGS, invalidateSettingsCache, loadSettings, saveSettings } from "../runtime/settings.ts";
+import { DEFAULT_SETTINGS, invalidateSettingsCache, loadSettings, saveSettings } from "../runtime/sigma/settings.ts";
 
 const ownedDirectories = new Set<string>();
 // These fixtures are created at module/preload time, before a test context

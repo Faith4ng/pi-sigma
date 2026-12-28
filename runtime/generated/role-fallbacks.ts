@@ -6,7 +6,7 @@
 //
 // This module is the fallback used only when a role profile file is missing.
 // It carries no `model:` pin on purpose: a missing file must keep inheriting
-// the parent session model (see runtime/role-profile.ts).
+// the parent session model (see runtime/sigma/role-profile.ts).
 
 export const ROLE_TOOLS_FALLBACK = {
   "explorer": [

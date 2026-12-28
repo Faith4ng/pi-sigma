@@ -22,8 +22,8 @@
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ROLE_PROFILE_DIR, parseReviewerProfile, parseRoleProfile } from "../runtime/role-profile.ts";
-import { ROLES } from "../runtime/types.ts";
+import { ROLE_PROFILE_DIR, parseReviewerProfile, parseRoleProfile } from "../runtime/sigma/role-profile.ts";
+import { ROLES } from "../runtime/sigma/roles.ts";
 
 /** The absolute path of the one file this generator writes. */
 export const GENERATED_PATH = join(import.meta.dirname, "..", "runtime", "generated", "role-fallbacks.ts");
@@ -37,7 +37,7 @@ const HEADER = [
   "//",
   "// This module is the fallback used only when a role profile file is missing.",
   "// It carries no `model:` pin on purpose: a missing file must keep inheriting",
-  "// the parent session model (see runtime/role-profile.ts).",
+  "// the parent session model (see runtime/sigma/role-profile.ts).",
 ] as const;
 
 /**

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { TaskManager } from "../runtime/task-manager.ts";
+import type { TaskManager } from "../runtime/modules/subagent/task-manager.ts";
 
 export interface GuardEvidence { sensitive: string; broad: string; narrow: string }
 export async function exerciseGuards(options: {

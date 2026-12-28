@@ -3,7 +3,7 @@
  *
  *   node scripts/probe-blocked.ts
  *
- * `test/blocked-policy.test.ts` pins the rules and `test/pane-runner.test.ts`
+ * `test/subagent/blocked-policy.test.ts` pins the rules and `test/subagent/pane-runner.test.ts`
  * pins that the supervisor's terminal judgement was not touched, but neither
  * can answer the questions that only a live herdr server can:
  *
@@ -12,7 +12,7 @@
  *  (b) does exactly one notice belong to one wait, however many ticks arrive?
  *  (c) does herdr treat an **empty-string** `state_labels` value as a real
  *      clear? (the last open UNKNOWN of the spike round — the whole retire path
- *      of `runtime/child/blocked-bridge.ts` rests on the answer)
+ *      of `runtime/modules/subagent/child/blocked-bridge.ts` rests on the answer)
  *  (d) can the human answer the dialog with `herdr agent send-keys <target>
  *      enter` (measured: `herdr agent prompt` is *rejected* while an agent is
  *      blocked), and does the label + `⏸` come down afterwards?
@@ -20,7 +20,7 @@
  *
  * What is real here and what is simulated, stated plainly:
  *
- *  - REAL: the child pi process, `runtime/child/blocked-bridge.ts` loaded into
+ *  - REAL: the child pi process, `runtime/modules/subagent/child/blocked-bridge.ts` loaded into
  *    it as a child extension (the same file `childExtensions()` ships), pi's own
  *    `ctx.ui.confirm()`, herdr's socket/`pane.report_metadata`/`state_labels`,
  *    the parent's `decodeBlockedSignal`, `TaskManager`'s waiting marker and Job
@@ -28,10 +28,10 @@
  *  - SIMULATED: the runner's poll loop. `runPaneChild` cannot be driven with an
  *    extra fixture extension (its allowlist is built-in and deliberately closed),
  *    so the probe feeds the *observed* label to the manager through the exact
- *    `ProgressUpdate` shape `waitingProgress()` in `runtime/pane-runner.ts:1117`
+ *    `ProgressUpdate` shape `waitingProgress()` in `runtime/modules/subagent/pane-runner.ts:1117`
  *    sends. The `⏸` rename is done with the same two helpers the runner calls
  *    (`withWaitingMark` / `withoutWaitingMark`), and that pairing is pinned by
- *    `test/pane-runner.test.ts` against the runner source itself.
+ *    `test/subagent/pane-runner.test.ts` against the runner source itself.
  *
  * Boundary discipline: same rules as `probe-stalled.ts` — this closes only the
  * one tab id it created and recorded, never sweeps, never cancels a child, and
@@ -45,14 +45,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   BlockedWaitNotifier,
-} from "../runtime/push-notify.ts";
+} from "../runtime/modules/subagent/push-notify.ts";
 import {
   SIGMA_PERMISSION,
   DEFAULT_BLOCKED_LABEL_TTL_MS,
   decodeBlockedSignal,
   withWaitingMark,
   withoutWaitingMark,
-} from "../runtime/blocked-policy.ts";
+} from "../runtime/modules/subagent/blocked-policy.ts";
 import {
   Herdr,
   HerdrSocket,
@@ -61,16 +61,16 @@ import {
   herdrCliText,
   reportPaneMetadata,
   toPaneLabel,
-} from "../runtime/herdr.ts";
+} from "../runtime/sigma/herdr.ts";
 import {
   herdrStateIntegration,
   paneBackendAvailable,
   paneRunCommand,
   waitForPaneAgent,
-} from "../runtime/pane-runner.ts";
-import { StateStore } from "../runtime/storage.ts";
-import { TaskManager } from "../runtime/task-manager.ts";
-import type { ChildRunOptions, ProgressUpdate, TaskRecord } from "../runtime/types.ts";
+} from "../runtime/modules/subagent/pane-runner.ts";
+import { StateStore } from "../runtime/modules/subagent/storage.ts";
+import { TaskManager } from "../runtime/modules/subagent/task-manager.ts";
+import type { ChildRunOptions, ProgressUpdate, TaskRecord } from "../runtime/modules/subagent/types.ts";
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 

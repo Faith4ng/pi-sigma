@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { strict as assert } from "node:assert";
 import { randomUUID } from "node:crypto";
-import { bind, REVIEW_CHANNEL, sha, type ReviewStatus, type ReviewWork } from "../../runtime/reviewer-v2.ts";
+import { bind, REVIEW_CHANNEL, sha, type ReviewStatus, type ReviewWork } from "../../runtime/modules/reviewer/reviewer-v2.ts";
 
 export default function testReview(pi: ExtensionAPI) {
   const base = process.env.PI_REVIEW_FIXTURE;

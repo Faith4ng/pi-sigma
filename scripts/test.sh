@@ -15,7 +15,7 @@
 #   3. the test suite.
 #
 # Optional arguments are forwarded to `node --test`, so a focused run is
-#   bash scripts/test.sh test/storage.test.ts
+#   bash scripts/test.sh test/subagent/storage.test.ts
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -25,5 +25,7 @@ bash scripts/typecheck.sh
 if [ "$#" -gt 0 ]; then
   node --import ./test/preload.ts --test --test-concurrency=1 "$@"
 else
-  node --import ./test/preload.ts --test --test-concurrency=1 test/*.test.ts
+  # Keep the harness tests at the root and include each feature suite.
+  shopt -s nullglob
+  node --import ./test/preload.ts --test --test-concurrency=1 test/*.test.ts test/*/*.test.ts
 fi

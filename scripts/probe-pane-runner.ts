@@ -11,10 +11,10 @@
 import { existsSync, mkdtempSync, readFileSync, unlinkSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { Herdr, detectContext, toAgentName } from "../runtime/herdr.ts";
+import { Herdr, detectContext, toAgentName } from "../runtime/sigma/herdr.ts";
 import { ProbeTabs } from "./probe-tabs.ts";
-import { paneBackendAvailable, runPaneChild } from "../runtime/pane-runner.ts";
-import type { ChildFollowUpResult, ChildFollowUpSender, ChildRunOptions, ChildRunResult } from "../runtime/types.ts";
+import { paneBackendAvailable, runPaneChild } from "../runtime/modules/subagent/pane-runner.ts";
+import type { ChildFollowUpResult, ChildFollowUpSender, ChildRunOptions, ChildRunResult } from "../runtime/modules/subagent/types.ts";
 
 const SESSIONS = mkdtempSync("/tmp/sigma-pane-probe-");
 const results: { name: string; ok: boolean; detail: string }[] = [];

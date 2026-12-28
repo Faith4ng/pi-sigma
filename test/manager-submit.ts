@@ -14,11 +14,11 @@
  *   annotated with the `[duplicate-spawn suppressed]` banner plus the
  *   `duplicateSuppressed` flag.
  *
- * This file is not a `*.test.ts` file, so `node --test test/*.test.ts` never
+ * This file is not a `*.test.ts` file, so `bash scripts/test.sh` never
  * loads it as a suite.
  */
-import type { TaskManager } from "../runtime/task-manager.ts";
-import type { TaskRecord, TaskRequest, TaskResult } from "../runtime/types.ts";
+import type { TaskManager } from "../runtime/modules/subagent/task-manager.ts";
+import type { TaskRecord, TaskRequest, TaskResult } from "../runtime/modules/subagent/types.ts";
 
 /** Keep test options aligned with the real dispatch entry point. */
 export type SubmitAndWaitOptions = NonNullable<Parameters<TaskManager["spawn"]>[1]>;

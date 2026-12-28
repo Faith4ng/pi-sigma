@@ -1,6 +1,6 @@
 /**
  * H5 spike fixture — **never** in the production child extension list
- * (`childExtensions()` in `runtime/pane-runner.ts` does not know about this
+ * (`childExtensions()` in `runtime/modules/subagent/pane-runner.ts` does not know about this
  * file; it is only ever loaded by `scripts/spike-blocked.ts` through an
  * explicit `-e`).
  *
@@ -14,7 +14,7 @@
  *     whole H5 read side depends on;
  *  3. `ctx.ui.confirm()` in a child actually blocks the child, and pi's
  *     `ui_prompt_start` / `ui_prompt_end` events fire around it (the source
- *     signal the new `runtime/child/blocked-bridge.ts` consumes). The answer is
+ *     signal the new `runtime/modules/subagent/child/blocked-bridge.ts` consumes). The answer is
  *     typed by the harness through `herdr agent prompt`, i.e. as a real human
  *     keystroke into the pane.
  *

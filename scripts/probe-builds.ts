@@ -5,9 +5,9 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Herdr, detectContext, herdrCliAsync, isHerdrNotFoundError } from "../runtime/herdr.ts";
-import { launchBuild, openBuildView, requestBuildCancel, tmuxCommand } from "../runtime/builds/terminal.ts";
-import { listBuilds, logPath, readBuildJson, readBuildStatus, readJob, type BuildOwner, type BuildResult, type BuildStatus, type BuildView } from "../runtime/builds/store.ts";
+import { Herdr, detectContext, herdrCliAsync, isHerdrNotFoundError } from "../runtime/sigma/herdr.ts";
+import { launchBuild, openBuildView, requestBuildCancel, tmuxCommand } from "../runtime/modules/job/terminal.ts";
+import { listBuilds, logPath, readBuildJson, readBuildStatus, readJob, type BuildOwner, type BuildResult, type BuildStatus, type BuildView } from "../runtime/modules/job/store.ts";
 
 const SELF = fileURLToPath(import.meta.url);
 const exec = promisify(execFile);

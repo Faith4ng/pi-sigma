@@ -8,6 +8,10 @@
 
 ## 1. 设计红线
 
+`runtime/main.ts` 只组装模块。`runtime/sigma/` 不导入业务模块；模块提供 `/tasks` 的展示行和选中动作，不共享状态机。Reviewer 通过绑定票据进入 `subagent` 工具，只借用 `runReview` 队列接口，不进入普通角色列表。保留入口文件作为工具来源，不能把 Reviewer 的 `origin` 改成模块文件。
+
+跨 `/reload` 的注册表键以原 `runtime/` 路径为准。`runtime/child/` 保留 Pi 子扩展与 SDK 启动入口，`runtime/builds/runner.ts` 兼容已加载的旧宿主；业务代码在 `runtime/modules/` 下。老进程按路径枚举子扩展并过滤不存在的文件，直接移除入口会漏载守卫。
+
 <a id="herdr-protocol"></a>
 
 ### 1.1. herdr 线上事实（别再试探）
@@ -36,7 +40,7 @@
   模型工具返回路径不等待孩子终局；`pushTerminalResult` 的等待脱离该路径，内部 `awaitTerminal` 仍供后台 push 和显式编排使用。
   理由不是体验而是安全：父轮是对人唯一的通道，工具在飞时一个字也发不出来，而过去解冻的唯一手段 ESC 会直接 `cancel` 孩子、丢掉它已做完的活。
   `TaskManager.submit()`、阻塞 `collect()` 与 `CollectResult` 已退役；测试便利包装在 `test/manager-submit.ts`，不是生产 API。
-  保留 `spawn`、`awaitTerminal` 与同步 `harvest`；`test/no-blocking-dispatch.test.ts` 约束模型侧不可达阻塞等待。
+  保留 `spawn`、`awaitTerminal` 与同步 `harvest`；`test/subagent/no-blocking-dispatch.test.ts` 约束模型侧不可达阻塞等待。
   为何不能只删 schema：**pi 不校验工具入参**（`dist/core/tools/tool-definition-wrapper.js` 把 `params` 直通 `execute`，无 `Value.Check`/ajv），
   删 schema 只是不再广告；硬约束来自"没有代码读它" + 类型里没它（`execute` 的 `params: Static<TParams>`，读了就编译失败）。
   旧名走 `removedFlag()`/`legacyWaitFor()` 惰性接受并在结果里说明，**不要 return failed**（拒绝烧一轮还诱发重试）。
@@ -89,12 +93,12 @@
 
 ### 1.4. 构建任务边界
 
-- 构建台账（`runtime/builds/`）独立于 `TaskManager` 的子代理名额、报告、续跑和重试。`/tasks` 合并展示，各自按原 Pi 会话归属；重新打开会话只恢复查看，不重新提交命令。
+- 构建台账（`runtime/modules/job/`）独立于 `TaskManager` 的子代理名额、报告、续跑和重试。`/tasks` 合并展示，各自按原 Pi 会话归属；重新打开会话只恢复查看，不重新提交命令。
 - Herdr 只展示运行。每次构建由专属 tmux server 内的 runner 执行，Pi 退出只撤掉观察者。取消、时限和落盘均由 runner 处理；Herdr 投递应答、tmux 或终端退出、单条输出都不是命令成功的凭据。
 - 只有在日志与结构化结果已保存、原 Herdr server／创建回执／实际 tmux client 均可核对、tab 明确未聚焦时才自动关。构建允许显式保留。不按标签名扫描回收 tab；没有日志或结果证据时保留现场。
-- 构建与长任务共用 `runtime/builds/` 的 runner，按清单里的 `kind` 分开：构建状态在 `builds/<id>/`、`build: …` tab、1 秒强停宽限；长任务在 `jobs/<id>/`、`job: …` tab、30 秒强停宽限。旧清单无 `kind` 时按构建处理，不迁移历史目录。
+- 构建与长任务共用 `runtime/modules/job/runner.ts`，按清单里的 `kind` 分开：构建状态在 `builds/<id>/`、`build: …` tab、1 秒强停宽限；长任务在 `jobs/<id>/`、`job: …` tab、30 秒强停宽限。旧清单无 `kind` 时按构建处理，不迁移历史目录。
 - 新 job 启动时把 `panes.finishedPaneTtlMs` 快照写入清单；计时器由独立 runner 在结果落盘后负责。只有真实 `quit` 才提前回收当前 Pi 进程启动的已完成视图；正常等待期间只通知 runner，TTL 已尝试但保留的确切视图才由 Pi 按相同判据复查。不清理旧 job，不关闭运行中的视图，不删除日志。
-- 单测用 `test/builds.test.ts`，真实交接用 `scripts/probe-builds.ts`（独立 Pi、专属临时台账和 tmux，不调用模型）。不把构建/长任务工具注册到孩子里，也不借它拦截或放宽普通命令授权。
+- 单测用 `test/job/builds.test.ts`，真实交接用 `scripts/probe-builds.ts`（独立 Pi、专属临时台账和 tmux，不调用模型）。不把构建/长任务工具注册到孩子里，也不借它拦截或放宽普通命令授权。
 
 <a id="risks"></a>
 
@@ -160,8 +164,8 @@
   node/npm 在 `/usr` 下；不 bind `/home` 时真实 home 在沙箱内不存在。以上只是**历史事实记录**，具体兼容性须在实施时复核，不能用历史探针替代当前验收，也不据此自动安装依赖。
   历史安装中的 `node_modules/@earendil-works/*` 曾指向 `~/.npm-global`（当前安装态未验证）——按新边界，symlink 不自动扩权：
   这些仓外目标只有在**已有显式授权**时才只读 bind；否则沙箱内会因缺依赖而 fail-closed 拒绝，不能靠自动 realpath 收集绕过。
-- 落点与验收：`runtime/child/fixer-exec.ts`（探测 bwrap、组装 bind 列表、包装 spawn、结果头标注）+ `path-policy.ts`
-  新增"显式授权目标收集"纯函数（**不跟随 symlink 自动扩权**）+ 新的 `test/fixer-sandbox.test.ts` 探针（凭证不外泄 / HOME 掩蔽得 ENOENT /
+- 落点与验收：`runtime/modules/subagent/child/fixer-exec.ts`（探测 bwrap、组装 bind 列表、包装 spawn、结果头标注）+ `path-policy.ts`
+  新增"显式授权目标收集"纯函数（**不跟随 symlink 自动扩权**）+ 新的 `test/subagent/fixer-sandbox.test.ts` 探针（凭证不外泄 / HOME 掩蔽得 ENOENT /
   始终断网 / workspace rw 而外部只读 / **仅在依赖已有显式授权时**本仓库 `bash scripts/test.sh` 在沙箱内跑通 / 超时后 namespace 无存活进程 /
   bwrap 不可用或初始化失败一律拒绝（fail-closed，无降级））。
   不做 seccomp、cgroup 限额、非 Linux 原生沙箱。待实测：`idle-run` 的 `setsid` 与 `--unshare-pid` 的包装顺序。

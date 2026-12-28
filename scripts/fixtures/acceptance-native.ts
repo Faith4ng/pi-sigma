@@ -2,11 +2,11 @@ import { appendFileSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import assert from "node:assert/strict";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { parentStoppedFromSession } from "../../runtime/parent-push-policy.ts";
-import { StateStore } from "../../runtime/storage.ts";
-import { tabClaimsDir, type TabClaim } from "../../runtime/tab-claims.ts";
-import { Herdr } from "../../runtime/herdr.ts";
-import { readTranscriptTail } from "../../runtime/transcript-reader.ts";
+import { parentStoppedFromSession } from "../../runtime/modules/subagent/parent-push-policy.ts";
+import { StateStore } from "../../runtime/modules/subagent/storage.ts";
+import { tabClaimsDir, type TabClaim } from "../../runtime/sigma/tab-claims.ts";
+import { Herdr } from "../../runtime/sigma/herdr.ts";
+import { readTranscriptTail } from "../../runtime/sigma/transcript-reader.ts";
 
 /** Observes the real parent extension. No model/provider or lifecycle substitutes. */
 export default function native(pi: ExtensionAPI): void {

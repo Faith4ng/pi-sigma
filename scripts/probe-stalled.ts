@@ -4,7 +4,7 @@
  *
  *   node scripts/probe-stalled.ts
  *
- * Why a probe at all: `test/stalled.test.ts` already pins the arithmetic, but it
+ * Why a probe at all: `test/subagent/stalled.test.ts` already pins the arithmetic, but it
  * does so against a fake runner that hangs on command and a caller that hands
  * `refreshStalled()` synthetic timestamps. That cannot answer the question H2
  * actually has — what does a silence verdict look like when the thing being
@@ -16,7 +16,7 @@
  * So this script drives the *production* path end to end:
  *   `TaskManager` + `runPaneChild` → real child tab,
  *   the real supervision `setInterval`, and a *small injected budget*
- *   (`stalledThresholdMs`, the same seam `test/stalled.test.ts` uses) so the
+ *   (`stalledThresholdMs`, the same seam `test/subagent/stalled.test.ts` uses) so the
  *   verdict is reachable in 20s instead of the production 180s.
  *
  * Checks (four arms of one A/B, same script - see `scripts/test.sh`'s sibling
@@ -88,14 +88,14 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSyn
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { generationRefreshMs, toolInFlightEnabled, toolInFlightMaxMs } from "../runtime/child/generation-bridge.ts";
-import { closeTabViaCli, detectContext, Herdr } from "../runtime/herdr.ts";
-import { removeTaskScratchRoot } from "../runtime/path-policy.ts";
-import { GENERATION_PHASE, paneBackendAvailable, paneChildTabExists, PANE_LIVENESS_PHASE, paneLivenessSignature, runPaneChild, TOOL_PHASE, transcriptToolInFlightMs } from "../runtime/pane-runner.ts";
-import { StateStore } from "../runtime/storage.ts";
-import { releaseTabClaim } from "../runtime/tab-claims.ts";
-import { DEFAULT_STALLED_THRESHOLD_MS, TaskManager } from "../runtime/task-manager.ts";
-import type { ProgressUpdate } from "../runtime/types.ts";
+import { generationRefreshMs, toolInFlightEnabled, toolInFlightMaxMs } from "../runtime/modules/subagent/child/generation-bridge.ts";
+import { closeTabViaCli, detectContext, Herdr } from "../runtime/sigma/herdr.ts";
+import { removeTaskScratchRoot } from "../runtime/sigma/path-policy.ts";
+import { GENERATION_PHASE, paneBackendAvailable, paneChildTabExists, PANE_LIVENESS_PHASE, paneLivenessSignature, runPaneChild, TOOL_PHASE, transcriptToolInFlightMs } from "../runtime/modules/subagent/pane-runner.ts";
+import { StateStore } from "../runtime/modules/subagent/storage.ts";
+import { releaseTabClaim } from "../runtime/sigma/tab-claims.ts";
+import { DEFAULT_STALLED_THRESHOLD_MS, TaskManager } from "../runtime/modules/subagent/task-manager.ts";
+import type { ProgressUpdate } from "../runtime/modules/subagent/types.ts";
 
 // ───────────────────────────────────────────────────────── injected budget ────
 
@@ -562,7 +562,7 @@ async function main(): Promise<void> {
     // §15 3f: the injection seam. Everything else is production code paths.
     stalledThresholdMs: budgetMs,
     stalledTickMs: TICK_MS,
-    // P1 liveness gate (same wiring as `runtime/main.ts`): a *pane* child is
+    // P1 liveness gate (same wiring as `runtime/modules/subagent/extension.ts`): a *pane* child is
     // alive while its own tab exists. The probe spawns a real child tab and
     // waits for it before any verdict, so this can only ever confirm "alive"
     // for the watched child; a herdr

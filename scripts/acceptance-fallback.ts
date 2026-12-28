@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { TaskManager } from "../runtime/task-manager.ts";
+import type { TaskManager } from "../runtime/modules/subagent/task-manager.ts";
 
 /** First real fixer writes a file then receives 429; a fresh sibling must preserve it. */
 export async function exerciseFallback(options: {

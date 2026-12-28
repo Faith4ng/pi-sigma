@@ -1,5 +1,5 @@
-import { Herdr } from "../runtime/herdr.ts";
-import { readTabClaim, releaseTabClaim } from "../runtime/tab-claims.ts";
+import { Herdr } from "../runtime/sigma/herdr.ts";
+import { readTabClaim, releaseTabClaim } from "../runtime/sigma/tab-claims.ts";
 
 /** Probe cleanup needs creation evidence, never a display-label prefix. */
 export class ProbeTabs {
