@@ -6,7 +6,7 @@
 - 当前待执行任务：[TODO.md](./TODO.md)
 - 长期约束与安全边界：[维护说明](./docs/MAINTENANCE.md)
 - 已完成验收、历史事故与旧设计取法：[历史归档](./docs/HISTORY.md)
-- Runtime 源码：[`runtime/`](./runtime/) ｜ 扩展入口：[`runtime/main.ts`](./runtime/main.ts)（default export 即扩展工厂）
+- Runtime 源码：[`runtime/`](./runtime/) ｜ 扩展入口：[`index.ts`](./index.ts)（default export 即扩展工厂）
 - 生效位置：以 **path source 包**登记在 `~/.pi/agent/settings.json` 的 `packages`（`../../Projects/pi-sigma`）
 
 ## 30 秒上手
@@ -491,7 +491,7 @@ path-policy 一律保留，`accept` 只作用于弹窗本身，不会放宽角�
 
 ## 源码结构
 
-`runtime/main.ts` 是唯一的 Pi 扩展入口，负责组装公共功能和三个模块。
+`index.ts` 是唯一的包入口，调用 `runtime/main.ts` 组装公共功能和三个模块。直接使用 `-e runtime/main.ts` 时仍以该文件为工具来源。
 
 | 目录 | 职责 |
 |---|---|
@@ -504,7 +504,7 @@ path-policy 一律保留，`accept` 只作用于弹窗本身，不会放宽角�
 
 ## 部署形态（有意为之，别踩）
 
-本仓库是一个 **pi package**（`package.json` 的 `pi.extensions` 声明入口为 `./runtime/main.ts`），
+本仓库是一个 **pi package**（`package.json` 的 `pi.extensions` 声明入口为 `./index.ts`），
 通过 `pi install .` 以**本地路径**登记进 user settings。pi 对 path source **直接引用磁盘目录、不复制、
 不代装依赖、`pi update` 自动跳过**，因此：
 

@@ -11,5 +11,5 @@
     "types": ["node"],
     "lib": ["es2023"]
   },
-  "include": ["runtime/**/*.ts", "scripts/**/*.ts", "test/**/*.ts"]
+  "include": ["index.ts", "runtime/**/*.ts", "scripts/**/*.ts", "test/**/*.ts"]
 }

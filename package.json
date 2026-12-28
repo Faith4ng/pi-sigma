@@ -7,7 +7,7 @@
   },
   "pi": {
     "extensions": [
-      "./runtime/main.ts"
+      "./index.ts"
     ]
   },
   "scripts": {

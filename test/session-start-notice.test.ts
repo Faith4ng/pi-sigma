@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { tempDir, test } from "./temp-dir.ts";
-import registerPiSigma from "../runtime/main.ts";
+import registerPiSigma from "../index.ts";
 import { hostState } from "../runtime/sigma/host-runtime.ts";
 import { FileLease } from "../runtime/sigma/file-lease.ts";
 

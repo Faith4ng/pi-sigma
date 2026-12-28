@@ -9,10 +9,14 @@ import { registerSubagent } from "./modules/subagent/extension.ts";
 
 /** One Pi extension. Children load only their explicitly selected entry points. */
 export default function registerPiSigma(pi: ExtensionAPI): void {
+  registerSigma(pi, fileURLToPath(import.meta.url));
+}
+
+// Pi records the loaded entry file as the tool origin, including direct -e loads.
+export function registerSigma(pi: ExtensionAPI, origin: string): void {
   if (process.env.PI_SIGMA_CHILD === "1") return;
 
-  // Pi records this file, not the reviewer implementation, as the tool origin.
-  const dispatchReview = registerReviewer(pi, fileURLToPath(import.meta.url));
+  const dispatchReview = registerReviewer(pi, origin);
   const jobs = registerJobs(pi);
   installAutoName(pi);
   const children = registerSubagent(pi, dispatchReview);
