@@ -39,7 +39,6 @@ import {
 import { claimTab, classifyClaim, pruneTabClaims, readTabClaim, releaseTabClaim } from "../../sigma/tab-claims.ts";
 import { doneGraceMs as configDoneGraceMs, egressTrust, finishedPaneTtlMs, trustedEgressCidrs } from "../../sigma/config.ts";
 import { LIBRARIAN_SEARCH_GRANT_ENV } from "./librarian-search-bridge.ts";
-import { installedChildPiGate, PI_GATE_NPM_SHELL_ENV } from "./child-pi-gate.ts";
 import { decodeBlockedSignal, withWaitingMark } from "./blocked-policy.ts";
 // The wire format of the generation token has exactly one home — the child side
 // that writes it. Importing the parser instead of re-deriving it here is what
@@ -536,8 +535,8 @@ export function childExtensions(role: ChildRunOptions["role"], agentDir: string,
   ];
   if (role === "fixer") {
     list.push(join(sourceDir, "child", "fixer-guard.ts"));
+    // The run tool and its command guard share this entry, even on resume.
     list.push(join(sourceDir, "child", "fixer-exec.ts"));
-    list.push(installedChildPiGate(agentDir)?.entry);
   }
   if (role === "librarian") list.push(join(sourceDir, "child", "librarian-tools.ts"));
   // `herdrStateIntegration` is optional by design (a machine without the herdr
@@ -739,15 +738,10 @@ export function childToolBoundary(options: ChildRunOptions): readonly string[] {
   return options.profile?.tools ?? ROLE_TOOLS[options.role];
 }
 
-export function childEnv(options: ChildRunOptions, agentDir?: string): Record<string, string> {
-  const gate = agentDir && options.role === "fixer" && childToolBoundary(options).includes("run")
-    ? installedChildPiGate(agentDir)
-    : undefined;
+export function childEnv(options: ChildRunOptions): Record<string, string> {
   return {
     PI_SIGMA_CHILD: "1",
     PI_SIGMA_ROLE: options.role,
-    // Do not inherit a stale or unselected wrapper from the Herdr server.
-    [PI_GATE_NPM_SHELL_ENV]: gate?.npmShell ?? "",
     // The tool boundary the guard must enforce — byte-identical to the
     // `--tools` list this run is launched with (`childToolBoundary`).
     PI_SIGMA_ALLOWED_TOOLS: jsonEnv(childToolBoundary(options)),
@@ -1508,7 +1502,7 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
     const created = await herdr.createChildTabAsync({
       label,
       cwd: options.workspaceRoot || options.cwd,
-      env: childEnv(childOptions, agentDir),
+      env: childEnv(childOptions),
     });
     tabId = created.tab.tab_id;
     paneId = created.pane.pane_id;

@@ -366,6 +366,33 @@ test("run tool returns a blocked result for malformed PI_SIGMA_RUN_ENV_ALLOW", a
   }
 });
 
+test("run always selects the package npm guard, never a legacy wrapper or an unguarded fallback", async () => {
+  const root = tempDir("sigma-gate-npm-");
+  // Only this inert npm fixture is on PATH. It reports argv instead of running a script.
+  writeFileSync(join(root, "npm"), `#!${process.execPath}
+const args = process.argv.slice(2);
+console.log(args.join(" ") === "--ignore-scripts config get script-shell" ? "sh" : JSON.stringify(args));
+`, { mode: 0o700 });
+  writeFileSync(join(root, "sh"), "# fixture, not executed\n", { mode: 0o700 });
+  const previousPath = process.env.PATH;
+  const previousGate = process.env.PI_SIGMA_PI_GATE_NPM_SHELL;
+  try {
+    process.env.PATH = root;
+    process.env.PI_SIGMA_PI_GATE_NPM_SHELL = join(root, "legacy.sh");
+    const command = ["npm", "run", "verify", "--", "two words"];
+    const result = await runTool.execute("fixture", { command }, undefined, undefined, { cwd: root } as never);
+    assert.equal(result.details.status, "passed");
+    const wrapper = join(import.meta.dirname, "../../runtime/modules/gate/npm-script-shell.sh");
+    const output = result.content[0];
+    assert.ok(output.type === "text" && output.text.includes(JSON.stringify([
+      `--script-shell=${wrapper}`, "--ignore-scripts", "run", "verify", "--", "two words",
+    ])));
+  } finally {
+    restoreEnv("PATH", previousPath);
+    restoreEnv("PI_SIGMA_PI_GATE_NPM_SHELL", previousGate);
+  }
+});
+
 test("reapTracked skips a reused pid whose start time no longer matches", async () => {
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
   assert.ok(child.pid);

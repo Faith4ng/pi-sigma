@@ -5,7 +5,8 @@ import { StringDecoder } from "node:string_decoder";
 import { chmodSync, mkdtempSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { ensureDirectoryWithoutSymlinks, safeTempRoot, WorkspacePolicyError } from "../../../sigma/path-policy.ts";
-import { PI_GATE_NPM_SHELL_ENV, prepareGuardedNpm } from "../child-pi-gate.ts";
+import { registerGate } from "../../gate/extension.ts";
+import { GATE_NPM_SHELL, prepareGuardedNpm } from "../child-pi-gate.ts";
 import { validateExecRequest } from "./exec-policy.ts";
 
 /**
@@ -282,9 +283,6 @@ export const runTool = defineTool({
       Math.max(1, Math.floor(params.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS)),
     );
     const [program, ...args] = decision.argv as [string, ...string[]];
-    const wrapper = program === "npm" && process.env.PI_SIGMA_CHILD === "1" && process.env.PI_SIGMA_ROLE === "fixer"
-      ? process.env[PI_GATE_NPM_SHELL_ENV]
-      : undefined;
     const cancelledBeforeLaunch = () => ({
       content: [{ type: "text" as const, text: "Verification cancelled before launch." }],
       details: { status: "aborted", aborted: true, argv: decision.argv },
@@ -293,16 +291,16 @@ export const runTool = defineTool({
     let childEnv: NodeJS.ProcessEnv;
     try {
       childEnv = buildRunEnvironment(runHome(), program);
-      if (wrapper) {
+      if (program === "npm") {
         if (signal?.aborted) return cancelledBeforeLaunch();
-        const guarded = await prepareGuardedNpm(wrapper, context.cwd, childEnv, signal);
+        const guarded = await prepareGuardedNpm(GATE_NPM_SHELL, context.cwd, childEnv, signal);
         if (signal?.aborted) return cancelledBeforeLaunch();
         launchArgs = [guarded.option, ...args];
         childEnv = guarded.env;
       }
     } catch (error) {
       if (!(error instanceof WorkspacePolicyError)) throw error;
-      if (wrapper && signal?.aborted) return cancelledBeforeLaunch();
+      if (program === "npm" && signal?.aborted) return cancelledBeforeLaunch();
       return {
         content: [{ type: "text", text: `Pi Sigma blocked this command: ${error.message}` }],
         details: { status: "blocked", reason: error.message, requested: params.command },
@@ -491,5 +489,6 @@ export default function registerFixerExec(pi: ExtensionAPI): void {
   // Defense in depth: the allowlist lives here as well as in the tool policy, so
   // a mis-wired `--tools` list cannot hand this tool to another role.
   if (process.env.PI_SIGMA_ROLE !== "fixer") return;
+  registerGate(pi, "fixer");
   pi.registerTool(runTool);
 }

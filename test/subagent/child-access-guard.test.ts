@@ -841,6 +841,9 @@ test("an env-delivered filesystem root in PI_SIGMA_ALLOWED_READ_ROOTS is refused
   // the whole tree to a child even though the tool allowlist passed.
   const saved = { ...process.env };
   try {
+    // A missing role routes to the reviewer guard, which never parses ordinary roots.
+    process.env.PI_SIGMA_ROLE = "explorer";
+    delete process.env.PI_SIGMA_REVIEWER_SCOPE;
     process.env.PI_SIGMA_ALLOWED_READ_ROOTS = JSON.stringify(["/"]);
     delete process.env.PI_SIGMA_ALLOWED_WRITE_ROOTS;
     delete process.env.PI_SIGMA_BLOCKED_READ_ROOTS;

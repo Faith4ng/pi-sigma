@@ -116,7 +116,12 @@
 3. **fixer 不得只吃不可信文本执行任务**：外部 issue/PR/网页正文不能作为任务的唯一输入；要碰就先拆成"先审后改"，或等沙箱。
    理由就是第 1 条：它的执行面等于我的执行面。
 
-用户的 Pi agent 目录若安装了 `extensions/pi-gate/index.ts`，Sigma 会仅为 Fixer 显式添加这个扩展，并为 `run` 的 npm 脚本调用接入其 shell 对接器。npm 选择脚本、处理参数后，对接器才检查实际的字面 shell 命令；找不到对接器、无法读取 shell 配置或 shell 不受支持时拒绝该 npm 验证，不裸跑。`--no-extensions`、角色工具白名单和 npm 的 `--ignore-scripts` 不变。Node 脚本、间接生成的命令和脚本的 OS 权限仍如上，不算沙箱。
+[内置 pi-gate](../README.md#内置-pi-gate-误操作防护) 只防误操作，不提供 OS 隔离。维护时保留以下边界：
+
+- `registerSigma()` 在子进程提前返回之后注册父端 `tool_call`，不依赖 `session_start` 或 UI。只检查模型 `bash` 和两种任务的 `start`，不接管 `user_bash`、`status` 或内部取消。
+- 子进程仍以 `--no-extensions` 启动。Fixer 在 `fixer-exec` 入口把 `run` 和守卫一起注册；不要按旧目录是否存在来添加 `-e`，否则保留的回退文件也会被加载。角色工具表和执行白名单仍独立生效。
+- `run` 先校验并规范化 argv。npm 保留 `--ignore-scripts`，且始终从包内定位 `runtime/modules/gate/npm-script-shell.sh`，保留 Git 可执行位。不能从任务目录或旧环境变量选取包装脚本。无法启动守卫或解析受支持的 shell 时必须拒绝，不能重试为普通 npm。
+- npm 选择脚本、处理参数后才检查实际 shell 文本。扫描器不执行命令，也不追踪 Node 程序或动态生成的命令；不要将检查通过视为授权。
 
 <a id="tab-claims"></a>
 

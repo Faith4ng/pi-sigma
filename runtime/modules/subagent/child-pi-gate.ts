@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { accessSync, constants, existsSync, statSync } from "node:fs";
-import { basename, delimiter, isAbsolute, join, resolve } from "node:path";
+import { accessSync, constants, statSync } from "node:fs";
+import { basename, delimiter, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { WorkspacePolicyError } from "../../sigma/path-policy.ts";
 
@@ -8,15 +8,8 @@ const execFileAsync = promisify(execFile);
 const SUPPORTED_SHELLS = new Set(["sh", "bash", "dash"]);
 const CONFIG_TIMEOUT_MS = 5_000;
 
-export const PI_GATE_NPM_SHELL_ENV = "PI_SIGMA_PI_GATE_NPM_SHELL";
-
-/** Only the operator's exact installed extension; never discover one in the workspace. */
-export function installedChildPiGate(agentDir: string): { entry: string; npmShell: string } | undefined {
-  const directory = resolve(agentDir, "extensions", "pi-gate");
-  const entry = join(directory, "index.ts");
-  if (!existsSync(entry)) return undefined;
-  return { entry, npmShell: join(directory, "npm-script-shell.sh") };
-}
+/** Resolve from this package, never from the task workspace, agent directory or inherited environment. */
+export const GATE_NPM_SHELL = join(import.meta.dirname, "..", "gate", "npm-script-shell.sh");
 
 function isExecutableFile(path: string): boolean {
   try {

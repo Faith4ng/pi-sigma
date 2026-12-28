@@ -7,9 +7,11 @@
 - 长期约束与安全边界：[维护说明](./docs/MAINTENANCE.md)
 - 已完成验收、历史事故与旧设计取法：[历史归档](./docs/HISTORY.md)
 - Runtime 源码：[`runtime/`](./runtime/) ｜ 扩展入口：[`index.ts`](./index.ts)（default export 即扩展工厂）
-- 生效位置：以 **path source 包**登记在 `~/.pi/agent/settings.json` 的 `packages`（`../../Projects/pi-sigma`）
+- 生效位置：用 `pi list` 核对实际加载的包目录。Git 注册时 Pi 加载托管副本，修改开发目录不会自动更新它。
 
 ## 30 秒上手
+
+以下是本地路径安装步骤。已经用 Git 注册 Sigma 的用户不要再用 `pi install .` 重复注册。
 
 ```bash
 # 需要 Node.js ≥22.19.0；验证/生成/类型检查都不经过 npm。npm 只用来装依赖：
@@ -69,6 +71,7 @@ shell/node 入口；验证本身不经过 npm，也不触发它的 `pre*`/`post*
 | `/live` | 把 herdr 焦点切到孩子的真实 tab；tab 已回收则按 session 重开只读 `↺` tab；都不适用才回落只读 overlay | 多任务 chooser 稳定前置等待真人的 `⏸` 孩子，不隐藏其他任务；`↑/↓` 选、Enter/1-9 跳 tab、`t` 看 transcript、`r` 刷新、Esc 关 |
 | `/board` | 会话 board（本扩展的 session picker）：父子森林 + 搜索 + 折叠 + 改名 + 删组；`/resume` 也走它，但 pin 是 `/board` 专有 | 键位见下表 |
 | `/pi-sigma` | 角色 tab：三角色同屏，`↑/↓` 选角色，`Enter` 换模型，`t` 改思考，`s` 切范围 | 「默认配置」写入 `~/.pi/agent/pi-sigma.json` 的 `roles`（唯一持久源）；「当前会话」写入本父会话的 pi session entry；两者都不改 `runtime/agents/*.md`。非角色 tab 仍是通用设置 |
+| `/pi-gate` | 查看当前会话的命令防护范围 | 随 Sigma 启用，不需要单独安装 |
 
 原生 `/session`（pi builtin，打印 tokens / 费用统计）**不再被接管**：pi 先分发 builtin 命令、再看扩展命令，
 扩展抢不到这个名字（早先的 `/session` 劫持只能靠改 `InteractiveMode.prototype` 做到，代价是丢掉 pi 唯一的
@@ -156,6 +159,22 @@ socket 共享连接中的一次拨号、逐字节保留 UTF-8 状态，重连丢
 只有新的 user 回合清除 stop，后台报告不会清除。记录写入失败会诊断，但内存里的停止决定仍生效。
 新报告从 transcript 提取、task/attempt artifact 写入到恢复读取均保留首尾空白，不再补换行或 trim；旧 artifact 保留现有字节，不改写历史。
 
+### 内置 pi-gate 误操作防护
+
+Sigma 在执行前检查模型发出的 `bash` 命令，以及 `sigma_build` 和 `sigma_job` 的 `start` 参数。
+它会直接拒绝关机、终止会话、退出 Niri、关闭显示器、发送进程信号和已识别的服务管理 D-Bus 写操作，
+不弹出确认框。`systemctl` 和 `loginctl` 仅允许明确列出的查询，例如 `systemctl --user status`；
+`kill -0` 这类进程存在性探测仍可用。
+手动输入的 `!` / `!!`、任务 `status` 查询和 Sigma 内部取消操作不受影响。
+
+只有 Fixer 接入 `run` 参数检查和 npm 脚本检查，原有工具白名单不变。
+**这不是沙箱**：它只检查可识别的字面命令，不追踪任意脚本内部或运行时生成的命令。停用 Sigma 也会停用内置防护。
+
+**从独立版迁移**：确认 Pi 实际加载的 Sigma 目录已包含 `runtime/modules/gate/` 后，
+在 `pi config` 中停用独立的 `extensions/pi-gate/index.ts`，保留文件以便回退。
+在空闲的父会话执行 `/reload`，再用 `/pi-gate` 确认显示 `built into Pi Sigma`。
+新启动或恢复的 Fixer 使用内置版本，已经运行的子进程不会自动切换。
+
 ### 三种角色，工具边界写在档案里
 
 角色档案在 [`runtime/agents/`](./runtime/agents/)（`explorer.md` / `librarian.md` / `fixer.md`），
@@ -199,7 +218,9 @@ home**；那属于单独的 sandbox 设计，而不是 `HOME` 隔离能提供的
 `npm` 的子命令放行时是**强制注入** `--ignore-scripts` 后的 argv（位置在 `npm` 之后、子命令之前）：npm 会用
 shell 解释 package.json 里的 `pre*`/`post*` 生命周期钩子，所以裸 `npm test` / `npm run <script>` 实际是一次
 任意 shell 执行（npm 11.8.0 实测：`npm test` 触发 `pretest`，`npm run verify` 触发 `preverify`）。注入后
-钩子被跳过而脚本主体照常运行，`-- <args>` 透传不受影响。**残余风险**：`node <workspace 内脚本>` 仍以完整
+钩子被跳过而脚本主体照常运行，`-- <args>` 透传不受影响。pi-gate 使用包内的 `npm-script-shell.sh` 检查
+npm 实际交给 shell 的脚本。包装脚本缺失、不可执行，或无法将 npm 的 shell 解析为可执行的 `sh`、`bash`、`dash` 时，
+Fixer 拒绝这次 npm 验证，不会跳过检查继续执行。**残余风险**：`node <workspace 内脚本>` 仍以完整
 OS 用户权限运行，不受 read/write roots 约束（见[执行权限风险](./docs/MAINTENANCE.md#fixer-security)与[待实现的沙箱设计](./docs/MAINTENANCE.md#sandbox)）。
 
 `run` 会把 `HERDR_SOCKET_PATH` 转发给它自己启动的 `herdr` 命令（**只给 herdr**，`npm`/`node` 拿不到）：herdr 客户端按这个变量找
@@ -491,21 +512,22 @@ path-policy 一律保留，`accept` 只作用于弹窗本身，不会放宽角�
 
 ## 源码结构
 
-`index.ts` 是唯一的包入口，调用 `runtime/main.ts` 组装公共功能和三个模块。直接使用 `-e runtime/main.ts` 时仍以该文件为工具来源。
+`index.ts` 是唯一的包入口，调用 `runtime/main.ts` 组装公共功能和四个模块。直接使用 `-e runtime/main.ts` 时仍以该文件为工具来源。
 
 | 目录 | 职责 |
 |---|---|
 | [`runtime/sigma/`](./runtime/sigma/) | 公共配置、角色档案、Herdr 通信、路径与文件操作、会话兼容和 `/tasks` 界面 |
 | [`runtime/modules/subagent/`](./runtime/modules/subagent/) | Explorer、Librarian、Fixer 的派发和监督，子会话、报告、`/board` 和 `/live` |
 | [`runtime/modules/job/`](./runtime/modules/job/) | `sigma_build` 和 `sigma_job` 的 tmux 执行、台账、完成回唤和标签页回收 |
+| [`runtime/modules/gate/`](./runtime/modules/gate/) | 内置 pi-gate 误操作防护，含 `/pi-gate`、字面命令检查、Fixer `run` 的 npm 脚本 shell 对接 |
 | [`runtime/modules/reviewer/`](./runtime/modules/reviewer/) | [宿主绑定的独立只读审查](./docs/reviewer-runtime.md)，目前只向 Pi 1.11.0 开放，不是普通子角色 |
 
-`/tasks` 合并显示子任务、构建和长任务，各自保留原来的状态和操作。Reviewer 使用同一并发队列，但只通过宿主接口交付结果。`runtime/agents/` 仍是角色档案的编辑位置。测试按 `test/sigma/`、`test/subagent/`、`test/job/`、`test/reviewer/` 分组，测试入口和探针测试留在 `test/` 根目录。
+`/tasks` 合并显示子任务、构建和长任务，各自保留原来的状态和操作。Reviewer 使用同一并发队列，但只通过宿主接口交付结果。`runtime/agents/` 仍是角色档案的编辑位置。测试按 `test/sigma/`、`test/subagent/`、`test/job/`、`test/gate/`、`test/reviewer/` 分组，测试入口和探针测试留在 `test/` 根目录。
 
 ## 部署形态（有意为之，别踩）
 
-本仓库是一个 **pi package**（`package.json` 的 `pi.extensions` 声明入口为 `./index.ts`），
-通过 `pi install .` 以**本地路径**登记进 user settings。pi 对 path source **直接引用磁盘目录、不复制、
+本仓库是一个 **pi package**（`package.json` 的 `pi.extensions` 声明入口为 `./index.ts`）。
+使用 `pi install .` 时以**本地路径**登记进 user settings。pi 对 path source **直接引用磁盘目录、不复制、
 不代装依赖、`pi update` 自动跳过**，因此：
 
 - 改 `runtime/`（含入口）→ `/reload` 即生效，无需重跑安装
