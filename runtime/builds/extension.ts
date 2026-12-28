@@ -151,8 +151,8 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => str
   pi.on("input", (event) => {
     if (event.source !== "extension") invalidateUserTask();
   });
-  pi.on("before_agent_start", (event) => {
-    if (event.messageType === "user" && active) {
+  pi.on("message_start", (event) => {
+    if (event.message.role === "user" && active) {
       invalidateUserTask();
       active.eligible = true;
     }

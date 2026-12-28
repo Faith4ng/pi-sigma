@@ -99,7 +99,7 @@ test("result notices honor continuation opt-out and explicit requests", async (t
   });
   t.after(() => hook.get("session_shutdown")?.());
   hook.get("session_start")!({}, ctx);
-  const newUserTask = () => hook.get("before_agent_start")!({ messageType: "user" }, ctx);
+  const newUserTask = () => hook.get("message_start")!({ message: { role: "user" } }, ctx);
   const settle = () => hook.get("agent_settled")!({ aborted: false }, ctx);
 
   async function launch(continueAfter: boolean) {
@@ -168,9 +168,10 @@ test("sigma_job wakes the originating task by default and can be made display-on
   const pushes: unknown[] = [];
   let execute: (...args: any[]) => Promise<{ isError?: boolean }>;
   let last: ReturnType<typeof jobFixture>;
+  let idle = true;
   const ctx = {
     hasUI: true, sessionManager: { getSessionFile: () => owner.sessionFile, getSessionId: () => owner.sessionId },
-    isIdle: () => true, hasPendingMessages: () => false, ui: { notify: (text: string) => events.emit("notice", text) },
+    isIdle: () => idle, hasPendingMessages: () => false, ui: { notify: (text: string) => events.emit("notice", text) },
   } as unknown as ExtensionContext;
   registerBuildTasks({
     on: (name: string, fn: (...args: any[]) => void) => hook.set(name, fn),
@@ -192,8 +193,18 @@ test("sigma_job wakes the originating task by default and can be made display-on
   t.after(() => hook.get("session_shutdown")?.());
   hook.get("session_start")!({}, ctx);
 
-  async function startAndFinish(continueAfter: boolean | undefined) {
+  const userMessage = () => hook.get("message_start")?.({ message: { role: "user" } }, ctx);
+  const startUserRun = () => {
+    hook.get("before_agent_start")?.({ messageType: "user" }, ctx);
+    userMessage();
+  };
+  const settle = () => hook.get("agent_settled")!({ aborted: false }, ctx);
+
+  async function start(continueAfter?: boolean) {
     assert(!(await execute("fixture", { action: "start", cwd: root, argv: ["true"], timeoutSeconds: 20, continueAfter }, undefined, undefined, ctx)).isError);
+  }
+
+  async function finish() {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 2_000);
     try {
@@ -203,14 +214,33 @@ test("sigma_job wakes the originating task by default and can be made display-on
     } finally {
       clearTimeout(timer);
     }
-    hook.get("agent_settled")!({ aborted: false }, ctx);
   }
 
-  hook.get("before_agent_start")!({ messageType: "user" }, ctx);
-  await startAndFinish(undefined);
+  startUserRun();
+  await start();
+  await finish();
+  settle();
   assert.equal(pushes.length, 1, "a completed job resumes the original task without an explicit flag");
 
-  hook.get("before_agent_start")!({ messageType: "user" }, ctx);
-  await startAndFinish(false);
+  startUserRun();
+  await start(false);
+  await finish();
+  settle();
   assert.equal(pushes.length, 1, "continueAfter:false keeps the job display-only");
+
+  for (const streamingBehavior of ["steer", "followUp"]) {
+    await t.test(`sigma_job started after queued ${streamingBehavior} wakes the agent`, async () => {
+      const before = pushes.length;
+      idle = false;
+      startUserRun();
+      hook.get("input")!({ source: "interactive", streamingBehavior }, ctx);
+      userMessage(); // Queued input is consumed without starting a new run.
+      await start();
+      idle = true;
+      settle();
+      await finish();
+      assert.equal(pushes.length, before + 1);
+      assert.partialDeepStrictEqual(pushes.at(-1), { options: { triggerTurn: true } });
+    });
+  }
 });
