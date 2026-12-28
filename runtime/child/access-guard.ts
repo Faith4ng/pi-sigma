@@ -3,6 +3,7 @@ import { closeSync, lstatSync, openSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { ROLE_TOOLS } from "../types.ts";
+import { hasReviewerBoundary, reviewerGuard } from "./reviewer-guard.ts";
 import { assertPathAllowed, canonicalExistingAncestor, guardResolve, isWithin, safeTempRoot, WorkspacePolicyError } from "../path-policy.ts";
 
 const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
@@ -15,12 +16,19 @@ const RECURSIVE_READ_TOOLS = new Set(["grep", "find"]);
  * changing its wording or trying a different path spelling.
  */
 export default function registerAccessGuard(pi: ExtensionAPI): void {
+  const roleName = process.env.PI_SIGMA_ROLE?.trim();
+  // Route before ordinary root parsing can throw. A scope with a mismatched
+  // role, or an unidentified child, must never inherit an ordinary tool list.
+  if (hasReviewerBoundary(process.env) || !roleName || !Object.hasOwn(ROLE_TOOLS, roleName)) {
+    const policy = reviewerGuard(process.env);
+    pi.on("tool_call", async (event, ctx) => policy.check(event, ctx));
+    return;
+  }
   const readRoots = readRootsFromEnv("PI_SIGMA_ALLOWED_READ_ROOTS");
   const writeRoots = readRootsFromEnv("PI_SIGMA_ALLOWED_WRITE_ROOTS");
   const blockedReadRoots = readRootsFromEnv("PI_SIGMA_BLOCKED_READ_ROOTS");
   const scratchRoot = scratchRootFromEnv();
   const strictHardLinks = process.env.PI_SIGMA_STRICT_HARDLINKS === "1";
-  const roleName = process.env.PI_SIGMA_ROLE?.trim();
   const allowedTools = allowedToolsForChild(roleName);
   // `PI_SIGMA_WORKSPACE_ROOT` used to be a dead delivery: the runner injected it
   // and nothing read it. It is now the coherence check below.
@@ -70,6 +78,10 @@ export default function registerAccessGuard(pi: ExtensionAPI): void {
  * without the env is still bounded by code, never by its own wording.
  */
 export function allowedToolsForChild(roleName: string | undefined): Set<string> {
+  if (hasReviewerBoundary(process.env) || roleName === "reviewer") {
+    return new Set(roleName === "reviewer" ? reviewerGuard(process.env).tools : []);
+  }
+  if (!roleName || !Object.hasOwn(ROLE_TOOLS, roleName)) return new Set<string>();
   const raw = process.env.PI_SIGMA_ALLOWED_TOOLS?.trim();
   if (raw) {
     try {
@@ -81,9 +93,7 @@ export function allowedToolsForChild(roleName: string | undefined): Set<string> 
       // Malformed env is not a licence to widen: fall through to the table.
     }
   }
-  return roleName && Object.prototype.hasOwnProperty.call(ROLE_TOOLS, roleName)
-    ? new Set(ROLE_TOOLS[roleName as keyof typeof ROLE_TOOLS])
-    : new Set<string>();
+  return new Set(ROLE_TOOLS[roleName as keyof typeof ROLE_TOOLS]);
 }
 
 /** Exported for deterministic tests and for keeping all tool path semantics in one place. */

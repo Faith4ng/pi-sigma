@@ -243,6 +243,10 @@ export class TaskManager {
   private readonly options: TaskManagerOptions;
   private readonly records = new Map<string, TaskRecord>();
   private readonly queue: string[] = [];
+  // Internal, single-attempt tasks share the same slots and FIFO as the
+  // ordinary roles. Their separate durable records never enter role revival,
+  // follow-up, prompt injection, retry or scratch provisioning.
+  private readonly reviews = new Map<string, () => Promise<void>>();
   private readonly active = new Map<string, AbortController>();
   private readonly executions = new Map<string, Promise<void>>();
   private readonly taskOptions = new Map<string, SubmitOptions>();
@@ -1396,6 +1400,28 @@ export class TaskManager {
     };
   }
 
+  runReview(taskId: string, signal: AbortSignal, run: () => Promise<void>): Promise<void> {
+    if (this.records.has(taskId) || this.reviews.has(taskId) || this.active.has(taskId)) {
+      return Promise.reject(new Error("duplicate reviewer task"));
+    }
+    return new Promise((resolve, reject) => {
+      const cancel = () => {
+        if (!this.reviews.delete(taskId)) return;
+        const i = this.queue.indexOf(taskId);
+        if (i !== -1) this.queue.splice(i, 1);
+        reject(new Error("review cancelled before execution"));
+      };
+      this.reviews.set(taskId, async () => {
+        signal.removeEventListener("abort", cancel);
+        try { signal.throwIfAborted(); await run(); resolve(); } catch (err) { reject(err); }
+      });
+      this.queue.push(taskId);
+      if (signal.aborted) return cancel();
+      signal.addEventListener("abort", cancel, { once: true });
+      void this.pump();
+    });
+  }
+
   private async pump(): Promise<void> {
     if (this.pumping) return;
     this.pumping = true;
@@ -1403,6 +1429,13 @@ export class TaskManager {
       while (this.active.size < maxActiveChildren() && this.queue.length > 0) {
         const taskId = this.queue.shift();
         if (!taskId) continue;
+        const review = this.reviews.get(taskId);
+        if (review) {
+          this.reviews.delete(taskId);
+          this.active.set(taskId, new AbortController());
+          void review().finally(() => { this.active.delete(taskId); void this.pump(); });
+          continue;
+        }
         const task = this.records.get(taskId);
         if (!task || task.status === "cancelled") continue;
         const controller = new AbortController();
@@ -2000,6 +2033,7 @@ export class TaskManager {
 
   private failQueuedTasks(message: string): void {
     for (const taskId of this.queue.splice(0)) {
+      if (this.reviews.has(taskId)) { this.queue.push(taskId); continue; }
       const task = this.records.get(taskId);
       if (!task) continue;
       this.taskOptions.delete(taskId);

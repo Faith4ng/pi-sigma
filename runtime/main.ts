@@ -33,6 +33,8 @@ import {
 import { reportSuppressed } from "./timer-guard.ts";
 import { ParentPushPolicy, PARENT_STOP_CUSTOM_TYPE, parentStoppedFromSession } from "./parent-push-policy.ts";
 import { hostState } from "./host-runtime.ts";
+import { registerReviewer } from "./reviewer-port.ts";
+import { fileURLToPath } from "node:url";
 import { registerBuildTasks } from "./builds/extension.ts";
 import { deliveredReportRounds, reportRoundKey } from "./result-delivery.ts";
 import {
@@ -350,6 +352,7 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
   // Child roles are loaded with --no-extensions and receive only their narrow
   // role extension. This guard also protects accidental direct loading.
   if (process.env.PI_SIGMA_CHILD === "1") return;
+  const dispatchReview = registerReviewer(pi, fileURLToPath(import.meta.url));
   const buildTasks = registerBuildTasks(pi);
   const jobTasks = registerBuildTasks(pi, undefined, "job");
 
@@ -701,38 +704,26 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent",
     label: "Pi Sigma Subagent",
-    description:
-      "Delegate one task to a Pi Sigma child. The call always returns immediately — there is no blocking mode: the child's complete report is delivered back to you automatically as a steer message when it settles. Wanting the report in order to answer the user is not a reason to hold this turn; end the turn and the push wakes you.",
-    promptSnippet: "Delegate a complete research or implementation task to a bounded Pi Sigma child",
+    description: "Delegate one task. Returns immediately. The full report arrives automatically by steer.",
+    promptSnippet: "Delegate to a bounded Pi Sigma child",
     promptGuidelines: [
-      "Choose the role explicitly: explorer for read-only local inspection, librarian for web research, fixer for authorized file changes.",
-      "The child returns a complete report. Do not ask for a short summary when delegation is needed.",
-      "Pi Sigma permits only one child level and at most three active children; additional tasks wait in a queue.",
-      "For fixer, pass an explicit workspaceRoot. A workspace that resolves to the home directory or the filesystem root is rejected. On resume, do not pass workspaceRoot: the task keeps its original workspace, and any value passed is ignored.",
-      "Fixer children have a restricted `run` tool (npm test, repo probe/verify scripts, read-only git, herdr reads) — ask for raw command output in the brief, and treat any claim without pasted output as unverified.",
-      "Child local reads are restricted to workspace and /tmp; additional paths require visible authorization.",
-      "A spawn never blocks, so it is always followed by either your own next independent step or the end of your turn. The harness wakes you with the report: never write sleep/tail/polling loops, and never call subagent_status just to check progress.",
-      "Never invent, assume, or restate a child result before it has been delivered to you.",
-      "Inside herdr, each child runs as a real pi session in its own tab; the user can watch or steer it there, and /live jumps to it.",
-      "Never reissue an unchanged task to the same role after a rejection; change its scope, evidence, role, or permissions.",
-      "An identical unreconciled terminal task is suppressed by default; set allowDuplicate only for an intentional clean rerun after an external failure is fixed.",
-      "Use subagent_status to inspect the Job Board, to read one terminal report, or to harvest every report that is already due (collect). It never waits for anything.",
-      "Use subagent_message for corrections to an active child instead of cancelling and redispatching it.",
-      "Use subagent with resume only for a failed, cancelled, orphaned, or completed task whose preserved child session should continue; the same role must be passed.",
-      "A resumed task keeps the model it was created with; when the failure was a provider or quota rejection, pass `model` together with resume to move the preserved session onto a working model.",
-      "For new tasks, explicit `model` wins; otherwise model and thinking resolve independently from this parent session's temporary role settings, then persistent role defaults, then the parent model/model default. Configure roles with /pi-sigma. Temporary settings apply to subsequent new tasks, not existing tasks or their retries; resume keeps its retained model unless `model` is explicit. An unusable configured model falls back with a notice. Role profiles still supply tools, instructions and model fallbacks; unreadable profiles also produce a notice.",
+      "Choose explorer (read-only local), librarian (web), or fixer (authorized writes). Reviewer is host-only. One level, three active children, then queued.",
+      "Local reads stay in workspace and /tmp unless visibly authorized. Fixer run is restricted to npm test, repo probe/verify, read-only git and herdr reads. Require raw command output or treat claims as unverified.",
+      "Continue independent work or end your turn. Never poll, sleep, tail, assume results or request abbreviated reports. Use subagent_status for the board, terminal reports or collect, subagent_message for corrections, /live for the child's Herdr tab.",
+      "After rejection change scope, evidence, role or permissions. Only use allowDuplicate for a clean rerun of an unreconciled task after fixing an external failure.",
+      "New tasks resolve model and thinking independently from explicit overrides, session role, persistent /pi-sigma defaults, then parent/model defaults. Unusable configured models fall back with notice and unreadable profiles also produce a notice. Profiles still define tools, instructions and model fallbacks. Settings changes affect new tasks only, never retries.",
     ],
     executionMode: "parallel",
     parameters: Type.Object({
-      role: Type.Union(ROLES.map((role) => Type.Literal(role))),
-      task: Type.String({ description: "The complete task for the child" }),
-      title: Type.Optional(Type.String({ description: "Deterministic display title; otherwise derived from task" })),
-      timeoutSeconds: Type.Optional(Type.Number({ description: "Child wall-clock timeout, default 1800 seconds — the only timeout backstop" })),
-      model: Type.Optional(Type.String({ description: "Optional provider/model[:thinking] or model id override, forwarded verbatim. For a new task it wins over session role overrides, persistent role defaults and parent/model defaults. On resume only this explicit value replaces the retained task model; role settings are not reapplied, so an interrupted session can be moved onto a working model." })),
-      workspaceRoot: Type.Optional(Type.String({ description: "Child read/write root. Fixer must pass this explicitly (a value that resolves to `$HOME` or the filesystem root `/` is rejected). Other roles default to the parent cwd. Not applicable on resume: the preserved task keeps its original workspace, and a value passed with `resume` is ignored (reported in the result)." })),
-      authorizedPaths: Type.Optional(Type.Array(Type.String(), { description: "Additional local read roots, or fixer write roots, requiring visible authorization" })),
-      allowDuplicate: Type.Optional(Type.Boolean({ description: "Explicitly bypass duplicate suppression for an intentional clean rerun" })),
-      resume: Type.Optional(Type.String({ minLength: 1, description: "Task id or unambiguous prefix of a settled task to continue in its preserved child session (E6). `task` then becomes the new requirement for that child." })),
+      role: Type.Union([...ROLES.map((role) => Type.Literal(role)), Type.Literal("reviewer")]),
+      task: Type.String({ description: "Complete brief or new requirement on resume" }),
+      title: Type.Optional(Type.String({ description: "Display title, otherwise derived" })),
+      timeoutSeconds: Type.Optional(Type.Number({ description: "Wall-clock timeout, default 1800s, sole backstop" })),
+      model: Type.Optional(Type.String({ description: "Verbatim provider/model[:thinking] or id. Resume keeps its model unless overridden, e.g. on provider or quota failure." })),
+      workspaceRoot: Type.Optional(Type.String({ description: "Read/write root required for fixer (never $HOME or /), otherwise parent cwd. Ignored on resume, which retains its workspace." })),
+      authorizedPaths: Type.Optional(Type.Array(Type.String(), { description: "Extra read roots or fixer write roots require visible authorization" })),
+      allowDuplicate: Type.Optional(Type.Boolean({ description: "Explicit clean rerun" })),
+      resume: Type.Optional(Type.String({ minLength: 1, description: "Continue a failed, cancelled, orphaned or completed session by task ID or unique prefix, same role." })),
     }),
     // `signal` still matters (it aborts a resume attempt); `onUpdate` does not:
     // dispatch returns immediately, so there is no progress to stream.
@@ -754,6 +745,11 @@ export default function registerPiSigma(pi: ExtensionAPI): void {
           content: [{ type: "text", text: `Pi Sigma subagent dispatch rejected: ${dispatchBlocker}` }],
           details: { status: "failed", reason: dispatchBlocker },
         };
+      }
+
+      if (params.role === "reviewer" || dispatchReview.bound(_toolCallId, params.task)) {
+        if (params.role !== "reviewer" || signal?.aborted || Object.keys(params).length !== 3) throw new Error("Invalid reviewer call");
+        return dispatchReview(_toolCallId, params.task, params.workspaceRoot, ctx, runtime.manager);
       }
 
       // Search uses the parent's standard permission pipeline, regardless of

@@ -102,8 +102,18 @@ export const KNOWN_CHILD_TOOLS: readonly string[] = [
 ];
 const KNOWN_TOOLS: ReadonlySet<string> = new Set(KNOWN_CHILD_TOOLS);
 
+// Separate from both the ordinary role tables and the editable declarations.
+export const REVIEWER_TOOLS = Object.freeze(["read", "grep", "find", "ls"] as const);
+
+function assertOrdinaryRole(role: SigmaRole): void {
+  if (!(ROLES as readonly string[]).includes(role)) {
+    throw new Error(`unknown Pi Sigma role "${String(role)}" (known roles: ${ROLES.join(", ")})`);
+  }
+}
+
 /** The built-in fallback profile for a role (the pre-H3 behaviour: the same instruction text, minus the discipline clauses the assembly now injects separately). */
 export function builtinRoleProfile(role: SigmaRole): RoleProfile {
+  assertOrdinaryRole(role);
   return {
     tools: ROLE_TOOLS[role],
     instructions: ROLE_INSTRUCTIONS[role],
@@ -120,6 +130,30 @@ export function parseRoleProfile(
   text: string,
   origin: string,
 ): { tools: string[]; instructions: string; model?: string; modelFallbacks?: string[] } {
+  assertOrdinaryRole(role);
+  return parseProfile(role, text, origin);
+}
+
+/** Validate both the parsed source and the independent generated fallback. */
+export function reviewerProfileData(data: { tools: readonly string[]; instructions: string }, origin: string) {
+  if (!data || Reflect.ownKeys(data).length !== 2 || !Object.hasOwn(data, "tools") || !Object.hasOwn(data, "instructions")) {
+    throw new Error(`${origin}: reviewer accepts only tools and instructions`);
+  }
+  const { tools, instructions } = data;
+  if (!Array.isArray(tools) || tools.length !== REVIEWER_TOOLS.length || !REVIEWER_TOOLS.every((tool) => tools.includes(tool))) {
+    throw new Error(`${origin}: reviewer tools must be exactly ${REVIEWER_TOOLS.join(", ")}`);
+  }
+  if (typeof instructions !== "string" || !instructions.trim() || /[\u0000-\u0008\u000b-\u001f\u007f\ufffd]/u.test(instructions)) {
+    throw new Error(`${origin}: invalid reviewer instruction body`);
+  }
+  return { tools: Object.freeze([...tools]), instructions };
+}
+
+export function parseReviewerProfile(text: string, origin: string) {
+  return reviewerProfileData(parseProfile("reviewer", text, origin), origin);
+}
+
+function parseProfile(role: SigmaRole | "reviewer", text: string, origin: string) {
   const lines = text.split(/\r?\n/);
   if (lines[0]?.trim() !== "---") {
     throw new Error(
@@ -158,6 +192,9 @@ export function parseRoleProfile(
       throw new Error(`${origin}: cannot parse frontmatter line for role "${role}": ${JSON.stringify(line)}`);
     }
     const [, key, value] = match;
+    if (role === "reviewer" && key !== "tools") {
+      throw new Error(`${origin}: reviewer forbids frontmatter key "${key}"; only tools are allowed`);
+    }
     if (key === "model") {
       if (model !== undefined) {
         throw new Error(`${origin}: duplicate "model" key for role "${role}"`);
@@ -200,13 +237,18 @@ export function parseRoleProfile(
       throw new Error(`${origin}: duplicate "tools" key for role "${role}"`);
     }
     sawTools = true;
+    const addTools = (line: string) => {
+      const names = line.split(",").map((item) => item.trim());
+      if (role === "reviewer" && names.includes("")) throw new Error(`${origin}: empty reviewer tool name`);
+      tools.push(...names.filter(Boolean));
+    };
     if (value.trim()) {
-      tools.push(...value.split(",").map((item) => item.trim()).filter(Boolean));
+      addTools(value);
       index += 1;
     } else {
       index += 1;
       while (index < frontmatter.length && /^\s*-\s+/.test(frontmatter[index])) {
-        tools.push(...frontmatter[index].replace(/^\s*-\s+/, "").split(",").map((item) => item.trim()).filter(Boolean));
+        addTools(frontmatter[index].replace(/^\s*-\s+/, ""));
         index += 1;
       }
     }
@@ -248,7 +290,13 @@ export function parseRoleProfile(
   if (!instructions) {
     throw new Error(`${origin}: role profile for "${role}" has an empty instruction body`);
   }
-  return { tools: [...new Set(tools)], instructions, ...(model ? { model } : {}), ...(sawModelFallbacks ? { modelFallbacks } : {}) };
+  // Keep duplicates visible to the reviewer's exact-set check.
+  return {
+    tools: role === "reviewer" ? tools : [...new Set(tools)],
+    instructions,
+    ...(model ? { model } : {}),
+    ...(sawModelFallbacks ? { modelFallbacks } : {}),
+  };
 }
 
 /**
@@ -274,9 +322,7 @@ function noteBuiltinFallback(dir: string, role: SigmaRole, path: string): void {
 
 /** Load a role's profile from an explicit directory (tests point this at a temp dir). */
 export function loadRoleProfileFrom(dir: string, role: SigmaRole): RoleProfile {
-  if (!(ROLES as readonly string[]).includes(role)) {
-    throw new Error(`unknown Pi Sigma role "${String(role)}" (known roles: ${ROLES.join(", ")})`);
-  }
+  assertOrdinaryRole(role);
   const path = join(dir, `${role}.md`);
   let text: string;
   try {

@@ -1,9 +1,9 @@
 /**
  * Deterministic generator for `runtime/generated/role-fallbacks.ts`.
  *
- * The three role Markdown files (`runtime/agents/<role>.md`) are the only
+ * The role Markdown files (`runtime/agents/<role>.md`) are the only
  * hand-maintained source of a role's tools and instruction body. This script
- * reuses the runtime's own pure frontmatter parser (`parseRoleProfile`) and
+ * reuses the runtime's own frontmatter parser and role-specific checks and
  * writes the fallback tables the runtime needs when a profile file is missing.
  *
  * Run it after editing any `runtime/agents/*.md`:
@@ -22,7 +22,7 @@
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ROLE_PROFILE_DIR, parseRoleProfile } from "../runtime/role-profile.ts";
+import { ROLE_PROFILE_DIR, parseReviewerProfile, parseRoleProfile } from "../runtime/role-profile.ts";
 import { ROLES } from "../runtime/types.ts";
 
 /** The absolute path of the one file this generator writes. */
@@ -42,7 +42,7 @@ const HEADER = [
 
 /**
  * Read the profiles and render the generated module's exact text: the same
- * three Markdown files always produce byte-identical output, in `ROLES` order.
+ * inputs produce byte-identical output, ordinary `ROLES` first, reviewer apart.
  * Shared by generation, the read-only drift check, and determinism tests.
  */
 export function renderRoleFallbacks(): string {
@@ -56,12 +56,17 @@ export function renderRoleFallbacks(): string {
     tools[role] = parsed.tools;
     instructions[role] = parsed.instructions;
   }
+  // Never add the internal reviewer to either ordinary dispatch table.
+  const reviewerPath = join(ROLE_PROFILE_DIR, "reviewer.md");
+  const reviewer = parseReviewerProfile(readFileSync(reviewerPath, "utf8"), reviewerPath);
   return [
     ...HEADER,
     "",
     `export const ROLE_TOOLS_FALLBACK = ${JSON.stringify(tools, null, 2)} as const;`,
     "",
     `export const ROLE_INSTRUCTIONS_FALLBACK = ${JSON.stringify(instructions, null, 2)} as const;`,
+    "",
+    `export const REVIEWER_PROFILE_FALLBACK = ${JSON.stringify(reviewer, null, 2)} as const;`,
     "",
   ].join("\n");
 }
