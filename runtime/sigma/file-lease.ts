@@ -27,6 +27,27 @@ function readOwner(path: string): Owner | undefined {
   } catch { return undefined; }
 }
 
+/** A lease could not be taken; carries enough context for a user-facing notice. */
+export class LeaseConflictError extends Error {
+  readonly kind: string;
+  readonly identity: string;
+  readonly reason: "owned" | "unknown" | "busy";
+  readonly ownerPid?: number;
+  constructor(kind: string, identity: string, reason: LeaseConflictError["reason"], ownerPid?: number) {
+    const detail = reason === "busy"
+      ? `${kind} lease is busy`
+      : reason === "owned"
+        ? `${kind} is already owned by another process`
+        : `${kind} ownership is unknown`;
+    super(`Pi Sigma ${detail}: ${identity}${ownerPid !== undefined ? ` (pid ${ownerPid})` : ""}`);
+    this.name = "LeaseConflictError";
+    this.kind = kind;
+    this.identity = identity;
+    this.reason = reason;
+    this.ownerPid = ownerPid;
+  }
+}
+
 /** Exclusive, non-waiting lease. Unknown/corrupt owners fail closed. */
 export class FileLease {
   private released = false;
@@ -50,11 +71,11 @@ export class FileLease {
     const reclaim = `${path}.reclaim`;
     let fd: number;
     try { fd = openSync(reclaim, "wx", 0o600); }
-    catch { throw new Error(`Pi Sigma ${kind} lease is busy: ${identity}`); }
+    catch { throw new LeaseConflictError(kind, identity, "busy"); }
     try {
       const previous = readOwner(path);
       if (!previous || ownerAlive(previous)) {
-        throw new Error(`Pi Sigma ${kind} is already owned or ownership is unknown: ${identity}${previous ? ` (pid ${previous.pid})` : ""}`);
+        throw new LeaseConflictError(kind, identity, previous ? "owned" : "unknown", previous?.pid);
       }
       unlinkSync(path);
       return create();

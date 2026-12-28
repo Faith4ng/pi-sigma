@@ -11,6 +11,7 @@ import { registerExaRestSearchTool } from "./librarian-exa-tool.ts";
 import { createLibrarianSearchDispatch, EXA_REST_TOOL_NAME } from "./librarian-search-dispatch.ts";
 import { modelFallbackBudget, resolveModelPlan } from "./model-chain.ts";
 import { vetModelReference } from "../../sigma/model-default.ts";
+import { LeaseConflictError } from "../../sigma/file-lease.ts";
 import { resolveRolePin } from "../../sigma/role-override.ts";
 import { loadRoleProfile, profileFallbackNotice } from "../../sigma/role-profile.ts";
 import type { TaskRows, TaskSource } from "../../sigma/tasks.ts";
@@ -332,6 +333,20 @@ async function resolveSpawnContext(ctx: ExtensionContext, params: SpawnParams, s
     modelNotice: notices.length > 0 ? notices.join("\n") : undefined,
     modelPlan: plan,
   };
+}
+
+/** Turn a session-start failure into one actionable sentence instead of a stack trace. */
+function formatStartFailure(error: unknown): string {
+  if (error instanceof LeaseConflictError && error.kind === "parent session") {
+    if (error.reason === "busy") {
+      return "Pi Sigma could not start in this window: another Pi Sigma action is still releasing this session. Try /reload again in a moment.";
+    }
+    const owner = error.ownerPid !== undefined ? `another Pi process (PID ${error.ownerPid})` : "another Pi process";
+    return `Pi Sigma is paused in this window: this session is already in use by ${owner}. `
+      + "Pi Sigma can only supervise one window per session; close that Pi window, then run /reload here to enable Sigma.";
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return `Pi Sigma could not start in this session: ${message}. Run /reload or restart Pi to try again.`;
 }
 
 interface RuntimeEntry {
@@ -1160,7 +1175,18 @@ export function registerSubagent(pi: ExtensionAPI, dispatchReview: ReviewerDispa
     // still considers it stale, the first failing push retires it again
     // without crashing (see deliverPiMessage).
     activePi = pi;
-    getRuntime(ctx);
+    try {
+      getRuntime(ctx);
+    } catch (error) {
+      // A conflicting session must leave the Pi session usable and readable:
+      // an exception here becomes Pi's raw "Extension ... error" banner with a
+      // stack trace and aborts extension binding. Report the one fact the user
+      // can act on instead, and keep the full trace only for unexpected errors.
+      const message = formatStartFailure(error);
+      if (ctx.hasUI) ctx.ui.notify(message, "warning");
+      else console.error(`[pi-sigma] ${message}`);
+      if (!(error instanceof LeaseConflictError)) reportSuppressed("session start", error);
+    }
   });
 
   // Sigma pushes are custom turns; only a new user turn re-arms background
