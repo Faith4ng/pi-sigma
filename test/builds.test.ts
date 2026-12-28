@@ -4,8 +4,9 @@ import { EventEmitter, once } from "node:events";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerBuildTasks } from "../runtime/builds/extension.ts";
-import { claimBuildStart, createBuildDir, jobKind, listBuilds, ownedJob, readBuildStatus, sessionName, taskRoot, writeBuildJson, type BuildJob, type BuildOwner, type BuildResult } from "../runtime/builds/store.ts";
+import { claimBuildStart, createBuildDir, jobKind, listBuilds, ownedJob, readBuildStatus, sessionName, taskRoot, writeBuildJson, type BuildJob, type BuildOwner, type BuildResult, type BuildStatus } from "../runtime/builds/store.ts";
 import { canAutoCloseBuildView, findExecutable, requestBuildCancel } from "../runtime/builds/terminal.ts";
+import { hostState } from "../runtime/host-runtime.ts";
 import { loadSettings, saveSettings } from "../runtime/settings.ts";
 import { isolateAgentDir, resetSettingsFile } from "./isolate-agent-dir.ts";
 import { tempDir, test } from "./temp-dir.ts";
@@ -14,12 +15,13 @@ isolateAgentDir();
 
 const success: BuildResult = { outcome: "succeeded", startedAt: 10, finishedAt: 20, exitCode: 0, signal: null, logSaved: true };
 
-function jobFixture(root: string, owner: BuildOwner, title = "test build") {
+function jobFixture(root: string, owner: BuildOwner, overrides: Pick<BuildJob, "kind" | "finishedPaneTtlMs"> = {}) {
   const id = randomUUID();
   const dir = createBuildDir(root, id);
   const job: BuildJob = {
-    version: 1, id, owner, cwd: root, argv: ["true"], title, createdAt: Date.now(), deadlineAt: Date.now() + 20_000,
+    version: 1, id, owner, cwd: root, argv: ["true"], title: "test build", createdAt: Date.now(), deadlineAt: Date.now() + 20_000,
     tmux: "/example/tmux", herdr: { binary: "/example/herdr", socket: "/example/herdr.sock", identity: "fixture" },
+    ...overrides,
   };
   writeBuildJson(dir, "job.json", job);
   return { dir, job };
@@ -156,7 +158,7 @@ test("result notices honor continuation opt-out and explicit requests", async (t
   assert.equal(pushes.length, 1, "a superseded build reports its failure without resuming the old task");
 });
 
-test("sigma_job wakes the originating task by default and can be made display-only", async (t) => {
+test("sigma_job honors continuation options and retains its receipt and wakeup if tracking fails", async (t) => {
   const settings = loadSettings().settings;
   settings.panes.finishedPaneTtlMs = 30_000;
   t.after(resetSettingsFile);
@@ -166,9 +168,11 @@ test("sigma_job wakes the originating task by default and can be made display-on
   const events = new EventEmitter();
   const hook = new Map<string, (...args: any[]) => void>();
   const pushes: unknown[] = [];
-  let execute: (...args: any[]) => Promise<{ isError?: boolean }>;
+  let execute: (...args: any[]) => Promise<{ isError?: boolean; details: { status?: BuildStatus }; content: { text: string }[] }>;
   let last: ReturnType<typeof jobFixture>;
   let idle = true;
+  const launchedDirs: string[] = [];
+  const views = hostState(`job-views:${join(import.meta.dirname, "..", "runtime", "builds")}`, () => new Set<string>());
   const ctx = {
     hasUI: true, sessionManager: { getSessionFile: () => owner.sessionFile, getSessionId: () => owner.sessionId },
     isIdle: () => idle, hasPendingMessages: () => false, ui: { notify: (text: string) => events.emit("notice", text) },
@@ -185,12 +189,15 @@ test("sigma_job wakes the originating task by default and can be made display-on
     launch: async (_root, launchOwner, input) => {
       assert.equal(input.finishedPaneTtlMs, 30_000, "sigma_job uses the shared retention setting");
       assert.equal(input.keepTab, false);
-      last = jobFixture(root, launchOwner);
-      last.job.kind = "job";
+      last = jobFixture(root, launchOwner, { kind: "job", finishedPaneTtlMs: input.finishedPaneTtlMs });
+      launchedDirs.push(last.dir);
       return last;
     },
   }, "job");
-  t.after(() => hook.get("session_shutdown")?.());
+  t.after(() => {
+    hook.get("session_shutdown")?.({ reason: "reload" });
+    for (const dir of launchedDirs) views.delete(dir);
+  });
   hook.get("session_start")!({}, ctx);
 
   const userMessage = () => hook.get("message_start")?.({ message: { role: "user" } }, ctx);
@@ -201,7 +208,11 @@ test("sigma_job wakes the originating task by default and can be made display-on
   const settle = () => hook.get("agent_settled")!({ aborted: false }, ctx);
 
   async function start(continueAfter?: boolean) {
-    assert(!(await execute("fixture", { action: "start", cwd: root, argv: ["true"], timeoutSeconds: 20, continueAfter }, undefined, undefined, ctx)).isError);
+    const receipt = await execute("fixture", { action: "start", cwd: root, argv: ["true"], timeoutSeconds: 20, continueAfter }, undefined, undefined, ctx);
+    assert.equal(receipt.isError, false);
+    assert.equal(receipt.details.status?.id, last.job.id);
+    assert.equal(receipt.details.status?.state, "submitted");
+    return receipt;
   }
 
   async function finish() {
@@ -227,6 +238,25 @@ test("sigma_job wakes the originating task by default and can be made display-on
   await finish();
   settle();
   assert.equal(pushes.length, 1, "continueAfter:false keeps the job display-only");
+
+  const track = t.mock.method(views, "add", () => { throw new Error("fixture cannot track this view"); });
+  startUserRun();
+  idle = false;
+  const receipt = await start();
+  await finish();
+  settle();
+  assert.match(receipt.content[0]?.text ?? "", /runner retention still applies/);
+  assert.equal(launchedDirs.length, 3, "the failed tracking did not launch another job");
+  assert.equal(track.mock.callCount(), 1);
+  assert.equal(pushes.length, 1, "the completed job does not interrupt the original turn");
+  idle = true;
+  settle();
+  settle();
+  assert.equal(pushes.length, 2, "the job with a view-tracking failure still wakes the original task once");
+  const status = receipt.details.status;
+  assert.ok(status);
+  assert.ok(JSON.stringify(pushes.at(-1)).includes(status.id));
+  track.mock.restore();
 
   for (const streamingBehavior of ["steer", "followUp"]) {
     await t.test(`sigma_job started after queued ${streamingBehavior} wakes the agent`, async () => {

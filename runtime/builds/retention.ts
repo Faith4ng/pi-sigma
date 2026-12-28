@@ -5,9 +5,15 @@ import { hasSavedBuildOutcome, jobKind, readBuildJson, readJob, writeBuildJson, 
 import { finishBuildView } from "./terminal.ts";
 
 const RETIRE_REQUEST = "retire-view.json";
-// Like child retention, a reload or session switch must not lose this host's views.
-// Only record current launches; never adopt old jobs by scanning disk or tab labels.
-const launchedViews = hostState(`job-views:${import.meta.dirname}`, () => new Set<string>());
+const JOB_VIEWS_KEY = `job-views:${import.meta.dirname}`;
+
+function launchedJobViews(): Set<string> {
+  // Keep the same registry across reloads, but never infer ownership from an
+  // incompatible value left under the key or from older jobs on disk.
+  return hostState(JOB_VIEWS_KEY, () => new Set<string>(), (value) => value instanceof Set
+    && typeof value.add === "function" && typeof value.clear === "function"
+    && typeof value[Symbol.iterator] === "function");
+}
 
 function retentionMs(job: BuildJob): number | undefined {
   const ms = job.finishedPaneTtlMs;
@@ -16,7 +22,7 @@ function retentionMs(job: BuildJob): number | undefined {
 }
 
 export function rememberJobView(dir: string, job: BuildJob): void {
-  if (retentionMs(job) !== undefined) launchedViews.add(dir);
+  if (retentionMs(job) !== undefined) launchedJobViews().add(dir);
 }
 
 function waitForRetirement(dir: string, delayMs: number): Promise<void> {
@@ -83,8 +89,15 @@ export async function finalizeBuildView(dir: string, job: BuildJob, result: Buil
 
 export async function closeFinishedJobViewsForSessionShutdown(reason: string | undefined, finish = finishBuildView): Promise<void> {
   if (reason !== "quit") return;
-  const views = [...launchedViews];
-  launchedViews.clear();
+  let views: string[];
+  try {
+    const launchedViews = launchedJobViews();
+    views = [...launchedViews].filter((dir) => typeof dir === "string");
+    launchedViews.clear();
+  } catch {
+    // The runner still owns TTL cleanup if early retirement cannot be tracked.
+    return;
+  }
   const signal = AbortSignal.timeout(5_000);
   await Promise.all(views.map(async (dir) => {
     try {

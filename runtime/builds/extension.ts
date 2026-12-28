@@ -208,13 +208,22 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => str
           finishedPaneTtlMs: kind === "job" ? settings.panes.finishedPaneTtlMs : undefined,
           timeoutSeconds: params.timeoutSeconds, kind,
         }, settings.builds.tmuxPath, signal);
-        if (kind === "job") rememberJobView(dir, job);
         const status = readBuildStatus(dir, job);
         // A run is normally started because its result unblocks the current task. Require
         // an explicit false to make it display-only, regardless of job/build.
         observe(dir, job, session, generation, params.continueAfter !== false && !signal?.aborted);
+        let viewWarning = "";
+        if (kind === "job") {
+          try {
+            rememberJobView(dir, job);
+          } catch {
+            // Parent-side tracking is only for early cleanup on quit. The
+            // runner's retention and the already-submitted job are independent.
+            viewWarning = "\nCould not track the tab for cleanup on Pi quit; runner retention still applies.";
+          }
+        }
         return {
-          content: [{ type: "text" as const, text: `${formatBuild(status, jobKind(job))}\n${status.result ? "Result recorded in /tasks." : `Submission is not proof of completion. View or cancel this ${noun} in /tasks.`}` }],
+          content: [{ type: "text" as const, text: `${formatBuild(status, jobKind(job))}\n${status.result ? "Result recorded in /tasks." : `Submission is not proof of completion. View or cancel this ${noun} in /tasks.`}${viewWarning}` }],
           details: { status },
           isError: status.state === "not_started",
         };

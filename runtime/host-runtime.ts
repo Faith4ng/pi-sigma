@@ -1,6 +1,8 @@
-/** Reload keeps the process alive: retain controllers, queues and delivery state. */
-export function hostState<T>(key: string, create: () => T): T {
+/** Reload keeps the process alive. A compatibility check can replace an unusable value without changing its key. */
+export function hostState<T>(key: string, create: () => T, isCompatible?: (value: unknown) => boolean): T {
   const symbol = Symbol.for(`pi-sigma:${key}`);
   const host = globalThis as Record<symbol, unknown>;
-  return (host[symbol] ??= create()) as T;
+  const existing = host[symbol];
+  if (existing != null && (!isCompatible || isCompatible(existing))) return existing as T;
+  return (host[symbol] = create());
 }

@@ -94,6 +94,35 @@ test("only a real Pi quit requests early cleanup, and only for finished eligible
   assert.equal(viewReceipt(completed.dir)?.state, "closed");
 });
 
+test("job view tracking recovers from an incompatible host value and survives another reload", async (t) => {
+  const root = tempDir("psb-");
+  const owned = fixture(root);
+  const untracked = fixture(root);
+  for (const run of [owned, untracked]) writeBuildJson(run.dir, "result.json", result);
+
+  const slot = Symbol.for(`pi-sigma:job-views:${join(import.meta.dirname, "..", "runtime", "builds")}`);
+  const previous = Object.getOwnPropertyDescriptor(globalThis, slot);
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, slot, previous);
+    else Reflect.deleteProperty(globalThis, slot);
+  });
+  Object.defineProperty(globalThis, slot, { configurable: true, writable: true, value: [untracked.dir] });
+
+  const first = await import(`../runtime/builds/retention.ts?generation=${randomUUID()}`);
+  first.rememberJobView(owned.dir, owned.job);
+  const registry = Reflect.get(globalThis, slot);
+  assert.ok(registry instanceof Set);
+  assert.deepEqual([...registry], [owned.dir]);
+  await first.closeFinishedJobViewsForSessionShutdown("reload");
+  assert.equal(quitRequest(owned.dir), undefined);
+
+  const reloaded = await import(`../runtime/builds/retention.ts?generation=${randomUUID()}`);
+  await reloaded.closeFinishedJobViewsForSessionShutdown("quit");
+  assert.equal(Reflect.get(globalThis, slot), registry, "a healthy registry is reused across reloads");
+  assert.ok(quitRequest(owned.dir));
+  assert.equal(quitRequest(untracked.dir), undefined, "an incompatible value is not proof of ownership");
+});
+
 test("quit rechecks an already-expired owned view once, using its original receipt", async () => {
   const { dir, job } = fixture(tempDir("psb-"));
   rememberJobView(dir, job);
