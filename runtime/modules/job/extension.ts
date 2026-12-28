@@ -6,6 +6,7 @@ import { loadSettings } from "../../sigma/settings.ts";
 import type { TaskSource } from "../../sigma/tasks.ts";
 import { closeFinishedJobViewsForSessionShutdown, rememberJobView } from "./retention.ts";
 import { jobKind, listBuilds, ownedJob, readBuildStatus, taskRoot, type BuildJob, type BuildOwner, type BuildStatus, type JobKind } from "./store.ts";
+import { openSubscriptions, sameOwner, saveForReload, type JobSubscriptions, type Subscription } from "./subscriptions.ts";
 import { launchBuild, openBuildView, requestBuildCancel } from "./terminal.ts";
 
 const JobParameters = Type.Object({
@@ -46,10 +47,6 @@ export function buildOwner(ctx: ExtensionContext): BuildOwner | undefined {
   return file && sessionId ? { sessionId, sessionFile: resolve(file) } : undefined;
 }
 
-function sameOwner(a: BuildOwner | undefined, b: BuildOwner): boolean {
-  return a?.sessionId === b.sessionId && a.sessionFile === b.sessionFile;
-}
-
 export function formatBuild(status: BuildStatus, kind: JobKind = "build"): string {
   const result = status.result;
   return [
@@ -63,10 +60,8 @@ export function formatBuild(status: BuildStatus, kind: JobKind = "build"): strin
 }
 
 interface ActiveSession {
-  owner: BuildOwner;
   ctx: ExtensionContext;
-  generation: number;
-  eligible: boolean;
+  subscriptions: JobSubscriptions;
 }
 
 /** Only presentation and delivery run in Pi; quitting never signals a build. */
@@ -77,31 +72,31 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => str
   const toolLabel = kind === "job" ? "Pi Sigma Task" : "Pi Sigma Build";
   let active: ActiveSession | undefined;
   const observers = new Set<() => void>();
-  const pending = new Map<string, { session: ActiveSession; generation: number; status: BuildStatus }>();
 
   function invalidateUserTask(): void {
-    if (active) {
-      active.generation++;
-      active.eligible = false;
-    }
-    pending.clear();
+    if (!active) return;
+    const { subscriptions } = active;
+    subscriptions.generation++;
+    subscriptions.eligible = false;
+    subscriptions.pending.clear();
   }
 
   function clearSession(): void {
     active = undefined;
-    pending.clear();
     for (const dispose of observers) dispose();
   }
 
   function deliverContinuation(): void {
     const session = active;
-    if (!session?.eligible || !pending.size) return;
+    if (!session?.subscriptions.eligible) return;
+    const { pending } = session.subscriptions;
     try {
-      if (!session.ctx.isIdle() || session.ctx.hasPendingMessages()) return;
-      const ready = [...pending.values()].filter((item) => item.session === session && item.generation === session.generation);
+      if (!pending.size || !session.ctx.isIdle() || session.ctx.hasPendingMessages()) return;
+      // Invalidation clears this queue. Consume before handing off to Pi so a
+      // subsequent reload cannot send the same continuation twice.
+      const ready = [...pending.values()];
       pending.clear();
-      if (!ready.length) return;
-      const content = ready.map(({ status }) => formatBuild(status, kind)).join("\n\n")
+      const content = ready.map((status) => formatBuild(status, kind)).join("\n\n")
         + "\nContinue only the next step already authorized in the original user task. Do not start another build unless authorized.";
       void Promise.resolve(pi.sendMessage({ customType: "sigma-build-result", content, display: true }, {
         triggerTurn: true, deliverAs: "followUp",
@@ -111,8 +106,10 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => str
     }
   }
 
-  function observe(dir: string, job: BuildJob, session: ActiveSession | undefined, generation: number, continueAfter: boolean): void {
-    if (!session || active !== session || !sameOwner(session.owner, job.owner)) return;
+  function observe(dir: string, job: BuildJob, session: ActiveSession | undefined, subscription: Subscription): void {
+    if (!session || active !== session || !sameOwner(session.subscriptions.owner, job.owner)) return;
+    const { subscriptions } = session;
+    subscriptions.watching.set(job.id, subscription);
     let watcher: FSWatcher | undefined;
     let timer: NodeJS.Timeout | undefined;
     let disposed = false;
@@ -127,9 +124,9 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => str
       try {
         if (session.ctx.hasUI) session.ctx.ui.notify(formatBuild(status, kind), status.state === "succeeded" ? "info" : "warning");
         // Superseding the user task prevents continuation, not notification.
-        if (generation !== session.generation) return;
-        if (continueAfter && status.result?.logSaved && (status.state === "succeeded" || status.state === "failed")) {
-          pending.set(job.id, { session, generation, status });
+        if (subscription.generation !== subscriptions.generation) return;
+        if (subscription.continueAfter && status.result?.logSaved && (status.state === "succeeded" || status.state === "failed")) {
+          subscriptions.pending.set(job.id, status);
           deliverContinuation();
         }
       } catch {
@@ -140,6 +137,7 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => str
       if (disposed) return;
       const status = readBuildStatus(dir, job);
       if (!status.result && !final) return;
+      subscriptions.watching.delete(job.id);
       dispose();
       report(status.result ? status : { ...status, state: "unknown", note: "No result was recorded by the deadline; do not repeat blindly." });
     };
@@ -157,12 +155,35 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => str
     inspect();
   }
 
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", (event, ctx) => {
     clearSession();
-    const owner = buildOwner(ctx);
-    if (owner) active = { owner, ctx, generation: 0, eligible: false };
+    const subscriptions = openSubscriptions(kind, buildOwner(ctx), event.reason === "reload");
+    if (!subscriptions) return;
+    const session = { ctx, subscriptions };
+    active = session;
+    if (!subscriptions.watching.size && !subscriptions.pending.size) return;
+
+    // Let Pi bind the new session before a result can start a turn. Snapshot
+    // only inherited IDs: newly launched tasks already have their own watcher.
+    const inherited = [...subscriptions.watching];
+    setImmediate(() => {
+      if (active !== session) return;
+      for (const [id, subscription] of inherited) {
+        try {
+          const { dir, job } = ownedJob(taskRuntime.root(), id, subscriptions.owner);
+          if (jobKind(job) === kind) {
+            // observe installs the watcher before inspecting a possible gap result.
+            observe(dir, job, session, subscription);
+            continue;
+          }
+        } catch { /* A missing or mismatched manifest must not block other subscriptions. */ }
+        subscriptions.watching.delete(id);
+      }
+      deliverContinuation();
+    });
   });
   pi.on("session_shutdown", async (event) => {
+    if (event?.reason === "reload" && active) saveForReload(kind, active.subscriptions);
     clearSession();
     if (kind === "job") await closeFinishedJobViewsForSessionShutdown(event?.reason);
   });
@@ -173,7 +194,7 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => str
   pi.on("message_start", (event) => {
     if (event.message.role === "user" && active) {
       invalidateUserTask();
-      active.eligible = true;
+      active.subscriptions.eligible = true;
     }
   });
   pi.on("message_end", (event) => {
@@ -219,7 +240,7 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => str
           throw new Error("Start requires cwd, argv, and timeoutSeconds");
         }
         const session = active;
-        const generation = session?.generation ?? 0;
+        const generation = session?.subscriptions.generation ?? 0;
         const settings = loadSettings().settings;
         const { dir, job } = await taskRuntime.launch(root, owner, {
           cwd: params.cwd, argv: params.argv, label: params.label,
@@ -230,7 +251,7 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => str
         const status = readBuildStatus(dir, job);
         // A run is normally started because its result unblocks the current task. Require
         // an explicit false to make it display-only, regardless of job/build.
-        observe(dir, job, session, generation, params.continueAfter !== false && !signal?.aborted);
+        observe(dir, job, session, { generation, continueAfter: params.continueAfter !== false && !signal?.aborted });
         let viewWarning = "";
         if (kind === "job") {
           try {

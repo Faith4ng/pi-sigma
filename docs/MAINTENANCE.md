@@ -94,11 +94,12 @@
 ### 1.4. 构建任务边界
 
 - 构建台账（`runtime/modules/job/`）独立于 `TaskManager` 的子代理名额、报告、续跑和重试。`/tasks` 合并展示，各自按原 Pi 会话归属；重新打开会话只恢复查看，不重新提交命令。
+- 同进程 `/reload` 用 `subscriptions.ts` 一次性交接订阅数据，不传递旧 Pi API、Context 或监听器。仅同一会话 ID 和会话文件可接管；按原任务 ID 重新监听后立即读取结果，不扫描历史台账。已通知但尚未回唤的结果只恢复待投递队列，已向 Pi 提交的回唤不重放。
 - Herdr 只展示运行。每次构建由专属 tmux server 内的 runner 执行，Pi 退出只撤掉观察者。取消、时限和落盘均由 runner 处理；Herdr 投递应答、tmux 或终端退出、单条输出都不是命令成功的凭据。
 - 只有在日志与结构化结果已保存、原 Herdr server／创建回执／实际 tmux client 均可核对、tab 明确未聚焦时才自动关。构建允许显式保留。不按标签名扫描回收 tab；没有日志或结果证据时保留现场。
 - 构建与长任务共用 `runtime/modules/job/runner.ts`，按清单里的 `kind` 分开：构建状态在 `builds/<id>/`、`build: …` tab、1 秒强停宽限；长任务在 `jobs/<id>/`、`job: …` tab、30 秒强停宽限。旧清单无 `kind` 时按构建处理，不迁移历史目录。
 - 新 job 启动时把 `panes.finishedPaneTtlMs` 快照写入清单；计时器由独立 runner 在结果落盘后负责。只有真实 `quit` 才提前回收当前 Pi 进程启动的已完成视图；正常等待期间只通知 runner，TTL 已尝试但保留的确切视图才由 Pi 按相同判据复查。不清理旧 job，不关闭运行中的视图，不删除日志。
-- 单测用 `test/job/builds.test.ts`，真实交接用 `scripts/probe-builds.ts`（独立 Pi、专属临时台账和 tmux，不调用模型）。不把构建/长任务工具注册到孩子里，也不借它拦截或放宽普通命令授权。
+- 单测用 `test/job/*.test.ts`，真实执行与标签页重连用 `scripts/probe-builds.ts`（独立 Pi、专属临时台账和 tmux，不调用模型）。不把构建/长任务工具注册到孩子里，也不借它拦截或放宽普通命令授权。
 
 <a id="risks"></a>
 
