@@ -16,11 +16,11 @@ const portable = [
   "sigma/settings", "sigma/sigma-role-ui", "sigma/tab-claims", "sigma/tasks", "sigma/transcript-reader",
   "subagent/blocked-lifecycle", "subagent/blocked-policy", "subagent/child-pi-gate", "subagent/child-prompt",
   "subagent/dispatch-gate", "subagent/fixer-exec", "subagent/generation-bridge",
-  "subagent/librarian-exa-search", "subagent/librarian-provider-chain", "subagent/librarian-search-bridge",
+  "subagent/librarian-exa-search", "subagent/librarian-loading", "subagent/librarian-provider-chain", "subagent/librarian-search-bridge",
   "subagent/lifecycle-safety", "subagent/live-alias", "subagent/live-transcript", "subagent/live-waiting",
   "subagent/open-tui", "subagent/pane-launch", "subagent/pane-runner", "subagent/picker", "subagent/report-card",
   "subagent/reload-lifecycle", "subagent/result-delivery", "subagent/revive-model", "subagent/self-report", "subagent/stalled",
-  "subagent/session-index", "subagent/session-pins", "subagent/settling-window", "subagent/storage",
+  "subagent/session-attempts", "subagent/session-index", "subagent/session-pins", "subagent/settling-window", "subagent/startup-ready", "subagent/storage",
   "subagent/task-self-report", "subagent/workspace-cwd",
 ];
 

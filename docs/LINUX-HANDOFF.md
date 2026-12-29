@@ -74,6 +74,7 @@ node scripts/check.ts --linux-handoff
 
 ## 3. Windows 11 侧已验证的范围
 
+- 2026-12-30 的最新跨平台回归覆盖 53 个文件，共 721 项，通过 713 项，失败和取消均为 0。跳过的 8 项依赖 Linux 的 npm 守卫、进程组或 `/proc`。本轮新增启动握手、Librarian 按需加载和会话重试记录检查，复验步骤在第 4 节 B 末尾。以下为早期交接基线。
 - 本机 Node.js 22.24.0，托管 Pi 1.12.0。验证了 Windows PowerShell 和 PowerShell 7.7 对中文、空格、引号及特殊字符的参数处理。使用临时目录测试了目录联接、私有运行环境、文件替换和本机命名管道。
 - `node scripts/check.ts --portable` 的角色生成检查和类型检查通过。46 个测试文件共 662 项，通过 658 项，失败 0 项，跳过 4 项。检查范围包括设置、会话、子任务、命令检查、Herdr 协议、Job 交接和超时通知。
 - 另在带中文、空格和 `#` 的干净副本中，只放入项目依赖，未在仓库内安装或链接 Pi SDK。角色生成检查、类型检查和 49 项定向测试通过。从交接源码包解出的独立副本还通过了 102 项定向测试。
@@ -141,6 +142,29 @@ Linux 上可用隔离的历史会话检查以下行为，无需连接模型。
 1. 从原父会话打开 `/board`，当前分支应默认展开。手动折叠后，缓存刷新应保留选择。
 2. 在同一项目新建会话，保持 `Current folder`。找到旧父会话，核对折叠行的直接子会话数，按 `→` 展开，确认能看到在另一工作目录运行的子会话。按 `Ctrl+S` 切到平铺也应可见。
 3. 与子任务共用外部工作目录、但没有父子关联的独立会话应保持隐藏。只为展示父子关系而出现的外部祖先不能带入无关的同级分支。按 `Tab` 切换到全部会话后再核对。
+
+#### e92ebc5 之后的启动、Librarian 与重试记录回归
+
+本轮调整了子进程扩展和任务监督器。检查 `pi list` 指向的副本中是否存在 `runtime/child/startup-ready.ts`。父进程和子进程应使用同一版代码。已有任务结束后重启 Pi，避免旧监督器实例继续处理删除操作。第 6 节是此前的 Linux 结果，本轮待原生 Linux 复验。
+
+Windows 11 使用托管 Pi 1.12.0 的 SDK 和模拟 Herdr 做了隔离演练。第一次启动超时，第二次先返回空闲状态，到第四次轮询时才绑定 Pi 的 TUI 扩展。两次尝试合计投递一次，历史会话索引分别显示启动失败和重试成功。另从原父会话和新父会话调用已注册的 `/board`，在默认目录和自定义会话目录中分别选择两行，8 种组合均打开预期文件。加载器测试用本地搜索桥接和回环 HTTP 服务验证首次搜索、并发抓取。没有连接真实 Herdr、外部搜索服务或模型。
+
+先按第 2 节执行 `node scripts/check.ts --linux-handoff`。单独排查时可使用下面的定向入口。第二组使用本机回环服务和 OpenSSL，不需要真实搜索密钥。
+
+```bash
+node scripts/check.ts test/subagent/startup-ready.test.ts test/subagent/open-tui.test.ts \
+  test/subagent/librarian-loading.test.ts test/subagent/session-attempts.test.ts \
+  test/subagent/picker.test.ts test/subagent/session-index.test.ts test/subagent/lifecycle-safety.test.ts
+command -v openssl
+PI_SIGMA_LIVE_SEARCH=0 PI_SIGMA_LIVE_EXA_REST=0 node scripts/check.ts \
+  test/subagent/librarian-mcp-sdk.test.ts test/subagent/pinned-web-transport.test.ts \
+  test/subagent/librarian-network-policy.test.ts test/subagent/web-response.test.ts
+```
+
+1. **启动握手**　在模拟 Herdr 中让 `idle` 先出现。没有本轮 `pi-sigma:child-ready` 记录时，不得调用 `promptAsync`。旧启动标识、错误的会话、只读查看和 RPC 会话均不能通过。检查取消后标签页和写入租约已释放。首条提示只发送一次，随后独立核对用户消息。
+2. **按需加载**　注册 Librarian 工具、缺少搜索授权、拒绝非法 URL 时均不加载抓取依赖。有效搜索仅连接本轮授权的 Unix 套接字。首次抓取才加载 `undici`，并发加载共享模块。检查失败后重试、重定向逐跳校验和代理证书验证。
+3. **会话记录**　同一父会话下保留两个同名子会话。失败行应显示 `[1/2 failed · startup timeout]`，旧版未确认送达的记录显示 `[1/2 failed · prompt unconfirmed]`，成功行显示 `[2/2 retry succeeded]`。用新父会话打开同一项目的 `/board`，展开旧分支，分别选择两行并核对文件。只有当前父会话正在执行的尝试可进入实时查看。没有台账的同名空记录不得推断成失败。删除测试只用隔离夹具。
+4. **原生终端**　获准进行真实验收后，在独立工作目录对 Explorer、Librarian、Fixer 分别做冷启动和同会话续跑。默认用 `pane run`，另测 `PI_SIGMA_PANE_LAUNCH=start`。记录启动耗时、就绪回执与首条新增用户消息的顺序、尝试次数，以及有无重复送达。若 Herdr 自身的 `agent start` 在恢复会话时先超时，保留失败分类和版本信息，禁止跳过就绪检查直接投递。
 
 ### C. 额外验收
 

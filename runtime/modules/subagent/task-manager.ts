@@ -1234,8 +1234,13 @@ export class TaskManager {
     const targets = new Set(sessionPaths.map(normalizeSessionPath));
     const tasks = this.list().filter((task) => {
       if (targets.has(normalizeSessionPath(task.parentSessionPath))) return true;
-      if (task.childSessionPath && targets.has(normalizeSessionPath(task.childSessionPath))) return true;
-      return task.attempts.some((attempt) => attempt.sessionPath && targets.has(normalizeSessionPath(attempt.sessionPath)));
+      // Removing a failed sibling must not cancel a retry. childSessionPath
+      // can still point to that sibling while the next pane is starting.
+      const latest = task.attempts.at(-1);
+      if (task.status === "retrying" && latest?.status === "failed") return false;
+      const current = task.pendingRevive?.sessionPath ?? latest?.sessionPath
+        ?? (task.attempts.length <= 1 ? task.childSessionPath : undefined);
+      return current && targets.has(normalizeSessionPath(current));
     });
     await Promise.all(tasks.map((task) => this.cancel(task.taskId, reason)));
     await Promise.all(tasks.map((task) => this.executions.get(task.taskId)));
@@ -1249,7 +1254,9 @@ export class TaskManager {
     const targets = new Set(sessionPaths.map(normalizeSessionPath));
     for (const task of this.list()) {
       const owned = [task.childSessionPath, ...task.attempts.map((attempt) => attempt.sessionPath)].filter(Boolean) as string[];
-      if (owned.some((path) => targets.has(normalizeSessionPath(path))) && this.isSettled(task)) {
+      const targeted = (path: string) => targets.has(normalizeSessionPath(path));
+      // A partially trashed group still needs the ledger for surviving sessions.
+      if (owned.some(targeted) && this.isSettled(task) && !owned.some((path) => !targeted(path) && existsSync(path))) {
         const reportPaths = [task.reportPath, ...task.attempts.map((attempt) => attempt.reportPath)].filter(Boolean) as string[];
         for (const reportPath of reportPaths) {
           try {

@@ -73,7 +73,7 @@ test("real direct fetch connects only to the checked address and preserves the o
   withProxyEnvironment(t, {});
   let host = "", lookups = 0;
   const port = await listen(t, createServer((request, response) => { host = request.headers.host ?? ""; response.end("direct fixture"); }));
-  const fetched = await fetchSafeUrl(`http://origin.invalid:${port}/fixture`, undefined, fetch,
+  const fetched = await fetchSafeUrl(`http://origin.invalid:${port}/fixture`, undefined, undefined,
     async () => (++lookups === 1 ? ["127.0.0.1"] : ["127.0.0.2"]), loopbackPolicy);
   assert.equal(await fetched.response.text(), "direct fixture");
   assert.equal(host, `origin.invalid:${port}`); assert.equal(lookups, 1);

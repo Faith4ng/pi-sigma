@@ -19,6 +19,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { tempDir, test as rawTest } from "../temp-dir.ts";
+import { acknowledgeChild } from "./child-ready-fixture.ts";
 
 // Wrap the harness so every drive() override is undone as soon as the test ends.
 const test = (name: string, fn: Parameters<typeof rawTest>[1]) =>
@@ -133,6 +134,7 @@ function makeFake(
     tab_id: "wT:tFake",
   });
 
+  let childEnv!: Record<string, string>;
   const herdr: any = {
     available: true,
     context: {
@@ -147,13 +149,19 @@ function makeFake(
     listTabs: () => [],
     snapshot: () => ({ tabs: [], panes: [] }),
     processInfoAsync: async () => ({ pid: 4242, name: "pi" }),
-    createChildTabAsync: async ({ label }: any) => ({
-      tab: { tab_id: "wT:tFake", label, workspace_id: "wT" },
-      pane: { pane_id: "wT:pFake", tab_id: "wT:tFake" },
-    }),
+    createChildTabAsync: async ({ label, env }: any) => {
+      childEnv = env;
+      return {
+        tab: { tab_id: "wT:tFake", label, workspace_id: "wT" },
+        pane: { pane_id: "wT:pFake", tab_id: "wT:tFake" },
+      };
+    },
     runInPaneUntil: async () => true,
     runInPane: () => {},
-    runInPaneAsync: async () => { if (options.historicalEntries?.length) append(options.historicalEntries); },
+    runInPaneAsync: async () => {
+      if (options.historicalEntries?.length) append(options.historicalEntries);
+      acknowledgeChild(sessionDir, childEnv);
+    },
     renamePaneAsync: async (_paneId: string, label: string) => {
       notes.push(`rename ${label}`);
     },

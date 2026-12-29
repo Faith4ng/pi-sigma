@@ -20,6 +20,7 @@ import { openLiveViewer } from "./live-viewer.ts";
 import { hoistPinnedRows, loadSessionPins, saveSessionPins, withPin, withoutPin } from "./session-pins.ts";
 import type { TaskManager } from "./task-manager.ts";
 import type { TaskRecord } from "./types.ts";
+import { attemptLabel, indexSessionAttempts, type SessionAttemptIndex } from "./session-attempts.ts";
 import { executableOnPath } from "../../sigma/command.ts";
 import { FileLease } from "../../sigma/file-lease.ts";
 import { Herdr } from "../../sigma/herdr.ts";
@@ -29,6 +30,21 @@ import { releaseTranscriptOwner } from "./pane-runner.ts";
 const execFileAsync = promisify(execFile);
 const TASK_REFRESH_MS = 5_000;
 const SESSION_RESCAN_MS = 30_000;
+
+function sessionTitle(row: SessionRow): string {
+  const label = attemptLabel(row.attempt);
+  return label ? `${label} ${row.title}` : row.title;
+}
+
+function liveTask(row: SessionRow): TaskRecord | undefined {
+  const task = row.managedTask;
+  if (!task || !isActiveTask(task.status)) return;
+  // The manager can move on to a retry while this picker is still open.
+  // Recheck the current attempt, even when displaying an older cached row.
+  const latest = task.attempts?.at(-1);
+  if (latest && (latest.sessionId !== row.id || !isActiveTask(latest.status))) return;
+  return task;
+}
 
 export interface SessionPickerResult {
   kind: "select" | "live" | "cancel";
@@ -340,7 +356,7 @@ export class SigmaSessionPicker implements Component, Focusable {
       current: this.visible.some((item) => item.current),
       pin: this.pinEnabled && rows.some((row) => this.pinned.has(row.id)),
       fold: tree && rows.some((row) => row.children.length > 0),
-      status: rows.some((row) => Boolean(row.managedTask)),
+      status: rows.some((row) => Boolean(row.attempt || row.managedTask)),
     };
     this.selectedIndex = Math.max(0, Math.min(this.selectedIndex, this.visible.length - 1));
   }
@@ -352,8 +368,9 @@ export class SigmaSessionPicker implements Component, Focusable {
     const indent = "  ".repeat(item.depth);
     const foldIcon = row.children.length > 0 ? (this.activeCollapseSet().has(row.resolvedPath) ? "▸" : "▾") : undefined;
     const fold = markerColumn(this.rowColumns.fold, foldIcon);
-    const status = markerColumn(this.rowColumns.status, row.managedTask ? statusIcon(row.managedTask.status) : undefined);
-    const primary = `${current}${pin}${indent}${fold}${status}${collapseWhitespace(row.title)}`;
+    const state = row.attempt?.status ?? row.managedTask?.status;
+    const status = markerColumn(this.rowColumns.status, state ? statusIcon(state) : undefined);
+    const primary = `${current}${pin}${indent}${fold}${status}${collapseWhitespace(sessionTitle(row))}`;
     const secondary = this.showPath ? row.path : `${row.cwd || basename(row.path)} · ${formatDate(row.modified)} · ${row.messageCount} msg`;
     const line = selected ? this.theme.fg("accent", `› ${primary}`) : `  ${primary}`;
     const count = item.foldedChildren;
@@ -381,8 +398,9 @@ export class SigmaSessionPicker implements Component, Focusable {
         if (!await this.options.verifyRow(row) || this.disposed) return;
       } finally { this.busy = false; }
     }
-    if (row.managedTask && isActiveTask(row.managedTask.status)) {
-      this.options.done({ kind: "live", taskId: row.managedTask.taskId });
+    const live = liveTask(row);
+    if (live) {
+      this.options.done({ kind: "live", taskId: live.taskId });
       return;
     }
     this.options.done({ kind: "select", path: row.path });
@@ -491,7 +509,7 @@ export class SigmaSessionPicker implements Component, Focusable {
 export async function openSessionPicker(
   ctx: ExtensionCommandContext,
   taskManager: TaskManager,
-  options: { enablePins?: boolean; openTuiExtension?: string } = {},
+  options: { enablePins?: boolean; openTuiExtension?: string; loadHistory?: () => readonly TaskRecord[] } = {},
 ): Promise<void> {
   // ReadonlySessionManager intentionally omits this convenience method from
   // its public type, although the concrete SessionManager exposes it.
@@ -500,6 +518,20 @@ export async function openSessionPicker(
   };
   const currentSessionDir = sessionManager.getSessionDir();
   const sessionDir = sessionManager.usesDefaultSessionDir?.() === false ? currentSessionDir : undefined;
+  let history: SessionAttemptIndex | undefined;
+  let historyWarning = false;
+  const refreshHistory = () => {
+    if (!options.loadHistory) return;
+    try {
+      history = indexSessionAttempts(options.loadHistory());
+      historyWarning = false;
+    } catch {
+      // Keep the native session tree and the current parent's live actions usable.
+      history = undefined;
+      if (!historyWarning) ctx.ui.notify("Attempt history unavailable. Showing native sessions and current tasks.", "warning");
+      historyWarning = true;
+    }
+  };
   let pins: SessionPickerOptions["pins"];
   if (options.enablePins) {
     const loaded = loadSessionPins();
@@ -524,14 +556,16 @@ export async function openSessionPicker(
     };
   }
   if (!ctx.hasUI || ctx.mode !== "tui") {
-    const forest = await loadSessionForest(taskManager.list(), sessionDir);
+    refreshHistory();
+    const forest = await loadSessionForest(taskManager.list(), sessionDir, undefined, history);
     const rows = pins ? hoistPinnedRows(forest.rows, undefined, pins.ids) : forest.rows;
-    const label = (row: SessionRow): string => pins?.ids.has(row.id) ? `★ ${row.title}` : row.title;
+    const label = (row: SessionRow): string => `${pins?.ids.has(row.id) ? "★ " : ""}${sessionTitle(row)}`;
     const choice = await ctx.ui.select("Pi Sigma Sessions", rows.map(label));
     const row = rows.find((candidate) => label(candidate) === choice);
     if (!row) return;
-    if (row.managedTask && isActiveTask(row.managedTask.status)) {
-      await openLiveViewer(ctx, taskManager, row.managedTask.taskId, options.openTuiExtension);
+    const live = liveTask(row);
+    if (live) {
+      await openLiveViewer(ctx, taskManager, live.taskId, options.openTuiExtension);
     } else {
       await ctx.switchSession(row.path);
     }
@@ -543,10 +577,13 @@ export async function openSessionPicker(
     const picker = new SigmaSessionPicker({
       cwd: ctx.cwd,
       currentSessionPath,
-      loadCached: () => getCachedSessionForest(taskManager.list(), sessionDir),
-      load: (publish) => loadSessionForest(taskManager.list(), sessionDir, publish
-        ? { directory: currentSessionDir, currentSessionPath, publish }
-        : undefined),
+      loadCached: () => getCachedSessionForest(taskManager.list(), sessionDir, history),
+      load: (publish) => {
+        refreshHistory();
+        return loadSessionForest(taskManager.list(), sessionDir, publish
+          ? { directory: currentSessionDir, currentSessionPath, publish }
+          : undefined, history);
+      },
       verifyRow: async (row) => {
         if (await sessionFileMatches(row)) return true;
         invalidateSessionIndex([row.path]);

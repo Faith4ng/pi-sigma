@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { getAgentDir, type SessionInfo } from "@earendil-works/pi-coding-agent";
 import { canonicalExistingAncestor } from "../../sigma/path-policy.ts";
 import type { TaskRecord } from "./types.ts";
+import { attemptLabel, indexSessionAttempts, matchSessionAttempt, type SessionAttempt, type SessionAttemptIndex } from "./session-attempts.ts";
 
 const SESSION_LOAD_CONCURRENCY = 16;
 const PREVIEW_SESSION_LIMIT = 32;
@@ -62,6 +63,7 @@ export interface SessionRow {
   parentPath?: string;
   children: SessionRow[];
   managedTask?: TaskRecord;
+  attempt?: SessionAttempt;
   orphanedParent: boolean;
 }
 
@@ -76,30 +78,43 @@ interface SessionPreview {
   publish: (forest: SessionForest) => void;
 }
 
-type PreviewRequest = SessionPreview & { tasks: readonly TaskRecord[] };
+type PreviewRequest = SessionPreview & { tasks: readonly TaskRecord[]; history?: SessionAttemptIndex };
 
 export async function loadSessionForest(
   tasks: readonly TaskRecord[] = [], sessionDir?: string, preview?: SessionPreview,
+  history?: SessionAttemptIndex,
 ): Promise<SessionForest> {
   let snapshot: SessionSnapshot;
   do {
-    snapshot = await listIndexedSessions(sessionDir, preview && { ...preview, tasks });
+    snapshot = await listIndexedSessions(sessionDir, preview && { ...preview, tasks, history });
     // A rename or trash operation can invalidate the index while we wait.
   } while (snapshot.revision !== indexRevision);
-  return buildSessionForest(snapshot.sessions, tasks);
+  return buildSessionForest(snapshot.sessions, tasks, history);
 }
 
 /** A preview from the last scan; callers must refresh before acting on its rows. */
-export function getCachedSessionForest(tasks: readonly TaskRecord[] = [], sessionDir?: string): SessionForest | undefined {
+export function getCachedSessionForest(
+  tasks: readonly TaskRecord[] = [], sessionDir?: string, history?: SessionAttemptIndex,
+): SessionForest | undefined {
   const snapshot = sessionSnapshots.get(sessionScanScope(sessionDir).key);
-  return snapshot ? buildSessionForest(snapshot.sessions, tasks) : undefined;
+  return snapshot ? buildSessionForest(snapshot.sessions, tasks, history) : undefined;
 }
 
-function buildSessionForest(sessions: readonly IndexedSession[], tasks: readonly TaskRecord[]): SessionForest {
+function buildSessionForest(
+  sessions: readonly IndexedSession[], tasks: readonly TaskRecord[], history?: SessionAttemptIndex,
+): SessionForest {
   // Cache only session metadata, not mutable picker rows or a parent's task state.
   const taskBySession = new Map<string, TaskRecord>();
+  const managedAttempts = indexSessionAttempts(tasks);
+  const sessionPathById = new Map<string, string | undefined>();
+  if (tasks.length || history?.size) {
+    for (const { info } of sessions) {
+      // A copied transcript may have the same header. Only a recorded path
+      // can identify which of those files belongs to the attempt.
+      sessionPathById.set(info.id, sessionPathById.has(info.id) ? undefined : info.path);
+    }
+  }
   if (tasks.length > 0) {
-    const sessionPathById = new Map(sessions.map(({ info }) => [info.id, info.path]));
     const canonicalPaths = new Map(sessions.map(({ info, resolvedPath }) => [info.path, resolvedPath]));
     const taskPath = (path: string): string => canonicalPaths.get(resolve(path)) ?? canonicalSessionPath(path);
     for (const task of tasks) {
@@ -113,7 +128,13 @@ function buildSessionForest(sessions: readonly IndexedSession[], tasks: readonly
   }
 
   const rows: SessionRow[] = sessions.map(({ info, resolvedPath, parentPath }): SessionRow => {
-    const managedTask = taskBySession.get(resolvedPath);
+    const candidate = taskBySession.get(resolvedPath);
+    const attempts = candidate ? managedAttempts : history;
+    const attempt = sessionPathById.get(info.id) || attempts?.get(info.id)?.path
+      ? matchSessionAttempt(attempts, info, candidate) : undefined;
+    // Older records with no attempts can still supply a direct child link.
+    // When an attempt exists, a new file at a recycled path cannot control it.
+    const managedTask = candidate?.attempts.length && !attempt ? undefined : candidate;
     return {
       path: info.path,
       resolvedPath,
@@ -130,6 +151,7 @@ function buildSessionForest(sessions: readonly IndexedSession[], tasks: readonly
       parentPath,
       children: [],
       managedTask,
+      attempt,
       orphanedParent: false,
     };
   });
@@ -228,7 +250,8 @@ export function searchForest(forest: SessionForest, query: string, collapsed: Re
   if (!normalized) return flattenForest(forest, collapsed);
   const terms = normalized.split(/\s+/).filter(Boolean);
   const directMatches = forest.rows.filter((row) => {
-    const haystack = [row.title, row.name, row.firstMessage, row.cwd, row.id, row.managedTask?.status]
+    const haystack = [row.title, row.name, row.firstMessage, row.cwd, row.id,
+      row.attempt?.status ?? row.managedTask?.status, attemptLabel(row.attempt), row.attempt?.failureKind]
       .filter(Boolean)
       .join(" ")
       .toLowerCase();
@@ -277,7 +300,7 @@ async function refreshSessionSnapshot(
   if (preview && !sessionSnapshots.has(key)) {
     const infos = await loadPreviewInfos(root, recursive, preview);
     if (revision === indexRevision && infos.length > 0) {
-      preview.publish(buildSessionForest(indexSessions(infos), preview.tasks));
+      preview.publish(buildSessionForest(indexSessions(infos), preview.tasks, preview.history));
     }
   }
   const infos = await scanSessionRoot(root, recursive);

@@ -1,5 +1,7 @@
 import { asRecord } from "../../sigma/values.ts";
 
+export const LIBRARIAN_SEARCH_GRANT_ENV = "PI_SIGMA_LIBRARIAN_SEARCH_GRANT";
+
 export const SEARCH_LIMITS = {
   queryChars: 2000, objectiveChars: 8000, min: 1, max: 10, default: 5,
 } as const;

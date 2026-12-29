@@ -1,4 +1,4 @@
-import { SEARCH_LIMITS, type LibrarianSearchRequest } from "../librarian-search-request.ts";
+import { LIBRARIAN_SEARCH_GRANT_ENV, SEARCH_LIMITS, type LibrarianSearchRequest } from "../librarian-search-request.ts";
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
@@ -6,10 +6,27 @@ import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { toReadableText } from "./readable-text.ts";
 import { abortable, checkRunning } from "../../../sigma/run-lifecycle.ts";
-import { LIBRARIAN_SEARCH_GRANT_ENV, requestLibrarianSearch } from "../librarian-search-bridge.ts";
 import { boundedResponse, cancelResponse, requestBudget, WebResponseError, type WebResponseLimits } from "./web-response.ts";
-import { createPinnedDispatcher, pinnedFetch as fetch } from "./pinned-web-transport.ts";
 import type { Dispatcher } from "undici";
+
+// Pi can disable its loader's module cache. Share the import between concurrent
+// calls, while each call keeps its own abort signal, grant and dispatcher.
+function lazyModule<T>(load: () => Promise<T>): () => Promise<T> {
+  let pending: Promise<T> | undefined;
+  return () => pending ??= load().catch((error) => {
+    pending = undefined;
+    throw error;
+  });
+}
+
+const loadSearchBridge = lazyModule(() => import("../librarian-search-bridge.ts"));
+const loadTransport = lazyModule(async () => {
+  try {
+    return await import("./pinned-web-transport.ts");
+  } catch {
+    throw new WebFetchPolicyError("web_fetch transport unavailable. Check the pi-sigma installation and its undici dependency.", "network");
+  }
+});
 
 const MAX_RETURN_CHARS = 300_000;
 const MAX_REDIRECTS = 5;
@@ -104,8 +121,11 @@ const webSearch = createWebSearchTool();
 const webFetch = makeFetchTool("web_fetch", "Web Fetch", "Fetch an HTTP(S) page and return readable text for source verification.");
 
 export function createWebSearchTool(options: WebSearchToolOptions = {}) {
-  const requestSearch: WebSearchBridgeRequester = options.requestSearch
-    ?? ((grantPath, request, signal) => requestLibrarianSearch(grantPath, request, signal));
+  const requestSearch: WebSearchBridgeRequester = options.requestSearch ?? (async (grantPath, request, signal) => {
+    const { requestLibrarianSearch } = await abortable(loadSearchBridge(), signal);
+    checkRunning(signal);
+    return requestLibrarianSearch(grantPath, request, signal);
+  });
   return defineTool({
     name: "web_search",
     label: "Web Search",
@@ -277,7 +297,7 @@ function makeFetchTool(name: string, label: string, description: string) {
     },
     async execute(_toolCallId, params, signal) {
       try {
-        const fetched = await fetchSafeUrl(params.url, signal, fetch, resolveHostAddresses, parseEgressTrustPolicy(), {}, "any-public", { truncate: true });
+        const fetched = await fetchSafeUrl(params.url, signal, undefined, resolveHostAddresses, parseEgressTrustPolicy(), {}, "any-public", { truncate: true });
         const response = fetched.response;
         if (!response.ok) { cancelResponse(response); throw new WebRequestError(`web fetch returned HTTP ${response.status}`, "http"); }
         const bytes = new Uint8Array(await response.arrayBuffer());
@@ -347,7 +367,7 @@ async function resolveSafeWebTarget(input: string, resolveHost: WebHostResolver,
 export async function fetchSafeUrl(
   input: string,
   signal?: AbortSignal,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl?: typeof globalThis.fetch,
   resolveHost: WebHostResolver = resolveHostAddresses,
   policy: EgressTrustPolicy = parseEgressTrustPolicy(),
   requestInit: RequestInit = {},
@@ -378,8 +398,10 @@ export async function fetchSafeUrl(
     try {
       const headers = new Headers(requestInit.headers);
       if (!headers.has("user-agent")) headers.set("user-agent", "pi-sigma/0.1 (research role)");
-      dispatcher = createPinnedDispatcher(target.url, target.addresses);
-      const pending = fetchImpl(current, {
+      const transport = await abortable(loadTransport(), budget.signal);
+      checkRunning(budget.signal);
+      dispatcher = transport.createPinnedDispatcher(target.url, target.addresses);
+      const pending = (fetchImpl ?? transport.pinnedFetch)(current, {
         ...requestInit,
         headers,
         signal: budget.signal,

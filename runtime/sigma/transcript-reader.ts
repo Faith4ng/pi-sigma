@@ -5,6 +5,8 @@ import { resolve } from "node:path";
 
 export interface TranscriptEntry {
   type?: string;
+  customType?: string;
+  data?: unknown;
   timestamp?: string;
   id?: string;
   parentId?: string | null;

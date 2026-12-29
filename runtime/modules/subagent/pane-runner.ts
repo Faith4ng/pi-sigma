@@ -25,7 +25,7 @@ import { homedir, tmpdir } from "node:os";
 import { paneLauncher } from "../../sigma/command.ts";
 import { openTuiArgs } from "./open-tui.ts";
 export { shellQuote } from "../../sigma/command.ts";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import {
   type HerdrAvailability,
   type AgentInfo,
@@ -42,13 +42,14 @@ import {
 } from "../../sigma/herdr.ts";
 import { claimTab, classifyClaim, pruneTabClaims, readTabClaim, releaseTabClaim } from "../../sigma/tab-claims.ts";
 import { doneGraceMs as configDoneGraceMs, egressTrust, finishedPaneTtlMs, trustedEgressCidrs } from "../../sigma/config.ts";
-import { LIBRARIAN_SEARCH_GRANT_ENV } from "./librarian-search-bridge.ts";
+import { LIBRARIAN_SEARCH_GRANT_ENV } from "./librarian-search-request.ts";
 import { decodeBlockedSignal, withWaitingMark } from "./blocked-policy.ts";
 // The wire format of the generation token has exactly one home — the child side
 // that writes it. Importing the parser instead of re-deriving it here is what
 // keeps a parent/reload mixed state (new parent, old child) from being guessed
 // at twice. See `runtime/modules/subagent/child/generation-bridge.ts`.
 import { generationTokenToolTicks } from "./child/generation-bridge.ts";
+import { hasChildReadyEntry, type ChildLaunch } from "./child/startup-ready.ts";
 import { extractSelfReport } from "./self-report-transcript.ts";
 import type { ChildSelfReport } from "./self-report.ts";
 import { reportSuppressed } from "../../sigma/timer-guard.ts";
@@ -574,7 +575,8 @@ export function buildPaneChildArgs(
   ];
   if (options.model?.trim()) args.push("--model", options.model.trim());
   for (const extension of childExtensions(options.role, agentDir, sourceDir)) args.push("-e", extension);
-  args.push(...openTuiArgs(options.openTuiExtension));
+  // Register after the editor so session_start also covers custom TUI setup.
+  args.push(...openTuiArgs(options.openTuiExtension), "-e", join(sourceDir, "child", "startup-ready.ts"));
   return args;
 }
 
@@ -607,10 +609,6 @@ export function paneLaunchMode(env: NodeJS.ProcessEnv = process.env): "run" | "s
   return raw === "start" || raw === "agent" ? "start" : "run";
 }
 
-/**
- * Wait until herdr recognises an agent in the pane (its own detection, not our
- * gate). Returns the agent record, or null on timeout.
- */
 /**
  * How many consecutive `idle` observations count as "at a prompt".
  *
@@ -646,62 +644,80 @@ export function readinessSnapshot(agent: Awaited<ReturnType<Herdr["getAsync"]>> 
 }
 
 export interface PaneReadiness {
-  agent: Awaited<ReturnType<Herdr["getAsync"]>> | null;
-  /** herdr saw pi *and* it held `idle` for `IDLE_STABLE_SAMPLES` polls in a row. */
+  agent: AgentInfo | null;
   ready: boolean;
-  /** Observed status sequence, for error messages: contract drift shows up here first. */
   observed: string[];
 }
 
-/**
- * Wait until herdr recognises pi in the pane *and* the agent is stably at rest.
- *
- * ⚠ "herdr sees an agent" is NOT "pi accepts input". We launch with
- * `--session <path>`, so pi first restores its transcript, and a prompt typed in
- * that window disappears without any error (D17, measured: the child transcript
- * ended up with zero user messages). `agent start` absorbed that behind its
- * readiness gate; bypassing the gate means owning the wait — and owning it
- * visibly, because `idle` is a herdr behaviour we inferred rather than a
- * documented promise (DESIGN-v2 §15 risk 1). When it drifts, the snapshot below
- * is the evidence on the *first* failure instead of an after-the-fact hunt.
- */
+interface ExpectedStartup extends ChildLaunch {
+  tabId: string;
+  sessionPath: string;
+  reader: ChildTranscriptReader;
+}
+
+function matchesLaunch(agent: AgentInfo, paneId: string, expected?: ExpectedStartup): boolean {
+  if (agent.interactive_ready === false || (agent.pane_id && agent.pane_id !== paneId)) return false;
+  // Standalone diagnostic probes can run without the Sigma child extensions.
+  if (!expected) return agent.interactive_ready === true || Boolean(agent.agent_session?.value);
+  if (agent.tab_id && agent.tab_id !== expected.tabId) return false;
+  const ref = agent.agent_session;
+  if (ref?.kind === "id") return ref.value === expected.sessionId;
+  if (ref?.kind === "path") return relative(ref.value, expected.sessionPath) === "";
+  // Herdr's optional Pi state reporter may be absent. The native receipt is
+  // always required for managed children, whether or not Herdr knows the path.
+  return true;
+}
+
+async function receivedStartup(expected: ExpectedStartup): Promise<boolean> {
+  const { path, entries } = await expected.reader.read(expected.sessionPath);
+  return !!path && relative(path, expected.sessionPath) === "" && hasChildReadyEntry(entries, expected);
+}
+
+/** Herdr may report idle before Pi has loaded its extensions or accepted input.
+ * Each managed launch must independently acknowledge its own transcript. */
 export async function waitForPaneAgent(
   herdr: Herdr,
   paneId: string,
   timeoutMs: number,
   signal?: AbortSignal,
+  expected?: ExpectedStartup,
 ): Promise<PaneReadiness> {
-  const deadline = Date.now() + Math.max(1, timeoutMs);
-  // ⚠ Two lists on purpose. `samples` holds EVERY poll and is what the
-  // stability rule reads; `observed` is deduplicated and is only for humans.
-  // Feeding the deduplicated list to stableIdleRun made the rule literally
-  // unsatisfiable — a stably idle child produces exactly one entry, so "two
-  // consecutive idle" never matched and every child burned the full readiness
-  // timeout first (measured: the probe hung 60s at startup while the unit tests
-  // for that very helper stayed green).
+  const budget = Math.max(1, Math.ceil(timeoutMs));
+  const deadline = performance.now() + budget;
+  const timeout = AbortSignal.timeout(budget);
+  const pending = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  // Keep the consecutive samples separate from the human-readable transitions.
   const samples: Array<string | undefined> = [];
   const observed: string[] = [];
-  let detected: Awaited<ReturnType<Herdr["getAsync"]>> | null = null;
-  for (;;) {
+  let detected: AgentInfo | null = null;
+  while (performance.now() < deadline && !timeout.aborted) {
     checkRunning(signal);
-    let agent: Awaited<ReturnType<Herdr["getAsync"]>> | null = null;
+    let agent: AgentInfo | null = null;
     try {
-      agent = await abortable(herdr.getAsync(paneId, signal), signal);
+      agent = await abortable(herdr.getAsync(paneId, pending), pending);
     } catch {
-      /* detection races our poll; keep polling */
+      checkRunning(signal);
+      if (timeout.aborted) break;
     }
-    if (agent) {
-      detected = agent;
-      const name = agent.agent_status ?? "unknown";
-      samples.push(name);
-      if (observed[observed.length - 1] !== name) observed.push(name);
-      if (stableIdleRun(samples)) return { agent, ready: true, observed };
+    if (agent) detected = agent;
+    const status = agent?.agent_status ?? "unknown";
+    if (observed.at(-1) !== status) observed.push(status);
+    samples.push(agent && matchesLaunch(agent, paneId, expected) ? status : undefined);
+    if (agent && stableIdleRun(samples)) {
+      try {
+        if ((!expected || await abortable(receivedStartup(expected), pending)) && performance.now() < deadline) {
+          return { agent, ready: true, observed };
+        }
+      } catch (error) {
+        checkRunning(signal);
+        if (!timeout.aborted) throw error;
+      }
     }
-    if (Date.now() >= deadline) break;
-    await delay(300, undefined, { signal });
+    const remaining = deadline - performance.now();
+    if (remaining <= 0 || timeout.aborted) break;
+    await delay(Math.min(300, remaining), undefined, { signal });
   }
-  // A slow but detected child may still accept a prompt. The delivery
-  // step confirms the single send against the transcript.
+  checkRunning(signal);
   return { agent: detected, ready: false, observed };
 }
 
@@ -719,7 +735,7 @@ export function childToolBoundary(options: ChildRunOptions): readonly string[] {
   return options.profile?.tools ?? ROLE_TOOLS[options.role];
 }
 
-export function childEnv(options: ChildRunOptions): Record<string, string> {
+export function childEnv(options: ChildRunOptions, launch?: ChildLaunch): Record<string, string> {
   // The Herdr server may predate the caller's temporary environment. The
   // child must validate scratch against the parent's system temp root, never
   // against a directory inferred from the requested scratch path itself.
@@ -732,6 +748,11 @@ export function childEnv(options: ChildRunOptions): Record<string, string> {
     // `--tools` list this run is launched with (`childToolBoundary`).
     PI_SIGMA_ALLOWED_TOOLS: jsonEnv(childToolBoundary(options)),
     PI_SIGMA_TASK_ID: options.taskId,
+    ...(launch ? {
+      PI_SIGMA_LAUNCH_ID: launch.launchId,
+      PI_SIGMA_SESSION_ID: launch.sessionId,
+      PI_SIGMA_ATTEMPT_ID: launch.attemptId,
+    } : {}),
     PI_SIGMA_WORKSPACE_ROOT: options.workspaceRoot ?? "",
     PI_SIGMA_SCRATCH_ROOT: options.scratchRoot ?? "",
     PI_SIGMA_ALLOWED_READ_ROOTS: jsonEnv(options.allowedReadRoots),
@@ -1374,13 +1395,10 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
   let agentTarget = agentName;
 
   const stderrParts: string[] = [...preflight];
-  // The readiness verdict has to reach `progress()` too, not just `note()`:
-  // a child's stderr is only persisted into the task record on failure
-  // (task-manager.ts `attempt.error`), so a *successful* run would otherwise
-  // throw its diagnostics away — and the whole point of the snapshot is to be
-  // the early warning while everything still works.
-  let readinessOk = false;
-  let readinessDetail = "";
+  // A fresh nonce prevents any past startup entry on a resume from qualifying.
+  const launch: ChildLaunch = {
+    launchId: randomUUID(), taskId, sessionId: options.sessionId, attemptId: options.attemptId ?? randomUUID(),
+  };
   let tabId: string | null = null;
   let paneId: string | null = null;
   let socket: HerdrSocket | null = null;
@@ -1468,6 +1486,11 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
     );
   }
   if (!sessionLaunchPath) throw new Error("Cannot acquire transcript writer ownership without a deterministic session path");
+  sessionPath = sessionLaunchPath;
+  const transcriptReader = new ChildTranscriptReader(options.sessionDir, options.sessionId, sessionLaunchPath);
+  if (!existsSync(join(sourceDir, "child", "startup-ready.ts"))) {
+    return finish({ sessionPath, failureKind: "spawn_error", error: "Missing Pi Sigma child startup extension. Update the Pi Sigma package and reload Pi." });
+  }
   writerLease = FileLease.acquire("transcript writer", sessionLaunchPath);
   checkRunning(options.signal);
 
@@ -1487,7 +1510,7 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
     const created = await herdr.createChildTabAsync({
       label,
       cwd: options.workspaceRoot || options.cwd,
-      env: childEnv(childOptions),
+      env: childEnv(childOptions, launch),
     });
     tabId = created.tab.tab_id;
     paneId = created.pane.pane_id;
@@ -1503,16 +1526,18 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
   // ── start the child ──────────────────────────────────────────────────────
   const readyMs = Math.min(READY_TIMEOUT_MS, options.timeoutSeconds * 1000);
   const childArgs = buildPaneChildArgs(childOptions, agentDir, sourceDir, note);
-  let agent;
+  const expected: ExpectedStartup = { ...launch, sessionPath, tabId, reader: transcriptReader };
+  const launchMode = paneLaunchMode();
+  let agent: AgentInfo;
   try {
-    if (paneLaunchMode() === "start") {
+    const deadline = performance.now() + readyMs;
+    if (launchMode === "start") {
       const started = await abortable(herdr.startAgentAsync({
         name: agentName,
         paneId: paneId!,
         timeoutMs: readyMs,
         args: childArgs,
       }), options.signal);
-      agent = started.agent;
       note(`argv: ${started.argv.join(" ")}`);
     } else {
       // (a) the new tab's shell is not at its prompt yet, so a command typed
@@ -1521,46 +1546,30 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
       const shellReady = await abortable(waitForShellReady(herdr, paneId!, { attempts: 6, timeoutMs: 2_500, signal: options.signal }), options.signal);
       if (!shellReady) throw new Error(`the child shell never reached its prompt in ${paneId} (expected ${process.platform === "win32" ? "PowerShell" : "a POSIX shell"})`);
       checkRunning(options.signal);
-      // (b) launch pi ourselves: there is no readiness gate to time out on.
+      // (b) launch Pi in the shell. Both launch modes share the same gate below.
       const command = paneRunCommand(childArgs);
       await abortable(herdr.runInPaneAsync(paneId!, command, options.signal), options.signal);
       note(`pane run: ${command}`);
-      // (c) wait for herdr's own detection, which is what makes the pane a
-      // promptable/readable target and what lights the lamp.
-      const readiness = await abortable(waitForPaneAgent(herdr, paneId!, readyMs, options.signal), options.signal);
-      if (!readiness.agent) {
-        throw new Error(
-          `startup timeout: herdr did not detect pi in ${paneId} within ${readyMs}ms`
-          + ` (observed: ${readiness.observed.join(" -> ") || "nothing at all"})`,
-        );
-      }
-      // Recorded either way: a growing stream of `not at a stable prompt` notes
-      // is the early warning that herdr's `idle` semantics moved under us.
-      readinessOk = readiness.ready;
-      readinessDetail = readinessSnapshot(readiness.agent);
-      const observedText = readiness.observed.join(" -> ") || "nothing";
-      note(
-        readiness.ready
-          ? `child at a stable prompt: ${readinessDetail}`
-          : `child not at a stable prompt yet (${readinessDetail}; observed ${observedText}); delivery will confirm against the transcript`,
-      );
-      if (!readiness.ready) {
-        preflight.push(`\u26a0 herdr never reported a stable idle before the readiness budget ran out (${readinessDetail}; observed ${observedText})`);
-      }
-      agent = readiness.agent;
       agentTarget = paneId!;
     }
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) throw new Error("startup timeout before Pi could confirm readiness");
+    const readiness = await waitForPaneAgent(herdr, paneId!, remaining, options.signal, expected);
+    if (!readiness.ready || !readiness.agent) {
+      throw new Error(
+        `startup timeout: no matching Pi session_start and stable idle within ${readyMs}ms in ${paneId}`
+        + ` (${readinessSnapshot(readiness.agent)}; observed ${readiness.observed.join(" -> ")}). No task prompt sent.`,
+      );
+    }
+    agent = readiness.agent;
+    note(`child at a stable prompt: ${readinessSnapshot(agent)}`);
   } catch (error: any) {
     checkRunning(options.signal);
     const message = `agent start failed: ${error?.message ?? error}`;
     note(message);
-    try {
-      await herdr.closeTabAsync(tabId!);
-      tabId = null;
-    } catch {
-      /* best effort */
-    }
+    // The outer finally owns both closing the tab and releasing its claim.
     return finish({
+      sessionPath,
       failureKind: /timeout|not_ready/i.test(message) ? "startup_timeout" : "spawn_error",
       error: message,
       infraFailure: true,
@@ -1568,10 +1577,6 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
     });
   }
 
-  // Deterministic when we pre-created it; otherwise fall back to what herdr or a
-  // directory scan can tell us.
-  sessionPath =
-    sessionLaunchPath ?? agent.agent_session?.value ?? findSessionFile(options.sessionDir, options.sessionId);
   let pid: number | undefined;
   try {
     pid = (await herdr.processInfoAsync(paneId!)).pid;
@@ -1580,15 +1585,8 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
   }
   options.onStarted?.(pid, sessionPath);
 
-  progress("child ready in pane", `${paneLaunchMode() === "run" ? `pane ${paneId}` : agentName} · ${tabId}`, true);
-  // Not transient: this is the line that says whether herdr's inferred `idle`
-  // contract still holds, and it has to survive into the task record to be
-  // worth anything (`/tasks`, the Job Board and the push summary all read phases).
-  progress(
-    readinessOk ? "child at a stable prompt" : "child prompt not stable yet",
-    readinessDetail,
-    false,
-  );
+  progress("child ready in pane", `pane ${paneId} · ${tabId}`, true);
+  progress("child at a stable prompt", `Pi session_start confirmed · ${readinessSnapshot(agent)}`, false);
 
   // ── subscribe BEFORE delivery, so a fast child cannot slip past us ───────
   socket = __testOnly.socketFactory
@@ -1610,7 +1608,7 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
     wakeListeners = [];
     for (const listener of listeners) listener();
   };
-  let lastSeenStatus = agent.agent_status;
+  let lastSeenStatus: string = agent.agent_status;
   let socketRecoveryGeneration = 0;
   let primedSocketGeneration = 0;
   let blockedDetail: string | null = null;
@@ -1730,7 +1728,6 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
     : brief;
   // Resolve the child's identity once, then consume appended bytes asynchronously.
   // Looking up one header must never decode every conversation in this directory.
-  const transcriptReader = new ChildTranscriptReader(options.sessionDir, options.sessionId, sessionPath);
   const transcriptEntries = async (): Promise<TranscriptEntry[]> => {
     const snapshot = await transcriptReader.read(sessionPath);
     sessionPath = snapshot.path ?? sessionPath;
@@ -1738,6 +1735,10 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
   };
   const transcriptUsers = async (): Promise<string[]> => userMessages(await transcriptEntries());
   const entriesBeforeDelivery = await transcriptEntries();
+  if (!sessionPath || relative(sessionPath, expected.sessionPath) !== "" || !hasChildReadyEntry(entriesBeforeDelivery, launch)) {
+    return finish({ sessionPath: expected.sessionPath, failureKind: "spawn_error",
+      error: "Pi session changed after startup. No task prompt sent." });
+  }
   const userCountBeforeDelivery = userMessages(entriesBeforeDelivery).length;
   const promptLanded = async () => (await transcriptUsers()).length > userCountBeforeDelivery;
   // A *resumed* session restores its transcript before the TUI can accept input,

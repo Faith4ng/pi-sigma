@@ -671,7 +671,10 @@ export function registerSubagent(pi: ExtensionAPI, dispatchReview: ReviewerDispa
       ctx.ui.notify("Pi Sigma sessions require a persisted parent session", "warning");
       return;
     }
-    await openSessionPicker(ctx, runtime.manager, { ...options, openTuiExtension: parentOpenTui(activePi) });
+    await openSessionPicker(ctx, runtime.manager, {
+      ...options, openTuiExtension: parentOpenTui(activePi),
+      loadHistory: options.enablePins ? () => runtime.store.list() : undefined,
+    });
   };
 
   const compatibilityInstalled = installSessionCompatibility(openPicker);

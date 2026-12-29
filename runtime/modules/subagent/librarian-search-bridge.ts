@@ -10,7 +10,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { abortable, checkRunning } from "../../sigma/run-lifecycle.ts";
 import { isWithin, safeTempRoot } from "../../sigma/path-policy.ts";
 
-export const LIBRARIAN_SEARCH_GRANT_ENV = "PI_SIGMA_LIBRARIAN_SEARCH_GRANT";
+export { LIBRARIAN_SEARCH_GRANT_ENV } from "./librarian-search-request.ts";
 const REQUEST_TIMEOUT_MS = 35_000;
 const MAX_UNIX_PATH_BYTES = 103;
 const MAX_GRANT_BYTES = 512;

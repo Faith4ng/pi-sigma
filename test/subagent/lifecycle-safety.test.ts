@@ -8,6 +8,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, rmdirSync, rmSync,
 import { dirname, join } from "node:path";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { tempDir, test } from "../temp-dir.ts";
+import { acknowledgeChild } from "./child-ready-fixture.ts";
 import { FileLease, ownerAlive, processStartTime } from "../../runtime/sigma/file-lease.ts";
 import { maxActiveChildren } from "../../runtime/sigma/config.ts";
 import { StateStore, sigmaStateDir } from "../../runtime/modules/subagent/storage.ts";
@@ -360,6 +361,41 @@ test("session deletion cancellation drains actual teardown and resume cannot ove
   assert.equal(drained, true);
 });
 
+test("deleting a failed attempt preserves an active retry and its surviving report", async (t) => {
+  const entered = deferred<ChildRunOptions>(), finish = deferred<void>();
+  const { manager, root, store } = managerFixture(t, async (options) => {
+    entered.resolve(options);
+    await finish.promise;
+    return { ...result(options), sessionPath: join(options.cwd, "retry.jsonl") };
+  });
+  const { task } = manager.spawn({ role: "explorer", task: "retry", workspaceRoot: root });
+  const options = await entered.promise;
+  const previous = join(root, "failed.jsonl");
+  const retry = join(options.cwd, "retry.jsonl");
+  writeFileSync(retry, "fixture");
+  task.attempts.unshift({ attemptId: "old", sessionId: "old", sessionPath: previous, status: "failed" });
+  task.attemptNumber++;
+  task.childSessionPath = previous; // stale until onStarted publishes the new path
+  try {
+    const cancellation = manager.cancelForSessions([previous], "delete");
+    assert.equal(options.signal.aborted, false);
+    await cancellation;
+    options.onStarted?.(undefined, retry);
+    await manager.cancelForSessions([previous], "delete");
+    assert.equal(options.signal.aborted, false);
+  } finally { finish.resolve(); }
+  await nextTurn();
+  assert.equal(task.status, "completed");
+  assert.ok(task.reportPath && existsSync(task.reportPath));
+  await manager.removeFinishedForSessions([previous]);
+  assert.equal(manager.get(task.taskId), task);
+  assert.equal(store.list()[0]?.status, "completed");
+  assert.ok(existsSync(task.reportPath));
+  await manager.removeFinishedForSessions([previous, retry]);
+  assert.equal(manager.get(task.taskId), undefined);
+  assert.equal(store.list().length, 0);
+});
+
 test("one parent supervisor lease rejects duplicate managers and can be explicitly handed over", (t) => {
   const h = managerFixture(t, async (options) => result(options));
   const options = { store: h.store, parentCwd: h.root, parentSessionPath: join(h.root, "parent.jsonl"), sessionDir: h.root };
@@ -424,16 +460,19 @@ for (const stage of ["tab creation", "startup", "delivery", "wall budget"] as co
     const previousTmp = process.env.PI_SIGMA_TMP_ROOT;
     process.env.PI_SIGMA_TMP_ROOT = root;
     let launched = 0, closed = 0, prompts = 0;
+    let launchEnv!: Record<string, string>;
     const herdr: any = { available: true, context: { socketPath: join(root, "fake.sock") },
       snapshotAsync: () => ({ panes: [] }), listTabsAsync: () => [], listAgentsAsync: () => [],
       owned: { claimTab() {}, releaseTab() {} },
-      createChildTabAsync: async () => {
+      createChildTabAsync: async ({ env }: { env: Record<string, string> }) => {
+        launchEnv = env;
         if (stage === "tab creation") { entered.resolve(); await hold.promise; }
         return { tab: { tab_id: "wTest:tCancel" }, pane: { pane_id: "wTest:pCancel" } };
       },
       closeTabAsync: () => { closed++; }, renamePaneAsync() {}, processInfoAsync: () => ({}),
       runInPaneUntil: async () => { if (stage !== "delivery") { entered.resolve(); return hold.promise; } return true; },
-      runInPaneAsync: async () => { launched++; }, getAsync: async () => ({ name: "fake", agent_status: "idle" }),
+      runInPaneAsync: async () => { launched++; acknowledgeChild(root, launchEnv); },
+      getAsync: async () => ({ name: "fake", agent_status: "idle" }),
       promptAsync: async () => { prompts++; entered.resolve(); await hold.promise; },
     };
     __testOnly.herdrFactory = () => herdr;

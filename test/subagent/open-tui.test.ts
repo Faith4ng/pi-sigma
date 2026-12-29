@@ -46,7 +46,9 @@ test("Pi package metadata selects only the active user UI for fresh, resumed and
       const base = { ...child(cwd, role), resumeSessionPath };
       const opts = { ...base, openTuiExtension };
       const args = buildPaneChildArgs(opts, agentDir, runtime);
-      assert.deepEqual(args, [...buildPaneChildArgs(base, agentDir, runtime), "-e", path]);
+      const plain = buildPaneChildArgs(base, agentDir, runtime);
+      assert.deepEqual(plain.slice(-2), ["-e", join(runtime, "child", "startup-ready.ts")]);
+      assert.deepEqual(args, [...plain.slice(0, -2), "-e", path, ...plain.slice(-2)]);
       assert.equal(args.filter(arg => arg === path).length, 1);
       assert.equal(args[0], "--no-extensions");
       assert.equal(args[args.indexOf("--tools") + 1], ROLE_TOOLS[role].join(","));

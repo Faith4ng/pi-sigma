@@ -34,6 +34,8 @@
 
 ### 1.2. 几条硬不变式（破了会静默丢报告 / 误杀别人的 tab）
 
+- **子任务首条投递**　`pane run` 和 `agent start` 共用 `waitForPaneAgent`。把 `runtime/child/startup-ready.ts` 放在子进程扩展列表最后，由 TUI 的 `session_start` 追加 `pi-sigma:child-ready`。父进程同时核对目标文件、会话、任务、尝试和每次启动重新生成的 `launchId`，并要求连续两次匹配的空闲状态。续跑保留旧回执，只读回看不写回执。启动超时不得继续投递，发送后独立检查新增用户消息，同一次尝试不补发。
+- **会话列表**　按原生会话文件展示尝试，并用当前目录的任务台账核对身份。跨父会话仅展示已结束的尝试，不把其他父会话的任务交给当前监督器。旧失败行应打开原文件，不能跳转到活跃重试，删除旧行也不能取消重试或移除仍有对应文件的报告。
 - **等待态绝不能终局化一个活孩子**：一般 `done` 有宽限（`PI_SIGMA_DONE_GRACE_MS`，默认 30s），`idle` 无宽限；
   但 transcript 一旦出现结构化中断证据（assistant `stopReason:"aborted"`，或 tool 的 `toolResult.details.status:"aborted"`
   + `aborted:true`），run 级中断证据会同时挂起 live pane 的 `idle|done`，直到打断之后出现真报告；墙钟仍兜底。
