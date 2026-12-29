@@ -36,6 +36,7 @@ function pickerFor(
   cwd = "/projects/current",
   currentSessionPath?: string,
   pins?: { ids: ReadonlySet<string>; toggle: (row: SessionRow, next: boolean) => Promise<void> },
+  options?: { loadCached?: () => SessionForest; done?: (result: SessionPickerResult) => void },
 ): SigmaSessionPicker {
   return new SigmaSessionPicker({
     cwd,
@@ -45,10 +46,12 @@ function pickerFor(
     deleteGroup: async () => [],
     done: () => {},
     pins,
+    ...options,
   }, {
     fg: (_color: string, text: string) => text,
   }, {
-    matches: (data: string, action: string) => data === "\x1b[B" && action === "tui.select.down",
+    matches: (data: string, action: string) => (data === "\x1b[B" && action === "tui.select.down")
+      || (data === "\r" && action === "tui.select.confirm"),
   } as never, {
     requestRender: () => {},
   });
@@ -215,6 +218,114 @@ test("session picker defaults to collapsed parent rows and can unfold them", asy
   } finally {
     picker.dispose();
   }
+});
+
+test("board keeps cross-workspace descendants after switching to a new session with an empty task ledger", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-sigma-board-"));
+  const cwd = join(dir, "project");
+  const other = join(dir, "worktree");
+  const parent = join(dir, "parent.jsonl");
+  const child = join(dir, "child.jsonl");
+  t.after(async () => {
+    invalidateSessionIndex([parent]);
+    await rm(dir, { recursive: true, force: true });
+  });
+  for (const [id, name, workspace, parentSession] of [
+    ["parent", "Earlier session", cwd],
+    ["child", "fixer: patch", other, parent],
+    ["nested", "explorer: inspect", join(dir, "nested"), child],
+    ["unrelated", "Unrelated session", other],
+  ] as const) {
+    const header = { type: "session", version: 3, id, cwd: workspace, parentSession, timestamp: "2026-01-01T00:00:00.000Z" };
+    await writeFile(join(dir, id + ".jsonl"), [header, { type: "session_info", name }].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  }
+  const forest = await loadSessionForest([], dir);
+  const picker = pickerFor(forest, cwd, join(dir, "new.jsonl"), { ids: new Set(), toggle: async () => {} });
+  t.after(() => picker.dispose());
+  const initial = await loadedRender(picker);
+  assert.match(initial, /▸ Earlier session · 1 child ·/);
+  assert.doesNotMatch(initial, /fixer: patch|explorer: inspect|Unrelated session/);
+
+  picker.handleInput("\x1b[C");
+  const expanded = picker.render(160).join("\n");
+  assert.match(expanded, /▸ fixer: patch/);
+  assert.doesNotMatch(expanded, /explorer: inspect|Unrelated session/);
+  picker.handleInput("\x1b[B");
+  picker.handleInput(" ");
+  assert.match(picker.render(160).join("\n"), /explorer: inspect/);
+  assert.ok(forest.rows.every((item) => !item.managedTask));
+
+  picker.handleInput("\x13"); // Ctrl+S
+  const recent = picker.render(160).join("\n");
+  assert.match(recent, /fixer: patch/);
+  assert.match(recent, /explorer: inspect/);
+  assert.doesNotMatch(recent, /Unrelated session/);
+  picker.handleInput("\t");
+  assert.match(picker.render(160).join("\n"), /Unrelated session/);
+});
+
+test("board opens the current thread, preserves manual folds on refresh and enters live tasks", async (t) => {
+  const parent = row("/sessions/active.jsonl", "/projects/current", "My session");
+  const child = row("/sessions/fixer.jsonl", "/projects/worktree", "fixer: running");
+  child.managedTask = { taskId: "job", status: "running" } as NonNullable<SessionRow["managedTask"]>;
+  childOf(parent, child);
+  const forest = forestOf([parent, child]);
+  const results: SessionPickerResult[] = [];
+  const picker = pickerFor(forest, parent.cwd, parent.path, { ids: new Set(), toggle: async () => {} }, {
+    loadCached: () => forest,
+    done: (result) => results.push(result),
+  });
+  t.after(() => picker.dispose());
+  assert.match(picker.render(160).join("\n"), /● fixer: running/);
+  picker.handleInput("\x1b[D");
+  assert.doesNotMatch(await loadedRender(picker), /fixer: running/);
+  picker.handleInput("\x1b[C");
+  picker.handleInput("\x1b[B");
+  picker.handleInput("\r");
+  assert.deepEqual(results, [{ kind: "live", taskId: "job" }]);
+});
+
+test("a cached fold cannot hide the current branch when the full scan finds it", async (t) => {
+  const root = row("/sessions/root.jsonl", "/projects/other", "Root");
+  const sibling = row("/sessions/unrelated.jsonl", "/projects/other", "Unrelated");
+  childOf(root, sibling);
+  const cached = forestOf([root, sibling]);
+  const freshRoot = row(root.path, root.cwd, root.title);
+  const current = row("/sessions/current.jsonl", "/projects/current", "Current");
+  const child = row("/sessions/child.jsonl", "/projects/worktree", "fixer: work");
+  childOf(freshRoot, sibling);
+  childOf(freshRoot, current);
+  childOf(current, child);
+  const fresh = forestOf([freshRoot, sibling, current, child]);
+  const picker = pickerFor(fresh, current.cwd, current.path, undefined, { loadCached: () => cached });
+  t.after(() => picker.dispose());
+  assert.match(picker.render(160).join("\n"), /Cached preview/);
+  const refreshed = await loadedRender(picker);
+  assert.match(refreshed, /▾ Root/);
+  assert.match(refreshed, /▾ Current/);
+  assert.match(refreshed, /fixer: work/);
+  assert.doesNotMatch(refreshed, /Unrelated/);
+});
+
+test("search includes a matched parent's full thread even when its matching child is newer", async (t) => {
+  const root = row("/sessions/root.jsonl", "/projects/current", "Query root");
+  const child = row("/sessions/child.jsonl", "/projects/other", "Query child");
+  const sibling = row("/sessions/sibling.jsonl", "/projects/other", "Another child");
+  childOf(root, child);
+  childOf(root, sibling);
+  const picker = pickerFor(forestOf([child, sibling, root]));
+  t.after(() => picker.dispose());
+  const initial = await loadedRender(picker);
+  assert.match(initial, /Query root · 2 children ·/);
+  assert.doesNotMatch(initial, /Another child/);
+  picker.handleInput("q");
+  assert.match(picker.render(160).join("\n"), /Another child/);
+  picker.handleInput("\x1b[D");
+  assert.doesNotMatch(picker.render(160).join("\n"), /Query child|Another child/);
+  picker.handleInput("\x1b[C");
+  assert.match(picker.render(160).join("\n"), /Query child/);
+  picker.handleInput("\x7f");
+  assert.doesNotMatch(picker.render(160).join("\n"), /Query child|Another child/);
 });
 
 test("threaded current scope does not promote filtered children past collapsed parents", async () => {
@@ -466,13 +577,15 @@ test("session picker footnotes a full page and shrinks the page below 100 column
 test("current scope keeps an out-of-scope ancestor of a matching child visible", async () => {
   const root = row("/sessions/home.jsonl", "/home", "Home root");
   const child = row("/sessions/home-proj.jsonl", "/home/proj", "Project child");
+  const sibling = row("/sessions/elsewhere.jsonl", "/elsewhere", "Unrelated sibling");
   childOf(root, child);
-  const picker = pickerFor(forestOf([root, child]), "/home/proj");
+  childOf(root, sibling);
+  const picker = pickerFor(forestOf([root, child, sibling]), "/home/proj");
 
   try {
     const initial = await loadedRender(picker);
     // The root's own cwd is not in scope; ancestor compensation still renders it.
-    assert.match(initial, /Home root/);
+    assert.match(initial, /Home root · 1 child ·/);
     // Default collapse hides the matching child until the parent is unfolded.
     assert.doesNotMatch(initial, /Project child/);
 
@@ -480,6 +593,11 @@ test("current scope keeps an out-of-scope ancestor of a matching child visible",
     const expanded = picker.render(160).join("\n");
     assert.match(expanded, /Home root/);
     assert.match(expanded, /Project child/);
+    assert.doesNotMatch(expanded, /Unrelated sibling/);
+    picker.handleInput("\x13");
+    const recent = picker.render(160).join("\n");
+    assert.match(recent, /Project child/);
+    assert.doesNotMatch(recent, /Home root|Unrelated sibling/);
   } finally {
     picker.dispose();
   }

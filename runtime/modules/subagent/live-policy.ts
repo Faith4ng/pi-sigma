@@ -117,21 +117,10 @@ export function orderWaitingTasksFirst(tasks: readonly TaskRecord[]): TaskRecord
 }
 
 /**
- * Is a transcript row part of the parent's "current" session scope?
- *
- * Two ways in, and the second one is the whole point:
- *
- *  1. it belongs to this working directory (the ordinary `/resume` semantic);
- *  2. it is a sigma-managed child of this session.
- *
- * A child's transcript header now carries the *child's* workspace root as its
- * cwd, because pi turns that field into the child's `ctx.cwd` and every built-in
- * file tool resolves relative paths against it (see `task-manager.ts` and
- * `writeChildSessionHeader`). For a fixer working outside the parent directory
- * that deliberately differs from the parent cwd, so a cwd-only filter would
- * hide children this very session manages and `/resume` would stop showing work
- * the Job Board still tracks. `managedTask` is the authoritative marker: it is
- * derived from the parent's own task ledger, never from transcript contents.
+ * Direct matches for the current folder. A managed child may work in a
+ * different directory, so its own parent's ledger also qualifies it here.
+ * The picker adds linked history for display. Only the ledger supplies
+ * managedTask and live actions.
  */
 export function isRowVisibleInCurrentScope(
   row: { cwd?: string; managedTask?: unknown },

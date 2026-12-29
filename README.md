@@ -100,12 +100,12 @@ pi install .
 |---|---|---|
 | 打字 | 搜索（标题 / 路径 / cwd 子串）；搜索态强制成树并把命中链自动展开 | `rebuild()` |
 | `↑` / `↓` | 在可见行之间循环移动 | `move()`；走 `tui.select.up/down`，**可**改 |
-| `←` / `→` | 折叠 / 展开当前行（只有带子节点的行有意义） | `collapseCurrent()` / `expandCurrent()` |
-| `Space` | 折叠状态取反 | `toggleCurrent()` |
+| `←` / `→` | 折叠 / 展开当前行 | `▸` 表示已折叠，`▾` 表示已展开 |
+| `Space` | 切换当前行的折叠状态 | 只对有子会话的行生效 |
 | `Enter` | 选中——正在跑的孩子进 `/live`，其余 `switchSession` 切过去 | `selectCurrent()`；走 `tui.select.confirm`，**可**改 |
 | `Esc` | 关闭 | 走 `tui.select.cancel`，**可**改 |
 | `Tab` / `Ctrl+I` | 切作用域：`All sessions` ↔ `Current folder` | 见下「Ctrl+I 就是 Tab」 |
-| `Ctrl+S` | 切排序：`threaded`（父子树）↔ `recent`（按修改时间拍平） | recent 态会清掉折叠 |
+| `Ctrl+S` | 切换 `threaded`（父子树）和 `recent`（按修改时间平铺） | 平铺时可直接看到子会话，切回树形时保留折叠状态 |
 | `Ctrl+N` | 只看已命名的（被本扩展管的孩子会话也算） | |
 | `Ctrl+P` | 显示完整 session 路径 ↔ 显示 `cwd · 日期 · 消息数` | 与 pi 全局的模型循环切换无关，面板内专用 |
 | `Ctrl+R` | 改名（弹输入框，写进该 session 的 JSONL） | |
@@ -116,6 +116,8 @@ pi install .
 
 - **能改的键只有四个**：`↑/↓/Enter/Esc` 通过 `tui.select.*` 走 `~/.pi/agent/keybindings.json`；其余全部硬编码在
   `runtime/modules/subagent/picker.ts` 的 `handleInput()` 里，改配置文件无效。
+- **查找子会话**　在 `Current folder` 下，`/board` 和 `/resume` 都会显示当前项目会话关联的子会话，包括在其他工作目录运行的历史任务。当前会话和它的上级默认展开，其他父会话默认折叠。折叠行旁的 `2 children` 表示当前范围内有两个直接子会话。按 `→` 展开，或用 `Ctrl+S` 平铺查看。
+  切到新会话后，仍能打开旧父会话下的历史记录。只有当前父会话管理的活动任务能从这里进入 `/live`。
 - **列表分阶段加载**：同一 Pi 进程内优先显示内存里的上次结果；首次打开先预览当前目录和已知子会话，再补齐全局索引。
   预览期间可浏览和搜索（结果可能不全），刷新完成后才可操作。面板打开时每 5 秒更新任务状态，磁盘全量索引约每 30 秒刷新一次；本地改名、删组等会使索引提前失效。
 - **pin 只改顺序，不改可见性**：树形态下被搬走的是 pinned 行**连同它当前展开的子树**，pinned 之间保持 `modified`

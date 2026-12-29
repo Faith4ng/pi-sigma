@@ -13,7 +13,7 @@ import { promisify } from "node:util";
 import { basename, relative, resolve } from "node:path";
 import {
   descendantsOf, flattenForest, getCachedSessionForest, invalidateSessionIndex,
-  linkSessionRows, loadSessionForest, searchForest, sessionFileMatches, type SessionForest, type SessionRow,
+  linkSessionRows, loadSessionForest, relatedSessionPaths, searchForest, sessionFileMatches, type SessionForest, type SessionRow,
 } from "./session-index.ts";
 import { isActiveTask, isRowVisibleInCurrentScope, statusIcon } from "./live-policy.ts";
 import { openLiveViewer } from "./live-viewer.ts";
@@ -56,6 +56,7 @@ interface VisibleRow {
   row: SessionRow;
   depth: number;
   current: boolean;
+  foldedChildren?: number;
 }
 
 /** A native-looking session picker with explicit collapsible parent/child rows. */
@@ -70,8 +71,9 @@ export class SigmaSessionPicker implements Component, Focusable {
   private rowColumns = { current: false, pin: false, fold: false, status: false };
   private selectedIndex = 0;
   private pinned = new Set<string>();
-  private collapsed = new Set<string>();
-  private collapseDefaultsInitialized = false;
+  private currentSession?: SessionRow;
+  private readonly collapsed = new Set<string>();
+  private readonly manualFolds = new Map<string, boolean>();
   private searchCollapsed = new Set<string>();
   private activeSearchQuery = "";
   private pendingDeleteGroup: SessionRow[] | undefined;
@@ -151,11 +153,11 @@ export class SigmaSessionPicker implements Component, Focusable {
     } else if (this.keybindings.matches(data, "tui.select.cancel")) {
       this.options.done({ kind: "cancel" });
     } else if (matchesKey(data, "left")) {
-      this.collapseCurrent();
+      this.foldCurrent(true);
     } else if (matchesKey(data, "right")) {
-      this.expandCurrent();
+      this.foldCurrent(false);
     } else if (matchesKey(data, "space")) {
-      this.toggleCurrent();
+      this.foldCurrent();
     } else if (matchesKey(data, "tab") || matchesKey(data, "ctrl+i")) {
       // Legacy terminals report Ctrl+I as the 0x09 Tab byte, so "tab" already
       // covers it. A terminal that negotiated the Kitty keyboard protocol or
@@ -266,22 +268,24 @@ export class SigmaSessionPicker implements Component, Focusable {
   private replaceForest(forest: SessionForest): void {
     // Read selection at publication time; the user may have moved during I/O.
     const selectedPath = this.current()?.resolvedPath;
-    const previewParents = this.preview && this.collapseDefaultsInitialized
-      ? new Set(this.forest.rows.filter((row) => row.children.length > 0).map((row) => row.resolvedPath))
-      : undefined;
     this.forest = forest;
     this.loading = false;
-    if (!this.collapseDefaultsInitialized) {
-      this.collapsed = new Set(forest.rows.filter((row) => row.children.length > 0).map((row) => row.resolvedPath));
-      this.collapseDefaultsInitialized = true;
-    } else if (previewParents) {
-      for (const row of forest.rows) {
-        if (row.children.length > 0 && !previewParents.has(row.resolvedPath)) this.collapsed.add(row.resolvedPath);
+    // A partial or cached index can be missing the current branch. Recompute
+    // defaults when links change, keeping explicit folds from this picker.
+    const currentPath = this.options.currentSessionPath;
+    this.currentSession = currentPath ? forest.rows.find((row) => relative(row.path, currentPath) === "") : undefined;
+    const openBranch = this.currentSession && relatedSessionPaths(forest, [this.currentSession], "ancestors");
+    const paths = new Set<string>();
+    this.collapsed.clear();
+    for (const row of forest.rows) {
+      const path = row.resolvedPath;
+      paths.add(path);
+      if (row.children.length && (this.manualFolds.get(path) ?? !openBranch?.has(path))) {
+        this.collapsed.add(path);
       }
     }
-    const paths = new Set(forest.rows.map((row) => row.resolvedPath));
-    for (const path of this.collapsed) {
-      if (!paths.has(path)) this.collapsed.delete(path);
+    for (const path of this.manualFolds.keys()) {
+      if (!paths.has(path)) this.manualFolds.delete(path);
     }
     for (const path of this.searchCollapsed) {
       if (!paths.has(path)) this.searchCollapsed.delete(path);
@@ -296,39 +300,40 @@ export class SigmaSessionPicker implements Component, Focusable {
   private rebuild(): void {
     const query = this.input.getValue();
     let rows: SessionRow[];
-    let tree = false;
+    let tree: boolean;
+    let included: ReadonlySet<string> | undefined;
     if (query.trim()) {
       const normalizedQuery = query.trim().toLowerCase();
       if (normalizedQuery !== this.activeSearchQuery) {
         this.activeSearchQuery = normalizedQuery;
         this.searchCollapsed.clear();
       }
-      rows = applySearchCollapse(searchForest(this.forest, query), this.searchCollapsed);
+      rows = searchForest(this.forest, query, this.searchCollapsed);
       tree = true;
-    } else if (this.scope === "current") {
-      this.activeSearchQuery = "";
-      this.searchCollapsed.clear();
-      const filtered = filterByCwd(this.forest, this.options.cwd);
-      rows = this.sortMode === "recent" ? filtered.slice().sort(sortModified) : flattenScopedForest(this.forest, filtered, this.collapsed);
-      tree = this.sortMode === "threaded";
-    } else if (this.sortMode === "recent") {
-      this.activeSearchQuery = "";
-      this.searchCollapsed.clear();
-      rows = this.forest.rows.slice().sort(sortModified);
     } else {
       this.activeSearchQuery = "";
       this.searchCollapsed.clear();
-      rows = flattenForest(this.forest, this.collapsed);
-      tree = true;
+      tree = this.sortMode === "threaded";
+      // A new parent has no ledger entries for older threads. Keep their
+      // linked workspaces visible without granting access to live task actions.
+      const matches = this.scope === "current"
+        ? this.forest.rows.filter((row) => isRowVisibleInCurrentScope(row, this.options.cwd))
+        : undefined;
+      included = matches && relatedSessionPaths(this.forest, matches, tree ? "both" : "descendants");
+      rows = tree
+        ? flattenForest(this.forest, this.collapsed, included)
+        : this.forest.rows.filter((row) => !included || included.has(row.resolvedPath)).sort(sortModified);
     }
     rows = this.namedOnly ? rows.filter((row) => Boolean(row.name || row.managedTask)) : rows;
     const depths = tree ? depthByPath(this.forest) : undefined;
     const hoisted = this.pinned.size > 0 ? hoistPinnedRows(rows, depths, this.pinned) : rows;
-    const currentPath = this.options.currentSessionPath ? resolve(this.options.currentSessionPath) : undefined;
     this.visible = hoisted.map((row) => ({
       row,
       depth: depths?.get(row.resolvedPath) ?? 0,
-      current: currentPath !== undefined && relative(row.path, currentPath) === "",
+      current: row === this.currentSession,
+      foldedChildren: tree && !this.activeSearchQuery && !this.namedOnly && this.collapsed.has(row.resolvedPath)
+        ? row.children.filter((child) => !included || included.has(child.resolvedPath)).length
+        : undefined,
     }));
     // Base the columns on all matching rows, so scrolling does not shift titles.
     this.rowColumns = {
@@ -351,7 +356,9 @@ export class SigmaSessionPicker implements Component, Focusable {
     const primary = `${current}${pin}${indent}${fold}${status}${collapseWhitespace(row.title)}`;
     const secondary = this.showPath ? row.path : `${row.cwd || basename(row.path)} · ${formatDate(row.modified)} · ${row.messageCount} msg`;
     const line = selected ? this.theme.fg("accent", `› ${primary}`) : `  ${primary}`;
-    return `${line} ${this.theme.fg("muted", secondary)}`;
+    const count = item.foldedChildren;
+    const summary = count ? `· ${count} ${count === 1 ? "child" : "children"} · ` : "";
+    return `${line} ${this.theme.fg("muted", summary + secondary)}`;
   }
 
   private move(delta: number): void {
@@ -381,28 +388,15 @@ export class SigmaSessionPicker implements Component, Focusable {
     this.options.done({ kind: "select", path: row.path });
   }
 
-  private collapseCurrent(): void {
-    const row = this.current();
-    if (row?.children.length) {
-      this.activeCollapseSet().add(row.resolvedPath);
-      this.rebuild();
-    }
-  }
-
-  private expandCurrent(): void {
-    const row = this.current();
-    if (row?.children.length) {
-      this.activeCollapseSet().delete(row.resolvedPath);
-      this.rebuild();
-    }
-  }
-
-  private toggleCurrent(): void {
+  private foldCurrent(fold?: boolean): void {
     const row = this.current();
     if (!row?.children.length) return;
+    const path = row.resolvedPath;
     const collapsed = this.activeCollapseSet();
-    if (collapsed.has(row.resolvedPath)) collapsed.delete(row.resolvedPath);
-    else collapsed.add(row.resolvedPath);
+    const next = fold ?? !collapsed.has(path);
+    if (!this.activeSearchQuery) this.manualFolds.set(path, next);
+    if (next) collapsed.add(path);
+    else collapsed.delete(path);
     this.rebuild();
   }
 
@@ -490,15 +484,7 @@ export class SigmaSessionPicker implements Component, Focusable {
   private removeDeletedRows(paths: readonly string[]): void {
     const deleted = new Set(paths.map((path) => resolve(path)));
     const rows = this.forest.rows.filter((row) => !deleted.has(resolve(row.path)));
-    this.forest = linkSessionRows(rows);
-    const remaining = new Set(rows.map(row => row.resolvedPath));
-    for (const path of [...this.collapsed]) {
-      if (!remaining.has(path)) this.collapsed.delete(path);
-    }
-    for (const path of [...this.searchCollapsed]) {
-      if (!remaining.has(path)) this.searchCollapsed.delete(path);
-    }
-    this.rebuild();
+    this.replaceForest(linkSessionRows(rows));
   }
 }
 
@@ -698,65 +684,6 @@ export async function moveGroupToTrash(
     .filter((path) => existsSync(path))
     .map((path) => `${path}: recoverable trash unavailable; original file preserved`);
   return { deleted, failures };
-}
-
-/**
- * "Current" scope = this project's threads *plus* every sigma-managed child.
- *
- * A child header now carries the child's own workspaceRoot (the session cwd
- * must match the tree the child works on, see `task-manager.ts`), which for a
- * fixer is deliberately *not* the parent cwd. Filtering strictly by cwd would
- * hide children that this very session manages, so `/resume` would stop showing
- * work the Job Board still tracks. `managedTask` is the authoritative marker:
- * it is set from the parent's own task ledger, never from the transcript.
- */
-function filterByCwd(forest: SessionForest, cwd: string): SessionRow[] {
-  // The rule lives in `live-policy.ts` (pi-tui free, unit-tested) rather than
-  // here, because a sigma child's header cwd is its own workspaceRoot, which
-  // for a fixer is not the parent cwd. See `isRowVisibleInCurrentScope`.
-  return forest.rows.filter((row) => isRowVisibleInCurrentScope(row, cwd));
-}
-
-function flattenScopedForest(forest: SessionForest, rows: readonly SessionRow[], collapsed: ReadonlySet<string>): SessionRow[] {
-  const included = new Set(rows.map((row) => row.resolvedPath));
-  const byPath = new Map(forest.rows.map((row) => [row.resolvedPath, row]));
-  for (const row of rows) {
-    const visited = new Set<string>();
-    let parentPath = row.parentPath;
-    while (parentPath && !visited.has(parentPath)) {
-      const parent = byPath.get(parentPath);
-      if (!parent) break;
-      included.add(parent.resolvedPath);
-      visited.add(parentPath);
-      parentPath = parent.parentPath;
-    }
-  }
-
-  const result: SessionRow[] = [];
-  const visit = (row: SessionRow) => {
-    if (!included.has(row.resolvedPath)) return;
-    result.push(row);
-    if (!collapsed.has(row.resolvedPath)) {
-      for (const child of row.children) visit(child);
-    }
-  };
-  for (const root of forest.roots) visit(root);
-  return result;
-}
-
-function applySearchCollapse(rows: readonly SessionRow[], collapsed: ReadonlySet<string>): SessionRow[] {
-  if (collapsed.size === 0) return rows.slice();
-  const included = new Map(rows.map((row) => [row.resolvedPath, row]));
-  return rows.filter((row) => {
-    const visited = new Set<string>();
-    let parentPath = row.parentPath;
-    while (parentPath && included.has(parentPath) && !visited.has(parentPath)) {
-      if (collapsed.has(parentPath)) return false;
-      visited.add(parentPath);
-      parentPath = included.get(parentPath)?.parentPath;
-    }
-    return true;
-  });
 }
 
 function depthByPath(forest: SessionForest): Map<string, number> {

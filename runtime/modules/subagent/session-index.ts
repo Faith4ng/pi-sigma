@@ -162,9 +162,14 @@ export function invalidateSessionIndex(paths: readonly string[]): void {
   indexRevision += 1;
 }
 
-export function flattenForest(forest: SessionForest, collapsed: ReadonlySet<string>): SessionRow[] {
+export function flattenForest(
+  forest: SessionForest,
+  collapsed: ReadonlySet<string>,
+  included?: ReadonlySet<string>,
+): SessionRow[] {
   const result: SessionRow[] = [];
   const visit = (row: SessionRow) => {
+    if (included && !included.has(row.resolvedPath)) return;
     result.push(row);
     if (!collapsed.has(row.resolvedPath)) {
       for (const child of row.children) visit(child);
@@ -187,9 +192,40 @@ export function descendantsOf(forest: SessionForest, targetPath: string): Sessio
   return result;
 }
 
-export function searchForest(forest: SessionForest, query: string): SessionRow[] {
+/** Only follow links between indexed rows. Context ancestors must never bring in unrelated siblings. */
+export function relatedSessionPaths(
+  forest: SessionForest,
+  matches: readonly SessionRow[],
+  direction: "ancestors" | "descendants" | "both",
+): Set<string> {
+  const included = new Set<string>();
+  const pending = [...matches];
+  while (pending.length > 0) {
+    const row = pending.pop()!;
+    if (included.has(row.resolvedPath)) continue;
+    included.add(row.resolvedPath);
+    if (direction !== "ancestors") {
+      for (const child of row.children) pending.push(child);
+    }
+  }
+  if (direction === "descendants") return included;
+
+  // Finish all descendant walks first. A row can match directly and also be
+  // an ancestor of an earlier match in activity order.
+  const byPath = new Map(forest.rows.map((row) => [row.resolvedPath, row]));
+  for (const match of matches) {
+    let ancestor = match.parentPath ? byPath.get(match.parentPath) : undefined;
+    while (ancestor && !included.has(ancestor.resolvedPath)) {
+      included.add(ancestor.resolvedPath);
+      ancestor = ancestor.parentPath ? byPath.get(ancestor.parentPath) : undefined;
+    }
+  }
+  return included;
+}
+
+export function searchForest(forest: SessionForest, query: string, collapsed: ReadonlySet<string> = new Set()): SessionRow[] {
   const normalized = query.trim().toLowerCase();
-  if (!normalized) return flattenForest(forest, new Set());
+  if (!normalized) return flattenForest(forest, collapsed);
   const terms = normalized.split(/\s+/).filter(Boolean);
   const directMatches = forest.rows.filter((row) => {
     const haystack = [row.title, row.name, row.firstMessage, row.cwd, row.id, row.managedTask?.status]
@@ -199,33 +235,7 @@ export function searchForest(forest: SessionForest, query: string): SessionRow[]
     return terms.every((term) => haystack.includes(term));
   });
 
-  // Search is contextual rather than a flat list: a matching parent brings its
-  // complete child tree, while a matching child brings the ancestor chain that
-  // explains where it belongs.
-  const included = new Set<string>();
-  const byPath = new Map(forest.rows.map((row) => [row.resolvedPath, row]));
-  const includeDescendants = (row: SessionRow) => {
-    if (included.has(row.resolvedPath)) return;
-    included.add(row.resolvedPath);
-    for (const child of row.children) includeDescendants(child);
-  };
-  for (const match of directMatches) {
-    includeDescendants(match);
-    let ancestor = match.parentPath ? byPath.get(match.parentPath) : undefined;
-    while (ancestor && !included.has(ancestor.resolvedPath)) {
-      included.add(ancestor.resolvedPath);
-      ancestor = ancestor.parentPath ? byPath.get(ancestor.parentPath) : undefined;
-    }
-  }
-
-  const result: SessionRow[] = [];
-  const visit = (row: SessionRow) => {
-    if (!included.has(row.resolvedPath)) return;
-    result.push(row);
-    for (const child of row.children) visit(child);
-  };
-  for (const root of forest.roots) visit(root);
-  return result;
+  return flattenForest(forest, collapsed, relatedSessionPaths(forest, directMatches, "both"));
 }
 
 function canonicalSessionPath(path: string): string {

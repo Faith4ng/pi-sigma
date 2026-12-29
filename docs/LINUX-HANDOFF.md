@@ -125,6 +125,23 @@ node scripts/check.ts test/reviewer/reviewer-manager.test.ts \
 - **清理与刷新**　用模拟时钟验证重启后按原截止时间清理，旧管理器不再删除目录。检查小数、超大延时和短标签有效期的处理。
 - **界面**　在获准运行真实 Herdr 验收时，先确认父会话已从用户包加载 `/open-tui`。对照新任务、续跑和 `/live` 打开的历史快照，检查页眉、编辑器、页脚、角色工具清单及快照只读限制。关闭界面后用新标签页核对原生显示。无需更改日常工作会话或卸载任何包。
 
+#### cde6bf6 之后的会话列表回归
+
+`/board` 与 `/resume` 共用当前目录筛选。切换父会话后，旧子任务不会进入新父会话的任务列表。显示历史记录时要按索引里已有的 `parentSession` 关系保留不同工作目录的子会话。只有当前父会话管理的活动任务可以从列表进入 `/live`。
+
+```bash
+node scripts/check.ts test/subagent/picker.test.ts test/subagent/session-index.test.ts \
+  test/subagent/workspace-cwd.test.ts test/subagent/session-pins.test.ts
+```
+
+2026-12-30 在 Windows 11、Node.js 22.24.0、托管 Pi 1.12.0 下，上述 45 项全部通过。`node scripts/check.ts --portable` 共 707 项，通过 699 项，失败和取消均为 0，跳过 8 项 Linux 专用检查。另在隔离目录中使用 Pi SDK 和模拟终端输入，分别从原父会话和新会话调用 `/board` 与 `/resume`。默认会话目录和自定义目录的 8 种组合都选中了预期的子会话文件。未连接真实 Herdr 或模型。
+
+Linux 上可用隔离的历史会话检查以下行为，无需连接模型。
+
+1. 从原父会话打开 `/board`，当前分支应默认展开。手动折叠后，缓存刷新应保留选择。
+2. 在同一项目新建会话，保持 `Current folder`。找到旧父会话，核对折叠行的直接子会话数，按 `→` 展开，确认能看到在另一工作目录运行的子会话。按 `Ctrl+S` 切到平铺也应可见。
+3. 与子任务共用外部工作目录、但没有父子关联的独立会话应保持隐藏。只为展示父子关系而出现的外部祖先不能带入无关的同级分支。按 `Tab` 切换到全部会话后再核对。
+
 ### C. 额外验收
 
 按[维护约定](./MAINTENANCE.md#4-维护与验证约定)，**全量套件和真实验收由用户另行明确安排**。Bash 验证会在当前副本的 `node_modules` 内重建 SDK 链接。使用独立的测试会话、工作目录和可回收的任务。临时目录需允许创建链接和执行脚本。本地 TLS 测试用 OpenSSL 签发临时证书。
