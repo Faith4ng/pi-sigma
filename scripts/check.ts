@@ -21,8 +21,8 @@ const portable = [
   "subagent/lifecycle-safety", "subagent/live-alias", "subagent/live-transcript", "subagent/live-waiting",
   "subagent/pane-launch", "subagent/pane-runner", "subagent/picker", "subagent/report-card",
   "subagent/result-delivery", "subagent/revive-model", "subagent/self-report", "subagent/stalled",
-  "subagent/session-index", "subagent/session-pins", "subagent/storage", "subagent/task-self-report",
-  "subagent/workspace-cwd",
+  "subagent/session-index", "subagent/session-pins", "subagent/settling-window", "subagent/storage",
+  "subagent/task-self-report", "subagent/workspace-cwd",
 ].map(name => `test/${name}.test.ts`);
 
 function run(args: string[]): void {
