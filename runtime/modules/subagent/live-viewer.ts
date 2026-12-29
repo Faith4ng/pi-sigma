@@ -527,10 +527,12 @@ export class SigmaLiveViewer implements Component, Focusable {
     const phase = task.currentPhase ?? "unknown phase";
     const { followUps, unackedFollowUps: unacked } = followUpCounts(task);
     const activity = [
+      `attempt ${task.attemptNumber}`,
       task.reviveCount ? `revived ${task.reviveCount}/${maxRevives()}` : "",
+      `elapsed ${taskElapsed(task)}`,
       followUps ? `${followUps} follow-up(s)${unacked ? `, ${unacked} unacked` : ""}` : "",
     ].filter(Boolean).join(" · ");
-    return `${statusIcon(task.status)} ${task.status}${isUnreconciled(task) ? " · UNRECONCILED" : ""}${activity ? ` · ${activity}` : ""} · ${phase} · elapsed ${taskElapsed(task)} · ${path}`;
+    return `${statusIcon(task.status)} ${task.status}${isUnreconciled(task) ? " · UNRECONCILED" : ""} · ${activity} · ${phase} · ${path}`;
   }
 
   private taskModelMeta(task: TaskRecord): string {
@@ -768,6 +770,7 @@ async function formatLiveTask(task: TaskRecord, sessionDir: string): Promise<str
     `${statusIcon(task.status)} ${task.role} · ${task.taskTitle}`,
     `Provider: ${model.provider}`,
     `Model: ${model.model}`,
+    `Attempt: ${task.attemptNumber} · Revives: ${task.reviveCount ?? 0}/${maxRevives()}`,
     `Elapsed: ${taskElapsed(task)}`,
     `Reconciled: ${task.reconciled === true ? "yes" : "no"}`,
     task.scratchRoot ? `Scratch: ${task.scratchRoot}` : "Scratch: pending",

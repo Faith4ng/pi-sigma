@@ -64,7 +64,7 @@
 
 ## 重构后的文件位置
 
-`runtime/main.ts` 调用 `runtime/modules/reviewer/extension.ts` 注册宿主端口。当前定向测试命令为 `bash scripts/test.sh test/reviewer/*.test.ts test/sigma/role-profile.test.ts`。下面保留当时的命令与结果，不代表对重构后的代码做过验证。
+`runtime/main.ts` 调用 `runtime/modules/reviewer/extension.ts` 注册宿主端口。当前定向测试命令为 `bash scripts/test.sh test/reviewer/*.test.ts test/sigma/role-profile.test.ts`。重构后在 Pi 1.11.0 上验证了离线派发，在 Pi 1.12.0 上验证了版本拒绝，详见[原生 Linux 验收记录](./LINUX-HANDOFF.md#linux-results)。下面保留早期验证的命令与结果。
 
 ## 本次离线验证
 

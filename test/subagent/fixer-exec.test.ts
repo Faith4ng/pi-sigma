@@ -3,10 +3,13 @@
  * the whole point of the split is that the judgment can be tested.
  */
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import childProcess, { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { devNull, homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { after } from "node:test";
 import {
   buildRunEnvironment,
@@ -231,7 +234,9 @@ test("workspace scripts must stay in the project through directory links in both
   const kind = process.platform === "win32" ? "junction" : "dir";
   symlinkSync(outside, join(workspace, "out"), kind);
   symlinkSync(workspace, join(root, "back"), kind);
+  symlinkSync(join(outside, "missing"), join(workspace, "dangling"), kind);
   assert.equal(isWorkspaceScript("out/file.ts", workspace), false);
+  assert.equal(isWorkspaceScript("dangling/file.ts", workspace), false);
   assert.equal(isWorkspaceScript("../back/file.ts", workspace), false);
   assert.equal(isWorkspaceScript("local/file.ts", workspace), true);
 });
@@ -424,6 +429,39 @@ console.log(args.join(" ") === "--ignore-scripts config get script-shell" ? "sh"
   }
 });
 
+test("real npm skips hooks, forwards literal arguments and checks the entire script before execution", async (t) => {
+  if (process.platform !== "linux") return t.skip("Guarded npm requires Linux");
+  const root = tempDir("sigma-npm-验证 #");
+  const record = join(root, "calls.jsonl");
+  writeFileSync(join(root, "record.cjs"), `
+    require("node:fs").appendFileSync("calls.jsonl", JSON.stringify(process.argv.slice(2)) + "\\n");
+  `);
+  writeFileSync(join(root, "package.json"), JSON.stringify({
+    name: "sigma-npm-fixture", private: true,
+    scripts: {
+      pretest: "node record.cjs pre", test: "node record.cjs test", posttest: "node record.cjs post",
+      preverify: "node record.cjs pre", verify: "node record.cjs verify", postverify: "node record.cjs post",
+      // Even without the guard both commands are inert outside this fixture.
+      refused: 'node record.cjs unexpected && env -S "node record.cjs unexpected"',
+    },
+  }));
+  const run = (...args: string[]) => runTool.execute("fixture", {
+    command: ["npm", ...args], timeoutSeconds: 15,
+  }, undefined, undefined, { cwd: root } as never);
+  const argument = "中文 # 'two words' & literal";
+  for (const args of [["test"], ["run", "verify"]]) {
+    const result = await run(...args, "--", argument);
+    assert.equal(result.details.status, "passed", JSON.stringify(result.content));
+  }
+  const refused = await run("run", "refused");
+  assert.equal(refused.details.status, "failed");
+  assert.equal(refused.details.exitCode, 126);
+  assert.match(JSON.stringify(refused.content), /pi-gate blocked env split-string/);
+  assert.deepEqual(readFileSync(record, "utf8").trim().split("\n").map(line => JSON.parse(line)), [
+    ["test", argument], ["verify", argument],
+  ]);
+});
+
 test("reapTracked skips a reused pid whose start time no longer matches", async (t) => {
   if (process.platform !== "linux") return t.skip("Requires Linux process groups and /proc");
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
@@ -448,6 +486,18 @@ test("reapTracked signals a pid whose start time still matches", async (t) => {
   reapTracked([{ pid: child.pid, startTime }], "SIGTERM");
   await closed;
   await waitForPidGone(child.pid);
+});
+
+test("reapTracked never signals when the recorded child identity cannot be verified", () => {
+  const signalled: number[] = [];
+  reapTracked([{ pid: 100, startTime: "5" }, { pid: 200, startTime: "6" }], "SIGKILL", {
+    readStartTime(pid) {
+      if (pid === 100) throw new Error("inaccessible");
+      return undefined;
+    },
+    kill(pid) { signalled.push(pid); },
+  });
+  assert.deepEqual(signalled, []);
 });
 
 test("run streams cumulative partial snapshots and labels quiet elapsed status", async () => {
@@ -563,4 +613,73 @@ test("a normally-exiting command leaves no surviving background process", async 
   const result = await executeNodeScript(workspace, script);
   assert.equal(result.details.status, "passed");
   await waitForPidGone(Number(readFileSync(pidFile, "utf8")));
+});
+
+test("inherited output pipes cannot turn a successful command into a timeout", async (t) => {
+  if (process.platform !== "linux") return t.skip("Requires Linux process groups and /proc");
+  const workspace = tempDir("pi-sigma-run-pipes-");
+  const script = join(workspace, "pipes.js");
+  writeFileSync(script, `
+    import { spawn } from "node:child_process";
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 6000)"], { stdio: "inherit" });
+    child.unref();
+    console.log("background=" + child.pid);
+    console.log("last output");
+  `);
+  const result = await executeNodeScript(workspace, script, 2);
+  const output = result.content[0].text;
+  assert.match(output, /background=\d+\nlast output/);
+  await waitForPidGone(Number(/background=(\d+)/.exec(output)![1]));
+  assert.equal(result.details.exitCode, 0);
+  assert.equal(result.details.status, "passed");
+});
+
+test("abort remains the stop reason if a TERM-resistant process outlasts its command deadline", async (t) => {
+  if (process.platform !== "linux") return t.skip("Requires Linux process groups");
+  const workspace = tempDir("pi-sigma-run-grace-");
+  const script = join(workspace, "resistant.js");
+  writeFileSync(script, `
+    process.on("SIGTERM", () => console.log("received TERM"));
+    console.log("ready to cancel");
+    setTimeout(() => process.exit(1), 9000);
+  `);
+  const controller = new AbortController();
+  const result = await executeNodeScript(workspace, script, 3, {
+    signal: controller.signal,
+    onUpdate(update) {
+      if (update.content[0].text.includes("ready to cancel")) controller.abort();
+    },
+  });
+  assert.equal(result.details.status, "aborted");
+  assert.equal(result.details.timedOut, false);
+  assert.equal(result.details.signal, "SIGKILL");
+  assert.equal(result.content[0].text.match(/received TERM/g)?.length, 1);
+});
+
+test("a recycled leader PID prevents delayed group signals and stuck pipes are bounded", async (t) => {
+  if (process.platform !== "linux") return t.skip("Requires Linux process groups");
+  const workspace = tempDir("pi-sigma-run-reuse-");
+  const child = Object.assign(new EventEmitter(), {
+    pid: 2_000_000_000, exitCode: null as number | null, signalCode: null,
+    stdout: new PassThrough(), stderr: new PassThrough(),
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(childProcess, "spawn", () => child);
+  // A successful zero-signal probe *after* exit means a different owner.
+  const kill = t.mock.method(process, "kill", () => true);
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const result = executeNodeScript(workspace, "fixture.js", 1);
+  child.stdout.write("partial output");
+  t.mock.timers.tick(1_000);
+  child.exitCode = 0;
+  child.emit("exit", 0, null);
+  t.mock.timers.tick(6_500);
+  assert.equal(child.stdout.destroyed && child.stderr.destroyed, true);
+  child.emit("close", 0, null);
+  const finished = await result;
+  assert.equal(finished.details.status, "timeout");
+  assert.equal(finished.details.truncated, true);
+  assert.match(finished.content[0].text, /partial output[\s\S]*output truncated/);
+  assert.deepEqual(kill.mock.calls.map(call => call.arguments), [[-child.pid, "SIGTERM"], [child.pid, 0]]);
 });

@@ -10,7 +10,7 @@ import { ensureDirectoryWithoutSymlinks, safeTempRoot, WorkspacePolicyError } fr
 import { registerGate } from "../../gate/extension.ts";
 import { GATE_NPM_SHELL, prepareGuardedNpm } from "../../gate/npm-shell.ts";
 import { validateExecRequest } from "./exec-policy.ts";
-import { matchesChildProcess, readProcessStartTime } from "../../../sigma/process-identity.ts";
+import { matchesChildProcess, processPresence, readProcessStartTime } from "../../../sigma/process-identity.ts";
 export { readProcessStartTime };
 
 /**
@@ -26,6 +26,7 @@ export { readProcessStartTime };
 const DEFAULT_TIMEOUT_SECONDS = 300;
 const MAX_TIMEOUT_SECONDS = 1800;
 const KILL_GRACE_MS = 5_000;
+const PIPE_DRAIN_MS = 1_500;
 const PROGRESS_UPDATE_MS = 250;
 const OUTPUT_MAX_CHARS = 20_000;
 const windows = process.platform === "win32";
@@ -327,6 +328,7 @@ export const runTool = defineTool({
 
     const stdout = new BoundedOutput();
     const stderr = new BoundedOutput();
+    let outputIncomplete = false;
     const render = (status: string, durationMs: number, outcome?: { code: number | null; signal: NodeJS.Signals | null; spawnError?: string }) => {
       const cappedStdout = stdout.result();
       const cappedStderr = stderr.result();
@@ -341,6 +343,7 @@ export const runTool = defineTool({
       const body = [
         cappedStdout.text.trim() ? `# stdout\n${cappedStdout.text}` : "",
         cappedStderr.text.trim() ? `# stderr\n${cappedStderr.text}` : "",
+        outputIncomplete ? "# output truncated\nA background process kept an output pipe open after command exit." : "",
         outcome?.spawnError ? `# spawn error\n${outcome.spawnError}` : "",
       ].filter(Boolean).join("\n\n");
       return { text: `${header}${body || (running ? "(status update; no process output yet)" : "(no output)")}`, cappedStdout, cappedStderr };
@@ -365,6 +368,8 @@ export const runTool = defineTool({
       let timedOut = false;
       let aborted = false;
       let settled = false;
+      let reaping = false;
+      let drainTimer: NodeJS.Timeout | undefined;
       const knownDescendants = new Map<number, TrackedProcess>();
       const emitRunning = () => {
         if (settled) return;
@@ -394,9 +399,12 @@ export const runTool = defineTool({
       }, 50) : undefined;
       descendantTracker?.unref();
 
-      const killGroup = (killSignal: NodeJS.Signals) => {
+      const leaderRunning = () => child.exitCode === null && child.signalCode === null;
+      const killGroup = (killSignal: NodeJS.Signals, signalGroup = true) => {
         let groupKilled = false;
-        if (child.pid) {
+        // A group can outlive its leader. Once the leader has been reaped,
+        // a process at that PID would be a different owner.
+        if (signalGroup && child.pid && (leaderRunning() || processPresence(child.pid) === "absent")) {
           try {
             process.kill(-child.pid, killSignal);
             groupKilled = true;
@@ -404,7 +412,7 @@ export const runTool = defineTool({
             // ESRCH and all other failures fall back to the direct child.
           }
         }
-        if (!groupKilled) {
+        if (!groupKilled && leaderRunning()) {
           try {
             child.kill(killSignal);
           } catch {
@@ -415,19 +423,25 @@ export const runTool = defineTool({
         // Match procfs start time before every signal so PID reuse cannot target
         // an unrelated process that appeared after the descendant exited.
         reapTracked(knownDescendants.values(), killSignal);
+        return groupKilled;
       };
 
       const reapGroup = () => {
+        if (reaping) return;
+        reaping = true;
         if (windows) {
           // There is no POSIX process group on Windows. Only signal the
           // live child by its handle, never a historical PID or negative PID.
-          if (child.exitCode === null && child.signalCode === null) child.kill();
+          if (leaderRunning()) child.kill();
           child.stdout.destroy();
           child.stderr.destroy();
           return;
         }
-        killGroup("SIGTERM");
-        setTimeout(() => killGroup("SIGKILL"), KILL_GRACE_MS).unref();
+        const groupFound = killGroup("SIGTERM");
+        // Never retry a missing process group by number after the grace period.
+        if (groupFound || leaderRunning() || knownDescendants.size) {
+          setTimeout(() => killGroup("SIGKILL", groupFound), KILL_GRACE_MS).unref();
+        }
       };
 
       const settle = (code: number | null, sig: NodeJS.Signals | null, spawnError?: string) => {
@@ -438,22 +452,23 @@ export const runTool = defineTool({
         stdout.append(stdoutDecoder.end());
         stderr.append(stderrDecoder.end());
         clearTimeout(timer);
+        clearTimeout(drainTimer);
         clearInterval(progressTimer);
         clearInterval(descendantTracker);
         signal?.removeEventListener("abort", onAbort);
         resolvePromise({ code, signal: sig, timedOut, aborted, spawnError });
       };
 
-      const escalate = () => reapGroup();
-
       const timer = setTimeout(() => {
         timedOut = true;
-        escalate();
+        reapGroup();
       }, timeoutSeconds * 1000);
 
       const onAbort = () => {
+        if (reaping) return;
+        clearTimeout(timer);
         aborted = true;
-        escalate();
+        reapGroup();
       };
       if (signal) {
         if (signal.aborted) onAbort();
@@ -470,13 +485,20 @@ export const runTool = defineTool({
       // chunk. Subsequent cumulative snapshots are capped and throttled above.
       emitRunning();
       child.on("error", (error) => settle(null, null, error.message));
-      child.on("close", (code, sig) => {
-        // A pgid survives its leader. Reap immediately so a script cannot leave
-        // background work behind; PID reuse is possible in theory, but this kill
-        // happens synchronously with close and therefore minimizes that window.
-        if (!windows) reapGroup();
-        settle(code, sig);
+      if (!windows) child.once("exit", () => {
+        // A background process can inherit stdout/stderr and hold 'close'
+        // indefinitely. Stop the command clock at exit, then drain the pipes.
+        clearTimeout(timer);
+        clearInterval(descendantTracker);
+        reapGroup();
+        drainTimer = setTimeout(() => {
+          outputIncomplete = !child.stdout.readableEnded || !child.stderr.readableEnded;
+          child.stdout.destroy();
+          child.stderr.destroy();
+        }, KILL_GRACE_MS + PIPE_DRAIN_MS);
+        drainTimer.unref();
       });
+      child.once("close", (code, sig) => settle(code, sig));
     });
 
     const durationMs = Date.now() - startedAt;
@@ -504,7 +526,7 @@ export const runTool = defineTool({
         durationMs,
         timedOut: outcome.timedOut,
         aborted: outcome.aborted,
-        truncated: cappedStdout.truncated || cappedStderr.truncated,
+        truncated: outputIncomplete || cappedStdout.truncated || cappedStderr.truncated,
         spawnError: outcome.spawnError,
       },
     };

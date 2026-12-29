@@ -128,6 +128,14 @@ export default function testReview(pi: ExtensionAPI) {
       try {
         let port: any;
         pi.events.emit(REVIEW_CHANNEL, { connect(value: unknown) { port = value; } });
+        if (scenario === "unsupported-1.12") {
+          assert.equal(port, undefined, "a mismatched SDK must not publish a reviewer port");
+          const denied = await ctx.executeTool("subagent", { role: "reviewer", task: randomUUID(), workspaceRoot: ctx.cwd });
+          assert(denied.isError && JSON.stringify(denied).includes("Reviewer requires Pi 1.11.0 with usage accounting (found 1.12.0)"),
+            "expected the 1.12.0 usage-accounting refusal");
+          ctx.ui.notify("Verified refusal", "info");
+          return { content: [{ type: "text", text: "Declined" }], details: {}, terminate: true };
+        }
         assert(port, "port unavailable");
         const controller = ctx.sessionManager.getSessionId();
         const files = [path, metadata ? "src/package.json" : "src/bound.ts"].map(path => {

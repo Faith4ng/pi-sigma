@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import type { TestContext } from "node:test";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { VERSION, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import registerPackage from "../../index.ts";
 import registerFixer from "../../runtime/child/fixer-exec.ts";
 import registerRuntime from "../../runtime/main.ts";
@@ -18,10 +18,11 @@ function preserveRole(t: TestContext): void {
 }
 
 // Capture registrations only. No sessions, real tools or command strings are executed.
-function load(entry: (pi: ExtensionAPI) => void) {
+function load(entry: (pi: ExtensionAPI) => void, withUsage = false) {
   const handlers: Function[] = [], commands: Function[] = [], tools: string[] = [];
   entry({
     events: { on() {} }, registerMessageRenderer() {},
+    ...(withUsage ? { appendUsage() { assert.fail("no reviewer was dispatched"); } } : {}),
     on(name: string, handler: Function) {
       assert.notEqual(name, "user_bash");
       if (name === "tool_call") handlers.push(handler);
@@ -65,6 +66,19 @@ test("both Sigma parent entries guard model commands once, even before a UI sess
     assert.equal(reasons.length, 1);
     assert.match(reasons[0], process.platform === "linux" ? /requires Pi 1\.11\.0/ : /requires Linux.*\/proc/);
   }
+});
+
+test("having a usage hook cannot override the Reviewer SDK version or the dispatch ticket", async (t) => {
+  preserveRole(t);
+  const parent = load(registerPackage, true);
+  for (const role of ["explorer", "fixer", "librarian"]) {
+    assert.deepEqual(await parent.blocks("subagent", { role }), []);
+  }
+  const reasons = await parent.blocks("subagent", { role: "reviewer" });
+  assert.equal(reasons.length, 1);
+  if (process.platform !== "linux") assert.match(reasons[0], /requires Linux.*\/proc/);
+  else if (VERSION === "1.11.0") assert.match(reasons[0], /Missing bound reviewer dispatch/);
+  else assert.equal(reasons[0], `Reviewer requires Pi 1.11.0 with usage accounting (found ${VERSION})`);
 });
 
 test("the parent stays inactive in children; only the Fixer entry pairs the guard with run", async (t) => {

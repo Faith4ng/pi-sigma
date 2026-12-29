@@ -82,7 +82,10 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: TaskRuntime, kind
   const noun = kind === "job" ? "task" : "build";
   const toolName = kind === "job" ? "sigma_job" : "sigma_build";
   const toolLabel = kind === "job" ? "Pi Sigma Task" : "Pi Sigma Build";
-  const unavailable = runtime ? undefined : linuxProcessRequirement();
+  // The platform is fixed, but /proc visibility can change across a reload.
+  // launchBuild checks it on every start. Reading receipts and reattaching
+  // result watchers on Linux only require the session's private ledger.
+  const unavailable = !runtime && process.platform !== "linux" ? linuxProcessRequirement() : undefined;
   let active: ActiveSession | undefined;
   const observers = new Set<() => void>();
 
@@ -199,7 +202,7 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: TaskRuntime, kind
   pi.on("session_shutdown", async (event) => {
     if (event?.reason === "reload" && active) saveForReload(kind, active.subscriptions);
     clearSession();
-    if (!unavailable && kind === "job") await closeFinishedJobViewsForSessionShutdown(event?.reason);
+    if (kind === "job" && (runtime || !linuxProcessRequirement())) await closeFinishedJobViewsForSessionShutdown(event?.reason);
   });
   pi.on("session_tree", invalidateUserTask);
   pi.on("input", (event) => {
@@ -302,6 +305,8 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: TaskRuntime, kind
       try {
         const { dir, job } = ownedJob(root, id, owner, runtime?.read);
         const status = readBuildStatus(dir, job);
+        const missing = runtime ? undefined : linuxProcessRequirement();
+        if (missing) return ctx.ui.notify(`${formatBuild(status, jobKind(job))}\nThe tmux task runner ${missing}.`, "info");
         const actions = ["Details", "Open Herdr tab"];
         if (status.state === "submitted" || status.state === "running") actions.push(`Cancel ${noun}`);
         const action = await ctx.ui.select(`${noun === "task" ? "Task" : "Build"} ${status.state} · ${status.title}`, actions);

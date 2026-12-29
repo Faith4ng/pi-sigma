@@ -693,8 +693,8 @@ export async function waitForPaneAgent(
     if (Date.now() >= deadline) break;
     await delay(300, undefined, { signal });
   }
-  // Returning the record anyway: the delivery loop confirms against the
-  // transcript and re-sends, so a slow-but-alive child is not lost here.
+  // A slow but detected child may still accept a prompt. The delivery
+  // step confirms the single send against the transcript.
   return { agent: detected, ready: false, observed };
 }
 
@@ -713,7 +713,12 @@ export function childToolBoundary(options: ChildRunOptions): readonly string[] {
 }
 
 export function childEnv(options: ChildRunOptions): Record<string, string> {
+  // The Herdr server may predate the caller's temporary environment. The
+  // child must validate scratch against the parent's system temp root, never
+  // against a directory inferred from the requested scratch path itself.
+  const temp = options.scratchRoot ? safeTempRoot() : undefined;
   return {
+    ...(temp ? (process.platform === "win32" ? { TEMP: temp, TMP: temp } : { TMPDIR: temp }) : {}),
     PI_SIGMA_CHILD: "1",
     PI_SIGMA_ROLE: options.role,
     // The tool boundary the guard must enforce — byte-identical to the
@@ -1176,7 +1181,16 @@ function reclaimRetainedChildTab(retained: RetainedChildTab, phase: "retention T
       }
       const current = await retained.herdr.getAsync(retained.agentTarget);
       if (retainedChildTabs.get(retained.tabId) !== retained) return;
-      if (!current || (current.agent_status !== "idle" && current.agent_status !== "done")) return;
+      if (!current) {
+        // Agent lookup returns null both for a closed tab and for a pane
+        // where Herdr stopped recognizing Pi. Only the former ends ownership.
+        if (!await retained.herdr.tabExistsAsync(retained.tabId) && retainedChildTabs.get(retained.tabId) === retained) {
+          retained.herdr.owned.releaseTab(retained.tabId);
+          forget();
+        }
+        return;
+      }
+      if (current.agent_status !== "idle" && current.agent_status !== "done") return;
       if (await closeLater(retained.herdr, retained.agentTarget, retained.tabId, 0, retained.onCleanupWarning, false, phase)) forget();
     } catch (error) {
       if ((error as { code?: string })?.code === "tab_not_found") {
@@ -1519,7 +1533,7 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
       const readiness = await abortable(waitForPaneAgent(herdr, paneId!, readyMs, options.signal), options.signal);
       if (!readiness.agent) {
         throw new Error(
-          `herdr did not detect pi in ${paneId} within ${readyMs}ms`
+          `startup timeout: herdr did not detect pi in ${paneId} within ${readyMs}ms`
           + ` (observed: ${readiness.observed.join(" -> ") || "nothing at all"})`,
         );
       }

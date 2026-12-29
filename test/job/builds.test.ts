@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
+import fs, { chmodSync, mkdirSync, readdirSync, statSync, symlinkSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerBuildTasks } from "../../runtime/modules/job/extension.ts";
+import { saveForReload } from "../../runtime/modules/job/subscriptions.ts";
 import { claimBuildStart, createBuildDir, jobKind, listBuilds, ownedJob, readBuildStatus, sessionName, taskRoot, writeBuildJson, type BuildJob, type BuildOwner, type BuildResult, type BuildStatus } from "../../runtime/modules/job/store.ts";
 import { canAutoCloseBuildView, findExecutable, requestBuildCancel } from "../../runtime/modules/job/terminal.ts";
 import { hostState } from "../../runtime/sigma/host-runtime.ts";
@@ -77,6 +81,102 @@ test("a bad configured tmux path is an error, never a silent PATH fallback", () 
   assert.throws(() => findExecutable("tmux", "/nonexistent/sigma-tmux"), /executable absolute path/);
   assert.match(findExecutable("tmux", process.execPath), /^\//);
 });
+
+test("Linux ledgers require private owned directories, exclusive creation and private records", () => {
+  const root = tempDir("psb-");
+  const state = join(root, "state");
+  const alias = join(root, "alias");
+  mkdirSync(state);
+  chmodSync(state, 0o750);
+  assert.throws(() => createBuildDir(state, randomUUID()), /private directory owned by this user/);
+  chmodSync(state, 0o700);
+  symlinkSync(state, alias);
+  assert.throws(() => createBuildDir(alias, randomUUID()), /private directory owned by this user/);
+  assert.deepEqual(readdirSync(state), []);
+  const owner = { sessionId: "origin", sessionFile: join(root, "parent.jsonl") };
+  const { dir, job } = jobFixture(state, owner);
+  assert.equal(statSync(dir).uid, process.getuid!());
+  assert.equal(statSync(dir).mode & 0o777, 0o700);
+  assert.equal(statSync(join(dir, "job.json")).mode & 0o777, 0o600);
+  assert.throws(() => createBuildDir(state, job.id), { code: "EEXIST" });
+  chmodSync(dir, 0o755);
+  assert.throws(() => ownedJob(state, job.id, owner), /private directory owned by this user/);
+  assert.deepEqual(listBuilds(state, owner), []);
+});
+
+for (const kind of ["build", "job"] as const) {
+  test(`${kind}: dependencies gate launches, never session-owned saved results`, async (t) => {
+    const state = tempDir("psb-");
+    const old = new Map(["XDG_STATE_HOME", "PATH", "HERDR_ENV", "HERDR_SOCKET_PATH", "HERDR_WORKSPACE_ID", "PI_SIGMA_CHILD"]
+      .map(key => [key, process.env[key]]));
+    t.after(() => {
+      for (const [key, value] of old) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    });
+    process.env.XDG_STATE_HOME = state;
+    process.env.PATH = state;
+    delete process.env.HERDR_ENV;
+    delete process.env.PI_SIGMA_CHILD;
+    const root = taskRoot(kind);
+    const owner = { sessionId: "origin", sessionFile: join(state, "origin.jsonl") };
+    const { dir, job } = jobFixture(root, owner, { kind });
+    writeBuildJson(dir, "result.json", success);
+
+    let readable = false;
+    const readFile = fs.readFileSync;
+    t.mock.method(fs, "readFileSync", ((path, ...args) => {
+      if (!readable && path === `/proc/${process.pid}/stat`) throw Object.assign(new Error("fixture"), { code: "EACCES" });
+      return Reflect.apply(readFile, fs, [path, ...args]);
+    }) as typeof fs.readFileSync);
+    syncBuiltinESMExports();
+    t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+
+    let tool: any;
+    const hooks = new Map<string, (...args: any[]) => void>();
+    const notices: string[] = [];
+    const board = registerBuildTasks({
+      on(name: string, handler: (...args: any[]) => void) { hooks.set(name, handler); },
+      registerTool(value: unknown) { tool = value; },
+    } as never, undefined, kind);
+    const ctx = {
+      hasUI: true, ui: { notify(text: string) { notices.push(text); } },
+      sessionManager: { getSessionFile: () => owner.sessionFile, getSessionId: () => owner.sessionId },
+    } as unknown as ExtensionContext;
+    saveForReload(kind, {
+      owner, generation: 1, eligible: false, pending: new Map(),
+      watching: new Map([[job.id, { generation: 1, continueAfter: false }]]),
+    });
+    hooks.get("session_start")!({ reason: "reload" }, ctx);
+    t.after(() => hooks.get("session_shutdown")!({ reason: "switch" }));
+    await nextTurn();
+    assert.equal(notices.length, 1);
+    assert.match(notices[0], /succeeded/);
+    await board.select(ctx as never, job.id);
+    assert.match(notices[1], /succeeded[\s\S]*readable \/proc/);
+    const call = (args: object) => tool.execute("fixture", args, undefined, undefined, ctx);
+    const denied = async (reason: RegExp) => {
+      const result = await call({ action: "start", cwd: state, argv: ["true"], timeoutSeconds: 5 });
+      assert.equal(result.isError, true);
+      assert.match(result.content[0].text, reason);
+      assert.deepEqual(readdirSync(root), [job.id], "refusal must precede submission");
+      assert.deepEqual((await call({ action: "status", id: job.id })).details.status?.result, success);
+      assert.deepEqual(board.list(ctx).map(row => row.id), [job.id]);
+    };
+    await denied(/readable \/proc.*nothing was started/);
+    readable = true; // A transient failure at registration must not permanently disable launches.
+    await denied(/tmux was not found on PATH.*builds\.tmuxPath/);
+    symlinkSync(process.execPath, join(state, "tmux")); // discoverable but never launched
+    await denied(/HERDR_ENV.*nothing was started/i);
+    process.env.HERDR_ENV = "1";
+    delete process.env.HERDR_SOCKET_PATH;
+    await denied(/HERDR_SOCKET_PATH.*nothing was started/i);
+    process.env.HERDR_SOCKET_PATH = join(state, "missing.sock");
+    process.env.HERDR_WORKSPACE_ID = " ";
+    await denied(/HERDR_WORKSPACE_ID.*nothing was started/i);
+    owner.sessionId = "foreign";
+    assert.deepEqual(board.list(ctx), []);
+    assert.match((await call({ action: "status", id: job.id })).content[0].text, /does not belong/);
+  });
+}
 
 test("result notices honor continuation opt-out and explicit requests", async (t) => {
   const root = tempDir("psb-");

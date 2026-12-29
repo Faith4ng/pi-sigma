@@ -8,15 +8,22 @@
  * interrupt, and reclamation of the child tabs afterwards. Only ever touches
  * tabs this process created.
  */
-import { existsSync, mkdtempSync, readFileSync, unlinkSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { shellQuote } from "../runtime/sigma/command.ts";
 import { Herdr, detectContext, toAgentName } from "../runtime/sigma/herdr.ts";
-import { ProbeTabs } from "./probe-tabs.ts";
-import { paneBackendAvailable, runPaneChild } from "../runtime/modules/subagent/pane-runner.ts";
+import { createProbeRoot, ProbeTabs, userMessagesOf } from "./probe-tabs.ts";
+import { closeRetainedChildTabsOnExit, paneBackendAvailable, runPaneChild } from "../runtime/modules/subagent/pane-runner.ts";
 import type { ChildFollowUpResult, ChildFollowUpSender, ChildRunOptions, ChildRunResult } from "../runtime/modules/subagent/types.ts";
 
-const SESSIONS = mkdtempSync("/tmp/sigma-pane-probe-");
+// Only the empty project is a child workspace. Transcripts and the env
+// round-trip belong to the parent, outside that project's read scope.
+const ROOT = createProbeRoot("sigma-pane-probe-");
+const WORKSPACE = join(ROOT, "project");
+const SESSIONS = join(ROOT, "sessions");
+mkdirSync(WORKSPACE, { mode: 0o700 });
+mkdirSync(SESSIONS, { mode: 0o700 });
 const results: { name: string; ok: boolean; detail: string }[] = [];
 const t0 = Date.now();
 const mark = () => `${((Date.now() - t0) / 1000).toFixed(1)}s`;
@@ -40,8 +47,10 @@ function baseOptions(overrides: Partial<ChildRunOptions>): {
     taskId: randomUUID(),
     prompt: "",
     name: "sigma pane probe",
-    cwd: "/tmp",
-    parentSessionPath: context.paneId ?? "/tmp/none.jsonl",
+    cwd: WORKSPACE,
+    workspaceRoot: WORKSPACE,
+    allowedReadRoots: [WORKSPACE],
+    parentSessionPath: join(ROOT, "parent.jsonl"),
     sessionDir: SESSIONS,
     sessionId: `probe-${Math.random().toString(16).slice(2, 10)}`,
     timeoutSeconds: 180,
@@ -69,7 +78,10 @@ async function waitFor(
 async function main(): Promise<void> {
   const gate = await paneBackendAvailable();
   check("pane backend gate", gate.available, gate.reason ?? "available");
-  if (!gate.available) process.exit(1);
+  if (!gate.available) {
+    rmSync(ROOT, { recursive: true, force: true });
+    process.exit(1);
+  }
 
   // ── 1. env fidelity: which encodings survive `tab create --env`?
   // Matters because v1 passes authorized read/write roots as JSON in env.
@@ -77,7 +89,7 @@ async function main(): Promise<void> {
   const b64Value = Buffer.from(jsonValue, "utf8").toString("base64");
   const created = herdr.createChildTab({
     label: "\u03c3 env probe",
-    cwd: "/tmp",
+    cwd: WORKSPACE,
     env: {
       SIGMA_TEST_PLAIN: "hello",
       SIGMA_TEST_JSON: jsonValue,
@@ -87,9 +99,9 @@ async function main(): Promise<void> {
   tabs.record(created.tab.tab_id, created.pane.pane_id);
   // The pane's shell needs a readiness handshake (D9) and the screen is a lossy
   // channel, so the env dump is written to a file and read from the fs.
-  const dumpFile = `${SESSIONS}/env.txt`;
+  const dumpFile = join(ROOT, "env.txt");
   const landed = await herdr.runInPaneUntil(created.pane.pane_id,
-    `printf 'SIGMA_TEST_PLAIN=%s\\nSIGMA_TEST_JSON=%s\\nSIGMA_TEST_B64=%s\\n' "$SIGMA_TEST_PLAIN" "$SIGMA_TEST_JSON" "$SIGMA_TEST_B64" > ${dumpFile}`);
+    `printf 'SIGMA_TEST_PLAIN=%s\\nSIGMA_TEST_JSON=%s\\nSIGMA_TEST_B64=%s\\n' "$SIGMA_TEST_PLAIN" "$SIGMA_TEST_JSON" "$SIGMA_TEST_B64" > ${shellQuote(dumpFile)}`);
   check("shell command landed", landed, "split-marker wait-output");
   const dump = existsSync(dumpFile) ? readFileSync(dumpFile, "utf8") : "";
   const lineFor = (name: string) =>
@@ -105,11 +117,6 @@ async function main(): Promise<void> {
     gotB64.length > 0 && Buffer.from(gotB64, "base64").toString("utf8") === jsonValue,
     "decodes to the sent object",
   );
-  try {
-    unlinkSync(dumpFile);
-  } catch {
-    /* ignore */
-  }
   await tabs.cleanup();
   await new Promise((resolve) => setTimeout(resolve, 800));
   check(
@@ -137,8 +144,7 @@ async function main(): Promise<void> {
   check("child completed", shortResult.exitCode === 0 && !shortResult.failureKind, `exit=${shortResult.exitCode} kind=${shortResult.failureKind ?? "-"} err=${shortResult.error ?? ""}`);
   check("report extracted", /PANE-OK/.test(shortResult.report), JSON.stringify(shortResult.report.slice(0, 40)));
   check("onStarted pid", typeof startedPid === "number", `pid=${startedPid}`);
-  check("result session file exists", Boolean(shortResult.sessionPath && existsSync(shortResult.sessionPath)), shortResult.sessionPath ?? "none");
-  void startedPath;
+  check("result kept the started session", Boolean(startedPath && startedPath === shortResult.sessionPath && existsSync(startedPath)), shortResult.sessionPath ?? "none");
   check("progress phases recorded", phases.some((p) => /ready in pane/.test(p)) && phases.some((p) => /delivered/.test(p)), phases.slice(0, 6).join(" | "));
   // The readiness verdict must be *observable* on a successful run, not only in
   // stderr (which is dropped unless the child fails): this is the early warning
@@ -170,6 +176,11 @@ async function main(): Promise<void> {
   }
   check("steer acked via transcript", Boolean(delivery?.ackedAt), delivery ? `queued=${delivery.queued} warn=${delivery.warning?.slice(0, 60) ?? "-"}` : "no sender");
   const steerResult = await steerRun;
+  const shortTurns = userMessagesOf(shortResult.sessionPath);
+  const steerTurns = userMessagesOf(steerResult.sessionPath);
+  check("each prompt delivered once", shortTurns.parsed === 1 && shortTurns.raw === 1
+    && steerTurns.parsed === 2 && steerTurns.raw === 2,
+    `short=${shortTurns.parsed}/${shortTurns.raw}, steered=${steerTurns.parsed}/${steerTurns.raw}`);
   // Infra assertion, deliberately not "the model said the magic token": a
   // confabulated answer (`PEER-NONE`, measured) means the model misbehaved, not
   // that delivery broke — and the transcript already proved the follow-up landed
@@ -184,30 +195,39 @@ async function main(): Promise<void> {
   await tabs.cleanup();
 
   // ── 4. cancel a long-running child mid-turn
+  let delivered = false;
   const { options: longOptions, abort } = baseOptions({
     prompt: "从 1 开始逐行往下数，一直数到 5000 再停。不要使用任何工具，不要总结。",
     timeoutSeconds: 240,
+    onProgress: ({ phase }) => { if (phase === "task delivered") delivered = true; },
   });
   const longName = toAgentName(longOptions.role, longOptions.taskId.slice(0, 8));
   const run = runPaneChild(longOptions);
-  await new Promise((resolve) => setTimeout(resolve, 14_000));
+  await waitFor(() => delivered, 45_000, "initial prompt in transcript");
   abort();
   const longResult: ChildRunResult = await run;
-  check("cancel returns cancelled", longResult.cancelled === true, `exit=${longResult.exitCode} kind=${longResult.failureKind ?? "-"} partial=${longResult.report.length}B`);
+  check("cancel after delivery returns cancelled", delivered && longResult.cancelled === true, `exit=${longResult.exitCode} kind=${longResult.failureKind ?? "-"} partial=${longResult.report.length}B`);
   check("cancel keeps transcript", Boolean(longResult.sessionPath && existsSync(longResult.sessionPath)), longResult.sessionPath ?? "none");
   await tabs.cleanup();
+  await closeRetainedChildTabsOnExit();
 
   const mine = new Set([shortName, steerName, longName]);
-  const leftovers = herdr.listAgents().filter((agent) => mine.has(agent.name ?? ""));
+  const sessions = new Set([shortResult.sessionPath, steerResult.sessionPath, longResult.sessionPath]);
+  const leftovers = herdr.listAgents().filter((agent) => mine.has(agent.name ?? "")
+    || (agent.agent_session?.value && sessions.has(agent.agent_session.value)));
   check("no leftover child agents", leftovers.length === 0, leftovers.map((a) => `${a.name}:${a.agent_status}`).join(",") || "clean");
 
   const failed = results.filter((entry) => !entry.ok);
   console.log(`\n${results.length - failed.length}/${results.length} checks passed in ${mark()}`);
+  if (!failed.length) rmSync(ROOT, { recursive: true, force: true });
+  else console.error(`Probe evidence retained at ${ROOT}`);
   process.exit(failed.length ? 1 : 0);
 }
 
 main().catch(async (error) => {
   console.error("PROBE CRASHED:", error?.message ?? error);
   try { await tabs.cleanup(); } catch (cleanupError) { console.error(cleanupError); }
+  await closeRetainedChildTabsOnExit();
+  console.error(`Probe evidence retained at ${ROOT}`);
   process.exit(1);
 });

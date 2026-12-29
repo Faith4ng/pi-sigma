@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
+import fs, { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { writeTextAtomically } from "../../runtime/sigma/files.ts";
 import { writeBuildJson } from "../../runtime/modules/job/store.ts";
@@ -27,4 +28,16 @@ test("job writes never recreate a missing ledger or leak a staged file after ren
   assert.throws(() => writeBuildJson(dir, "result.json", {}));
   assert.deepEqual(readdirSync(dir), ["result.json"]);
   assert.equal(statSync(join(dir, "result.json")).isDirectory(), true);
+});
+
+test("a failed flush leaves the previous document byte-for-byte intact and no staged file", (t) => {
+  const dir = tempDir("sigma-flush-");
+  const path = join(dir, "result.json");
+  writeTextAtomically(path, "原结果\n");
+  t.mock.method(fs, "fsyncSync", () => { throw Object.assign(new Error("fixture"), { code: "EIO" }); });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  assert.throws(() => writeBuildJson(dir, "result.json", { replacement: true }), { code: "EIO" });
+  assert.equal(readFileSync(path, "utf8"), "原结果\n");
+  assert.deepEqual(readdirSync(dir), ["result.json"]);
 });

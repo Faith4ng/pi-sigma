@@ -105,10 +105,42 @@ async function resultAt(dir: string): Promise<BuildResult> {
   return result;
 }
 
+// Opt in only in a dedicated workspace. Focus the test tab through the same
+// route as /tasks, wait for finalization, then close the probe's own view.
+async function checkFocusedView(root: string, owner: BuildOwner, dir: string, tmux: string) {
+  const herdr = new Herdr();
+  const parent = herdr.context.tabId;
+  const before = await herdr.listTabsAsync();
+  assert(parent && before.length === 1 && before[0].tab_id === parent && before[0].focused,
+    "--check-focus requires a dedicated workspace with only the calling tab focused");
+  const fixture = join(dir, "focus");
+  mkdirSync(fixture, { mode: 0o700 });
+  const started = await launchBuild(root, owner, {
+    cwd: fixture, timeoutSeconds: 20, argv: [process.execPath, "-e", gateScript, fixture],
+  }, tmux);
+  await waitFile(join(fixture, "ready"));
+  await assertUnfocused(started.dir);
+  await openBuildView(root, started.job.id, owner);
+  const view = viewAt(started.dir);
+  assert(!view.openingUntil && !started.job.keepTab, "only actual focus may protect this view");
+  const getTab = async () => (await herdrCliAsync(["tab", "get", view.tabId], { timeoutMs: 4_000 })).tab;
+  assert.equal((await getTab()).focused, true);
+  writeFileSync(join(fixture, "release"), "go");
+  assert.equal((await resultAt(started.dir)).exitCode, 17);
+  await waitFile(join(started.dir, "view-result.json"));
+  assert.equal(readBuildJson<{ state: string }>(started.dir, "view-result.json")?.state, "kept");
+  const tab = await getTab();
+  assert.equal(tab.focused, true);
+  assert.equal(tab.label, `${view.label} [finished]`);
+  await closeProbeView(started.dir);
+  assert((await herdr.listTabsAsync()).some(tab => tab.tab_id === parent && tab.focused));
+  console.log("PASS: a focused tab survived completion without keepTab, then focus returned to the parent");
+}
+
 async function main() {
   assert(detectContext().available, "run this probe from inside Herdr");
   const tmux = process.argv[2] ?? "";
-  assert(tmux, "usage: node scripts/probe-builds.ts /absolute/path/to/tmux");
+  assert(tmux, "usage: node scripts/probe-builds.ts /absolute/path/to/tmux [--check-focus]");
   const dir = mkdtempSync("/tmp/psb-");
   const xdg = join(dir, "state");
   const root = join(xdg, "pi-sigma", "builds");
@@ -173,6 +205,8 @@ async function main() {
     assert.equal(tab.label, `${viewAt(kept.dir).label} [finished]`);
     await closeProbeView(kept.dir);
     console.log("PASS: explicit keep left the finished background tab for the user");
+
+    if (process.argv.includes("--check-focus")) await checkFocusedView(root, owner, dir, tmux);
 
     const stubbornScript = `
 process.on('SIGTERM', () => {});

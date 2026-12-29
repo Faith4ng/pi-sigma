@@ -7,8 +7,7 @@ import { managedPi } from "./managed-pi.ts";
 
 const root = resolve(import.meta.dirname, "..");
 
-// A focused Windows/Linux contract. The Linux runner, tmux and POSIX
-// integration suites still use the existing scripts/test.sh entry.
+// A focused Windows/Linux contract. Full verification still uses scripts/test.sh.
 const portable = [
   "gate/extension", "gate/policy", "job/boundary", "job/reload",
   "sigma/config", "sigma/files", "sigma/herdr", "sigma/herdr-async-progress", "sigma/herdr-socket-lifecycle",
@@ -23,7 +22,16 @@ const portable = [
   "subagent/result-delivery", "subagent/revive-model", "subagent/self-report", "subagent/stalled",
   "subagent/session-index", "subagent/session-pins", "subagent/settling-window", "subagent/storage",
   "subagent/task-self-report", "subagent/workspace-cwd",
-].map(name => `test/${name}.test.ts`);
+];
+
+// The native Linux handoff adds filesystem, session, Job and Reviewer fixtures.
+// Live Herdr/tmux and model probes are separate and never run from this entry.
+const linuxHandoff = [
+  ...portable, "session-start-notice", "probe-tabs", "sigma/directory-creation-race",
+  "subagent/boundary", "subagent/child-access-guard", "subagent/task-manager.phase3",
+  "subagent/low-frequency-herdr", "job/builds", "job/job-view-retention",
+  "reviewer/reviewer-manager", "reviewer/reviewer-protocol", "reviewer/reviewer-role",
+];
 
 function run(args: string[]): void {
   const result = spawnSync(process.execPath, args, { cwd: root, stdio: "inherit", windowsHide: true });
@@ -56,7 +64,11 @@ function typecheck(): void {
 }
 
 function main(tests: string[]): void {
-  if (tests.length === 1 && tests[0] === "--portable") tests = portable;
+  if (tests.length === 1 && (tests[0] === "--portable" || tests[0] === "--linux-handoff")) {
+    const linux = tests[0] === "--linux-handoff";
+    if (linux && process.platform !== "linux") throw new Error("--linux-handoff requires Linux. Use --portable on Windows.");
+    tests = [...new Set(linux ? linuxHandoff : portable)].map(name => `test/${name}.test.ts`);
+  }
   const files = tests.map(name => {
     const path = resolve(root, name);
     const rel = relative(join(root, "test"), path);

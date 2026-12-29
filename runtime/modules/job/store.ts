@@ -224,7 +224,7 @@ export function readBuildStatus(dir: string, job: BuildJob): BuildStatus {
     if (start) {
       return start.startTime && procStartTime(start.pid) === start.startTime
         ? { ...base, state: cancellationRequested(dir) ? "cancelling" : "running" }
-        : { ...base, state: "unknown", note: "Runner disappeared without recording a result; do not repeat the command blindly." };
+        : { ...base, state: "unknown", note: "Runner disappeared or its /proc identity could not be verified. No result is recorded. Do not repeat the command blindly." };
     }
     if (Date.now() >= job.deadlineAt) {
       return { ...base, state: "unknown", note: launch?.note ?? "No start or result was recorded before the deadline." };

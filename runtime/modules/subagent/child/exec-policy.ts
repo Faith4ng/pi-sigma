@@ -32,7 +32,7 @@
 import { isAbsolute, resolve } from "node:path";
 import { homedir } from "node:os";
 import { isStringArgv } from "../../../sigma/command.ts";
-import { isLexicallyWithin, isWithin } from "../../../sigma/path-policy.ts";
+import { canonicalAccessPath, isLexicallyWithin } from "../../../sigma/path-policy.ts";
 
 export interface ExecDecision {
   readonly ok: boolean;
@@ -184,7 +184,9 @@ function hasFlag(args: readonly string[]): boolean {
 export function isWorkspaceScript(scriptPath: string, cwd: string): boolean {
   // Both the name passed to Node and its resolved target must stay local.
   const candidate = resolve(cwd, scriptPath);
-  return isLexicallyWithin(cwd, candidate) && isWithin(cwd, candidate);
+  if (!isLexicallyWithin(cwd, candidate)) return false;
+  try { return isLexicallyWithin(canonicalAccessPath(cwd), canonicalAccessPath(candidate)); }
+  catch { return false; }
 }
 
 function checkNpm(args: readonly string[]): ExecDecision {

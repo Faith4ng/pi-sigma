@@ -759,6 +759,19 @@ export class Herdr {
     this.owned.releaseTab(tabId);
   }
 
+  /** Unlike agent lookup, only an explicit tab_not_found proves the surface is gone. */
+  async tabExistsAsync(tabId: string): Promise<boolean> {
+    this.requireAvailable();
+    try {
+      const result = await herdrCliAsync(["tab", "get", tabId], { timeoutMs: 4_000 });
+      if (result?.tab?.tab_id !== tabId) throw new HerdrError("Unexpected tab lookup response", "invalid_response");
+      return true;
+    } catch (error) {
+      if ((error as { code?: string })?.code === "tab_not_found") return false;
+      throw error;
+    }
+  }
+
   focusTab(tabId: string): void {
     this.requireAvailable();
     this.owned.assertTab(tabId);

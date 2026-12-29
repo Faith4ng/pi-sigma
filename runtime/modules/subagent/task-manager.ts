@@ -886,15 +886,21 @@ export class TaskManager {
     return { task, duplicateSuppressed: false };
   }
 
+  private isExecuting(taskId: string): boolean {
+    return this.active.has(taskId) || this.executions.has(taskId);
+  }
+
   /**
-   * E4: block until one task reaches a terminal state (or the optional
+   * E4: block until one task reaches a terminal state and its runner has settled (or the optional
    * timeout / abort elapses, in which case the task keeps running and
    * `undefined` is returned). Multiple waiters may attach to the same task.
    */
   async awaitTerminal(taskId: string, signal: AbortSignal, timeoutSeconds?: number): Promise<TaskResult | undefined> {
     const task = this.records.get(taskId);
     if (!task) throw new Error(`Pi Sigma task not found: ${taskId}`);
-    if (isTaskTerminal(task.status)) return this.resultFor(task);
+    // Cancellation is visible on the board before the runner has returned
+    // its final report. A late waiter must see the same result as earlier ones.
+    if (isTaskTerminal(task.status) && !this.isExecuting(taskId)) return this.resultFor(task);
 
     let timer: NodeJS.Timeout | undefined;
     let abortHandler: (() => void) | undefined;
@@ -1001,7 +1007,7 @@ export class TaskManager {
     if (!isContinuation && task.status !== "failed" && task.status !== "cancelled" && task.status !== "orphaned") {
       throw new Error(`task ${task.taskId} is ${task.status}; only failed, cancelled, orphaned, or completed tasks can be revived or continued`);
     }
-    if (this.active.has(task.taskId) || this.executions.has(task.taskId)) {
+    if (this.isExecuting(task.taskId)) {
       throw new Error(`task ${task.taskId} is still shutting down its previous child process; wait for terminal settlement before reviving`);
     }
     const reviveLimit = maxRevives();
@@ -1206,7 +1212,7 @@ export class TaskManager {
     runGuarded("cancel report persistence", () => this.writeReportArtifact(task, task.finalReport!));
     runGuarded("cancel state persistence", () => this.persist(task));
 
-    if (!controller) this.resolveWaiter(task, this.resultFor(task));
+    if (!controller) this.resolveWaiters(task);
     this.emitChange();
     void this.pump();
     return true;
@@ -1231,7 +1237,7 @@ export class TaskManager {
     const targets = new Set(sessionPaths.map(normalizeSessionPath));
     for (const task of this.list()) {
       const owned = [task.childSessionPath, ...task.attempts.map((attempt) => attempt.sessionPath)].filter(Boolean) as string[];
-      if (owned.some((path) => targets.has(normalizeSessionPath(path))) && isTaskTerminal(task.status) && !this.executions.has(task.taskId)) {
+      if (owned.some((path) => targets.has(normalizeSessionPath(path))) && isTaskTerminal(task.status) && !this.isExecuting(task.taskId)) {
         const reportPaths = [task.reportPath, ...task.attempts.map((attempt) => attempt.reportPath)].filter(Boolean) as string[];
         for (const reportPath of reportPaths) {
           try {
@@ -1418,6 +1424,10 @@ export class TaskManager {
             if (this.active.get(taskId) === controller) this.active.delete(taskId);
             if (this.executions.get(taskId) === execution) this.executions.delete(taskId);
             this.taskOptions.delete(taskId);
+            // All runner outcomes, including exceptions and cancelled retries,
+            // publish only after the previous execution can no longer block or
+            // overwrite an immediate continuation of this same task.
+            this.resolveWaiters(task);
             this.stopActivityWatch();
             this.emitChange();
             void this.pump();
@@ -1728,7 +1738,6 @@ export class TaskManager {
         this.writeReportArtifact(task, report);
         this.scheduleScratchCleanup(task);
         this.persist(task);
-        this.resolveWaiter(task, this.resultFor(task));
         return;
       }
 
@@ -1744,7 +1753,6 @@ export class TaskManager {
         this.writeReportArtifact(task, result.report);
         this.scheduleScratchCleanup(task);
         this.persist(task);
-        this.resolveWaiter(task, this.resultFor(task));
         return;
       }
 
@@ -1839,7 +1847,6 @@ export class TaskManager {
       this.writeReportArtifact(task, task.finalReport);
       this.scheduleScratchCleanup(task);
       this.persist(task);
-      this.resolveWaiter(task, this.resultFor(task));
       return;
     }
 
@@ -1856,7 +1863,6 @@ export class TaskManager {
       this.writeReportArtifact(task, task.finalReport);
       this.scheduleScratchCleanup(task);
       this.persist(task);
-      this.resolveWaiter(task, this.resultFor(task));
     }
   }
 
@@ -1866,7 +1872,6 @@ export class TaskManager {
       task.error ??= message;
       task.updatedAt = new Date().toISOString();
       runGuarded("cancelled task failure persistence", () => this.persist(task));
-      this.resolveWaiter(task, this.resultFor(task));
       return;
     }
     this.followUpChannels.delete(task.taskId);
@@ -1879,7 +1884,6 @@ export class TaskManager {
     runGuarded("failed task report persistence", () => this.writeReportArtifact(task, task.finalReport!));
     this.scheduleScratchCleanup(task);
     runGuarded("failed task state persistence", () => this.persist(task));
-    this.resolveWaiter(task, this.resultFor(task));
   }
 
   private recoverStaleTasks(): void {
@@ -1955,14 +1959,11 @@ export class TaskManager {
     return { task, report };
   }
 
-  private resolveWaiter(task: TaskRecord, result: TaskResult): void {
-    if (isTaskTerminal(task.status)) {
-      this.active.delete(task.taskId);
-      this.taskOptions.delete(task.taskId);
-      this.followUpChannels.delete(task.taskId);
-    }
+  private resolveWaiters(task: TaskRecord): void {
+    this.followUpChannels.delete(task.taskId);
     const waiters = this.waiters.get(task.taskId);
     if (!waiters || waiters.length === 0) return;
+    const result = this.resultFor(task);
     this.waiters.delete(task.taskId);
     for (const waiter of waiters) waiter.resolve(result);
   }
@@ -2015,7 +2016,7 @@ export class TaskManager {
       this.writeReportArtifact(task, task.finalReport);
       this.scheduleScratchCleanup(task);
       this.persist(task);
-      this.resolveWaiter(task, this.resultFor(task));
+      this.resolveWaiters(task);
     }
   }
 

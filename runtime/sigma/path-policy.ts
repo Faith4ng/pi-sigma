@@ -31,18 +31,35 @@ export class WorkspacePolicyError extends Error {
   }
 }
 
-export function canonicalExistingAncestor(inputPath: string): string {
+function resolveFromAncestor(inputPath: string, lookup: (path: string) => string | undefined): string {
   let candidate = resolve(inputPath);
   const missing: string[] = [];
-  while (!existsSync(candidate)) {
+  while (true) {
+    const canonical = lookup(candidate);
+    if (canonical !== undefined) return join(canonical, ...missing.reverse());
     missing.push(basename(candidate));
     const parent = dirname(candidate);
     if (parent === candidate) return resolve(inputPath);
     candidate = parent;
   }
-  let canonical: string;
-  canonical = realpathOrResolve(candidate);
-  return join(canonical, ...missing.reverse());
+}
+
+/** Best-effort identity for sessions and other paths that can disappear. */
+export function canonicalExistingAncestor(inputPath: string): string {
+  return resolveFromAncestor(inputPath, path => existsSync(path) ? realpathOrResolve(path) : undefined);
+}
+
+/** Access checks may append missing components, but an existing link must resolve. */
+export function canonicalAccessPath(inputPath: string): string {
+  return resolveFromAncestor(inputPath, path => {
+    try {
+      // existsSync follows the last link and treats a dangling target as absent.
+      if (!lstatSync(path, { throwIfNoEntry: false }) && dirname(path) !== path) return undefined;
+      return nativeRealpath.native(path);
+    } catch {
+      throw new WorkspacePolicyError(`cannot resolve path segment (inaccessible or broken symlink): ${path}`);
+    }
+  });
 }
 
 export function canonicalPath(inputPath: string): string {
@@ -259,7 +276,7 @@ function resolveAdditionalRoots(
   for (const raw of authorizedPaths) {
     if (!raw.trim()) continue;
     const resolved = isAbsolute(raw) ? raw : resolve(cwd, raw);
-    const canonical = canonicalExistingAncestor(resolved);
+    const canonical = canonicalAccessPath(resolved);
     if (canonical === home) {
       throw new WorkspacePolicyError(`${action} directly to ~ is forbidden, even when explicitly authorized: ${raw}`);
     }
@@ -301,7 +318,7 @@ export function assertPathAllowed(
 ): string {
   let resolved: string;
   try {
-    resolved = action === "write" ? canonicalWritePath(targetPath) : canonicalExistingAncestor(targetPath);
+    resolved = action === "write" ? canonicalWritePath(targetPath) : canonicalAccessPath(targetPath);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     throw new WorkspacePolicyError(

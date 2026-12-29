@@ -77,24 +77,48 @@ test("typecheck does not report success when the compiler exits silently with an
   assert.match(result.stderr, /tsc exited 9/);
 });
 
+function verifierFixture(script: string) {
+  const root = tempDir("sigma-verifier-entry-");
+  for (const dir of ["scripts", "runtime/sigma", "nested/caller", "tmp", "claims"]) mkdirSync(join(root, dir), { recursive: true });
+  for (const name of ["verify-test-temp-clean.ts", "test-process.ts"]) copyFileSync(join(sourceScripts, name), join(root, "scripts", name));
+  writeFileSync(join(root, "package.json"), '{"type":"module"}');
+  writeFileSync(join(root, "runtime/sigma/tab-claims.ts"), "export function tabClaimsDir() { return process.env.FIXTURE_CLAIMS; }\n");
+  writeFileSync(join(root, "scripts/test.sh"), script);
+  const marker = join(root, "marker");
+  const verify = (...args: string[]) => run(process.execPath, [join(root, "scripts/verify-test-temp-clean.ts"), ...args], join(root, "nested/caller"), {
+    ...process.env, TMPDIR: join(root, "tmp"), PI_SIGMA_TMP_ROOT: join(root, "claims"), FIXTURE_CLAIMS: join(root, "claims"), FIXTURE_MARKER: marker,
+  });
+  return { root, marker, verify };
+}
+
 for (const status of [0, 7]) {
   test(`the real zero-leak verifier runs from a subdirectory and preserves suite status ${status}`, async () => {
-    const root = tempDir("sigma-verifier-entry-");
-    for (const dir of ["scripts", "runtime/sigma", "nested/caller", "tmp", "claims"]) mkdirSync(join(root, dir), { recursive: true });
-    for (const script of ["verify-test-temp-clean.ts", "test-process.ts"]) copyFileSync(join(sourceScripts, script), join(root, "scripts", script));
-    writeFileSync(join(root, "package.json"), '{"type":"module"}');
-    writeFileSync(join(root, "runtime/sigma/tab-claims.ts"), "export function tabClaimsDir() { return process.env.FIXTURE_CLAIMS; }\n");
-    writeFileSync(join(root, "scripts/test.sh"), `printf '%s' "$PWD" > "$FIXTURE_MARKER"\nexit ${status}\n`);
-    const marker = join(root, "suite-cwd");
-    const result = await run(process.execPath, [join(root, "scripts/verify-test-temp-clean.ts")], join(root, "nested/caller"), {
-      ...process.env, TMPDIR: join(root, "tmp"), FIXTURE_CLAIMS: join(root, "claims"), FIXTURE_MARKER: marker,
-    });
+    const { root, marker, verify } = verifierFixture(`printf '%s' "$PWD" > "$FIXTURE_MARKER"\nexit ${status}\n`);
+    const result = await verify();
     assert.equal(result.status, status, result.stdout + result.stderr);
     assert.equal(readFileSync(marker, "utf8"), root);
     assert.match(result.stdout, /new test temp directories leaked: 0/);
     assert.match(result.stdout, /new claim files left in .*: 0/);
   });
 }
+
+test("isolated verification catches nested runtime files without following links or deleting existing data", async () => {
+  const { root, marker, verify } = verifierFixture(`set -eu
+printf '%s' "$TMPDIR" > "$FIXTURE_MARKER"
+mkdir -p "$TMPDIR/pi-sigma/state/session" "$TMPDIR/pi-sigma/pane"
+touch "$TMPDIR/pi-sigma/state/session/task.json" "$TMPDIR/pi-sigma/pane/prompt.md"
+ln -s "$FIXTURE_CLAIMS" "$TMPDIR/pi-sigma/link"
+test "$PI_SIGMA_TMP_ROOT" = "$TMPDIR"
+`);
+  const sentinel = join(root, "claims", "existing.json");
+  writeFileSync(sentinel, "existing");
+  const result = await verify("--isolated");
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /isolated runtime files left: 3/);
+  assert.match(result.stderr, /leak detected/);
+  assert.equal(existsSync(readFileSync(marker, "utf8")), false);
+  assert.equal(readFileSync(sentinel, "utf8"), "existing");
+});
 
 test("the shell entry checks drift, then types, then forwards focused arguments without npm", async () => {
   const root = tempDir("sigma-shell-entry-");

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { existsSync, rmdirSync } from "node:fs";
 import { join } from "node:path";
 import { tempDir, test } from "./temp-dir.ts";
 import registerPiSigma from "../index.ts";
 import { hostState } from "../runtime/sigma/host-runtime.ts";
 import { FileLease } from "../runtime/sigma/file-lease.ts";
+import { sigmaStateDir } from "../runtime/modules/subagent/storage.ts";
 
 function api() {
   const handlers = new Map<string, Function[]>();
@@ -57,6 +59,8 @@ test("a parent-session lease conflict at session_start becomes a warning notice"
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
+    const state = sigmaStateDir(root);
+    if (existsSync(state)) rmdirSync(state);
   });
 
   await assert.doesNotReject(() => extension.emit("session_start", {}, ctx));

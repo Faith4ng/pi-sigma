@@ -150,8 +150,9 @@ export async function launchBuild(
   const spec = normalizeInput(input);
   const tmux = findExecutable("tmux", tmuxPath);
   const context = detectContext();
-  if (!context.available || !context.socketPath || !context.workspaceId) {
-    throw new Error("Pi Sigma Build requires a managed Herdr workspace; nothing was started");
+  if (!context.available || !context.socketPath || !context.workspaceId?.trim()) {
+    const reason = context.reason ?? "HERDR_WORKSPACE_ID is unset";
+    throw new Error(`Requires a managed Herdr workspace (${reason}). Nothing was started.`);
   }
   const identity = socketIdentity(context.socketPath);
   const herdr = new Herdr(context);

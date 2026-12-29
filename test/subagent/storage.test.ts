@@ -5,9 +5,17 @@
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { TestContext } from "node:test";
 import { tempDir, test } from "../temp-dir.ts";
 import { StateStore } from "../../runtime/modules/subagent/storage.ts";
 import { SIGMA_VERSION, type TaskRecord } from "../../runtime/modules/subagent/types.ts";
+
+function fixtureStore(t: TestContext, root: string): StateStore {
+  const store = new StateStore(root);
+  // The hashed ledger lives outside the tempDir-managed workspace.
+  t.after(() => rmSync(store.dir, { recursive: true, force: true }));
+  return store;
+}
 
 function ledgerTask(root: string, taskId: string, attempts: Array<Record<string, unknown>>): TaskRecord {
   const now = "2026-09-01T12:00:00.000Z";
@@ -29,10 +37,10 @@ function ledgerTask(root: string, taskId: string, attempts: Array<Record<string,
   };
 }
 
-test("Phase 1/1.5 keep ledger version 1 and load records with no liveness fields", () => {
+test("Phase 1/1.5 keep ledger version 1 and load records with no liveness fields", (t) => {
   assert.equal(SIGMA_VERSION, 1, "pane and generation liveness are runtime-only and need no schema bump");
   const root = tempDir("pi-sigma-storage-phase1-compat-");
-  const store = new StateStore(root);
+  const store = fixtureStore(t, root);
   mkdirSync(store.dir, { recursive: true });
   const task = ledgerTask(root, "pre-pane-liveness", [
     { attemptId: "a1", sessionId: "s1", status: "failed", retryable: false },
@@ -49,9 +57,9 @@ test("Phase 1/1.5 keep ledger version 1 and load records with no liveness fields
   assert.equal(Object.hasOwn(loaded.tasks[task.taskId]!, "generating"), false);
 });
 
-test("a legacy idle_timeout failure kind is mapped to wall_timeout on load", () => {
+test("a legacy idle_timeout failure kind is mapped to wall_timeout on load", (t) => {
   const root = tempDir("pi-sigma-storage-legacy-");
-  const store = new StateStore(root);
+  const store = fixtureStore(t, root);
   const task = ledgerTask(root, "legacy-idle", [
     { attemptId: "a1", sessionId: "s1", status: "failed", failureKind: "idle_timeout", exitCode: 124, retryable: false },
   ]);
@@ -74,9 +82,9 @@ test("a legacy idle_timeout failure kind is mapped to wall_timeout on load", () 
   assert.equal(restored.attempts[0].exitCode, 124);
 });
 
-test("unknown failure kinds are dropped without crashing the load", () => {
+test("unknown failure kinds are dropped without crashing the load", (t) => {
   const root = tempDir("pi-sigma-storage-unknown-");
-  const store = new StateStore(root);
+  const store = fixtureStore(t, root);
   mkdirSync(store.dir, { recursive: true });
   const state = {
     version: SIGMA_VERSION,
@@ -95,9 +103,9 @@ test("unknown failure kinds are dropped without crashing the load", () => {
   assert.equal(restored.attempts[0].error ?? "", "");
 });
 
-test("a ledger with no legacy kinds round-trips unchanged", () => {
+test("a ledger with no legacy kinds round-trips unchanged", (t) => {
   const root = tempDir("pi-sigma-storage-clean-");
-  const store = new StateStore(root);
+  const store = fixtureStore(t, root);
   const task = ledgerTask(root, "clean", [
     { attemptId: "a1", sessionId: "s1", status: "failed", failureKind: "wall_timeout", exitCode: 124, retryable: false },
   ]);
@@ -105,6 +113,4 @@ test("a ledger with no legacy kinds round-trips unchanged", () => {
   const onDisk = JSON.parse(readFileSync(store.taskPath(task.taskId), "utf8"));
   assert.equal(onDisk.task.attempts[0].failureKind, "wall_timeout");
   assert.equal(store.load().tasks[task.taskId]?.attempts[0].failureKind, "wall_timeout");
-  rmSync(store.dir, { recursive: true, force: true });
-  rmSync(root, { recursive: true, force: true });
 });

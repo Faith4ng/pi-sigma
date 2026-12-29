@@ -1,6 +1,6 @@
 # Pi Sigma 原生 Linux 接力开发与验收
 
-支持范围为 Windows 11 和原生 Linux。本次开发和定向回归在 Windows 11 完成，**Linux 物理机尚未验收**。接手后先复现定向检查，再测进程、权限和终端集成。请把实测环境和结果填在文末。
+支持范围为 Windows 11 和原生 Linux。Windows 11 的交接基线见第 3 节。2026-12-29 已在原生 NixOS 物理机完成定向验收、独立副本全量测试，以及单独授权的 Herdr、tmux 和模型验收。[环境、结果和跳过项见第 6 节](#linux-results)。
 
 ## 1. 从远端接收源码
 
@@ -66,6 +66,12 @@ node scripts/check.ts test/job/reload.test.ts test/sigma/process-identity.test.t
 node scripts/check.ts test/sigma/platform.test.ts test/subagent/pane-launch.test.ts
 ```
 
+Linux 接手后可用以下命令一次复跑跨平台回归与第 4 节 A、B 的定向用例。入口按文件去重，并补查父会话租约冲突、子任务边界、调度收尾和探针清理。测试只用本地夹具，Linux 上会执行临时项目里的 npm 脚本及限时测试进程。请单独核对失败、取消和跳过数。
+
+```bash
+node scripts/check.ts --linux-handoff
+```
+
 ## 3. Windows 11 侧已验证的范围
 
 - 本机 Node.js 22.24.0，托管 Pi 1.12.0。验证了 Windows PowerShell 和 PowerShell 7.7 对中文、空格、引号及特殊字符的参数处理。使用临时目录测试了目录联接、私有运行环境、文件替换和本机命名管道。
@@ -78,7 +84,7 @@ node scripts/check.ts test/sigma/platform.test.ts test/subagent/pane-launch.test
 
 ### A. 进程和文件
 
-Windows 上保留为跳过的四项都在 `test/subagent/fixer-exec.test.ts`。Linux 上应实际执行。逐项核对，不能把跳过算作通过。
+Windows 交接基线上跳过的四项都在 `test/subagent/fixer-exec.test.ts`。Linux 上应实际执行。逐项核对，不能把跳过算作通过。
 
 1. PID 已复用且启动时间不同，`reapTracked` 不发送信号。
 2. 启动时间一致时，能向已跟踪的测试进程发送信号。
@@ -110,21 +116,27 @@ node scripts/check.ts test/reviewer/reviewer-manager.test.ts \
 
 ### C. 额外验收
 
-按[维护约定](./MAINTENANCE.md#4-维护与验证约定)，**全量套件和真实验收由用户另行明确安排**。以下为后续入口。Bash 验证会在本项目 `node_modules` 内重建 SDK 链接。使用独立的测试会话、工作目录和可回收的任务。测试会在临时目录创建链接、脚本和进程。若系统限制创建链接或临时目录挂载为 `noexec`，先记录环境限制，再选择合适的隔离目录复测。
+按[维护约定](./MAINTENANCE.md#4-维护与验证约定)，**全量套件和真实验收由用户另行明确安排**。Bash 验证会在当前副本的 `node_modules` 内重建 SDK 链接。使用独立的测试会话、工作目录和可回收的任务。临时目录需允许创建链接和执行脚本。本地 TLS 测试用 OpenSSL 签发临时证书。
 
 ```bash
+command -v openssl
 bash scripts/link-pi-types.sh
-bash scripts/test.sh
+node scripts/verify-test-temp-clean.ts --isolated
 ```
 
-真实终端测试要先确认当前目录就是 Pi 实际加载的包，Herdr 工作区已设置 `HERDR_ENV=1`、`HERDR_SOCKET_PATH` 和 `HERDR_WORKSPACE_ID`。Linux 使用 POSIX shell。首条命令只在 tmux 路径为可执行绝对路径时运行。
+`--isolated` 为本次全量测试新建专用临时目录，检查新增的测试目录、标签页认领文件和 `pi-sigma` 下的残留文件及链接，结束时回收本次专用目录。省略此选项时只比较测试目录和认领文件的前后差异。
+
+真实终端测试时确认 Pi 加载的是待验收代码。下面的脚本显式指定本副本的入口，无需替换日常 Pi 包。请在专用 Herdr 工作区的唯一标签页运行，确认 `HERDR_ENV=1`、`HERDR_SOCKET_PATH` 和 `HERDR_WORKSPACE_ID` 已由 Herdr 设置。Linux 使用 POSIX shell。若给父 Pi 指定了 `TMPDIR`，新标签页的 shell 启动文件须保留显式传入的值。
 
 ```bash
-node scripts/probe-builds.ts "$(command -v tmux)"
+node scripts/probe-builds.ts "$(command -v tmux)" --check-focus
 node scripts/probe-pane-runner.ts
+node scripts/verify-pane-resume.ts
 ```
 
-第一条使用独立 Pi、真实 Herdr 和 tmux，不调用模型。检查重连、取消、结果持久化及不误关聚焦标签页。第二条**会调用真实模型并可能产生费用**。检查 shell 就绪只重试无副作用探测、启动命令只发送一次、收到的 pane 与 tab 属于目标工作区、取消只回收本次创建的资源。其他探针见 [README 验证入口](../README.md#验证)。
+第一条要求 tmux 路径为可执行绝对路径，使用独立 Pi、真实 Herdr 和 tmux，不调用模型。`--check-focus` 会主动聚焦一个测试页，验证完成时仍保留该页。省略该参数只测试后台行为。后两条**会调用真实模型并可能产生费用**。核对 shell 就绪只重试无副作用探测、启动命令只发送一次、pane 与 tab 属于目标工作区、取消只回收本次创建的资源。续跑须沿用会话文件和 ID，每轮只有一条用户消息。
+
+Reviewer 可在对应版本的独立副本中运行离线验收。先在副本内链接匹配的 Pi SDK。Pi 1.11.0 运行 `python3 scripts/reviewer_fixture.py`，Pi 1.12.0 运行 `python3 scripts/reviewer_fixture.py unsupported-1.12`。这两条命令各自创建隔离的 Herdr 会话并使用模拟模型。其他探针见 [README 验证入口](../README.md#验证)。
 
 ## 5. 改动位置和结果记录
 
@@ -138,9 +150,63 @@ node scripts/probe-pane-runner.ts
 
 本轮检查了 `runtime` 中的 97 个 TypeScript 文件，未发现公共层反向静态导入业务模块，也未发现缺失的静态相对导入目标。跨模块能力放在 `runtime/sigma`，业务模块保留各自的授权、回收、报告和独占写入策略。遇到问题先保存脱敏失败输出、操作系统和工具版本、实际加载路径以及复现命令。区分代码失败、依赖缺失和权限不足。回退时保留在途任务及其证据，切回先前可用的源码副本，不清空台账、不重复派发。
 
-| 验收组 | 原生 Linux 结果 | 需要留下的证据 |
-|---|---|---|
-| 环境与定向回归 | 待执行 | 主机、Node、Pi、命令及通过、失败、跳过数 |
-| 四项进程回收、目录和 npm 守卫 | 待执行 | 四项实际运行结果、权限与拒绝原因 |
-| Job 与 Reviewer 定向测试 | 待执行 | 重载、截止时间、版本及身份检查 |
-| 完整套件、真实 Herdr、tmux 和模型 | 未安排 | 分别记录授权范围、执行结果及未测原因 |
+<a id="linux-results"></a>
+
+## 6. 2026-12-29 原生 Linux 验收记录
+
+使用普通用户在 NixOS 26.05、Linux 7.3.0 x86_64 上运行。`systemd-detect-virt` 返回 `none`，`/proc/self/stat` 可读，默认 `umask` 为 `0022`。Node.js 24.21.0、npm 11.19.0、托管 Pi 1.12.0、Herdr 0.9.5、tmux 3.7b 均可定位。包内 `npm-script-shell.sh` 在 Git 中为 `100755`，工作树中为 `0755`。
+
+开发副本从 `d0df514` 快进到 `aabffad`，验收期间再快进到 `b636706`。通过 `npm ci --ignore-scripts` 安装锁定依赖，定向检查入口直接读取托管 SDK。`pi list` 指向 `~/.pi/agent/git/github.com/Faith4ng/pi-sigma`，该副本仍在 `d0df514`。以下结果来自开发工作树及其独立测试副本，没有替换日常安装或操作已有会话。
+
+### 定向检查
+
+初次接手 `aabffad` 时，`--portable` 的 662 项、A 组的 82 项、Job 的 48 项、Reviewer 的 53 项均通过，失败、取消、跳过均为 0。随后补充下列回归。分组之间有相同用例，不能直接相加。
+
+| 检查范围 | 通过 | 失败 | 取消 | 跳过 |
+|---|---:|---:|---:|---:|
+| `node scripts/check.ts --linux-handoff`，59 个文件去重汇总 | **840** | **0** | **0** | **0** |
+| `node scripts/check.ts --portable`，47 个文件 | 671 | 0 | 0 | 0 |
+| 第 4 节 A 组进程、文件和 npm | 90 | 0 | 0 | 0 |
+| 第 4 节 B 组 Job | 51 | 0 | 0 | 0 |
+| 第 4 节 B 组 Reviewer | 53 | 0 | 0 | 0 |
+| 中文、空格和 `#` 路径的独立源码副本，`--linux-handoff` | 840 | 0 | 0 | 0 |
+
+特殊路径副本只复制 Git 跟踪的工作树文件，离线安装锁定依赖，未链接 Pi SDK，结束后已回收。先用 9 个文件的 83 项测试核对路径处理，最后又在同类新副本中跑完 59 个文件的定向检查。
+
+### 复现与修复
+
+- **进程和租约**。原四项在 Linux 均实跑。用测试进程验证启动时间不匹配时不发送信号，匹配时能终止，超时可回收脱组孙进程，正常退出后后台进程消失。另复现了组长以 0 退出、后台进程继承管道时误报 `timeout`。现在从组长退出时开始回收并保留尾部输出。忽略 `SIGTERM` 的测试进程在 5 秒宽限后被强停，取消原因仍为 `aborted`。模拟 PID 复用后未向新属主发送强停信号。修复了损坏租约被当作可回收的情况，无法核实的记录保留原文。
+- **文件与 npm**。私有目录为 `0700`，文件为 `0600`。拒绝非私有目录、链接替身及重复创建。模拟 `fsync` 失败后旧文件原样保留，未留下暂存文件。读取与脚本检查原先会放过失效链接，现在拒绝断链、循环链接和未授权的越界目标。真实 npm 在临时项目内运行 `test` 和 `run verify`，只执行两次主体，参数逐字保留。受阻脚本以 126 退出，首条命令也未执行。缺失或不可执行的包装脚本在查询配置前即被拒绝。
+- **Job**。修复了注册时 `/proc` 不可读导致本地历史结果也不可见的问题。在隔离环境分别模拟 `/proc` 不可读、缺 tmux、缺 Herdr 环境或工作区。新提交均在创建台账前拒绝，同会话可查看已保存结果，异属主不能接管。另在同一 Node 进程内加载 `d0df514` 的旧 Job 代码，用临时台账和模拟启动器交给新版。build 和 job 各启动一次，重载间隙写入的结果各通知和回唤一次，再次重载无重放。默认额外观察窗口分别为 8 秒、36.5 秒，执行截止时间不变。
+- **子任务和检索**。补齐 `/live` 详情与纯文本的尝试次数，核对模型、续跑计数和本轮耗时。状态、收割和推送不沿用上一轮的自报或等待时间。`b636706` 的收尾窗口用例验证通道关闭后即拒绝追加消息。Librarian 在私有 Unix 套接字上验证请求、拒绝过宽的授权文件权限，断开或取消时中止处理并清理本次通道。
+- **Reviewer**。协议、身份、票据和只读证据约束通过定向检查。托管 Pi 1.12.0 下即便提供用量接口也拒绝 Reviewer，三种普通角色均未被这一检查拦截。没有更换 SDK 或放宽版本条件。
+
+### 独立副本全量测试
+
+复制 Git 跟踪的工作树文件并逐个核对 SHA-256，使用独立 `TMPDIR`，离线安装锁定依赖。仅在副本中链接 Pi 1.12.0 的 SDK。通过 `node scripts/verify-test-temp-clean.ts --isolated` 调用 `bash scripts/test.sh`，检查角色生成文件、类型和 93 个测试文件。
+
+首轮两项代理传输测试报 `spawn openssl ENOENT`。在测试进程的 `PATH` 中加入本机已有的 OpenSSL 3.6.5 后，本地传输测试 9 项全过。最终全量共 **1,187 项，通过 1,185 项，失败 0 项，取消 0 项，跳过 2 项**。跳过项是默认关闭的 Exa REST 和 Pi MCP 外部搜索。
+
+旧检查器只比较顶层测试目录和认领文件。另查独立副本时发现单轮定向测试留下 4 份提示文件和 16 份模拟台账。已修复对应夹具，并补充快照和会话状态目录的清理。新检查器逐层检查专用运行目录，计入符号链接本身，跳过链接目标。最终全量检查新增测试目录、认领文件、运行目录残留文件及链接均为 0。定向复测也未留下任务专属目录。
+
+### 真实终端与模型
+
+在独立 HOME、命名会话和专用 Herdr 套接字上运行，探针显式加载测试副本。构建和 Reviewer 夹具不请求在线模型。普通子任务使用已配置的 `deepseek/deepseek-flash`，只向模型发送临时空项目的合成任务。
+
+| 实测入口 | 结果和直接证据 |
+|---|---|
+| `probe-builds.ts`，带 `--check-focus` | 6 组通过。父 Pi 退出后重连不重跑，保留退出码 17 和日志。另验收正常完成、显式保留、聚焦保护、超时和主动取消。未设置 `keepTab` 的聚焦任务完成后仍在，关闭测试页后焦点回到父页。 |
+| `probe-pane-runner.ts` | 20/20。短任务和追加指令任务分别有 1、2 条用户消息。解析计数与原始记录一致。确认投递后取消，回收后仅剩父标签页，无子代理、认领文件或写入锁。 |
+| `verify-pane-resume.ts` | 两轮共 2 条用户消息，会话文件和 ID 不变，2 次尝试、1 次续跑。第二轮取回首轮的数字，本轮耗时 3 秒，临时目录与租约均已清理。 |
+| `reviewer_fixture.py`，Pi 1.11.0 | 独立 SDK 副本、真实 Pi 终端、Herdr 协议 22 和离线 `faux` 模型，19/19。覆盖正向派发、拒绝结论、引文修复、越权拒绝、撤销、断线和清理。 |
+| `reviewer_fixture.py unsupported-1.12`，Pi 1.12.0 | 版本拒绝通过。没有发布 Reviewer 端口，嵌套派发返回版本限制，没有接单回执或子标签页。 |
+
+真实终端暴露了三处需要回归的边界。
+
+- **手动关闭已完成的标签**。初跑后有两份写入锁残留。看不到代理时，现在会查询确切的标签 ID，只有明确返回 `tab_not_found` 才按已关闭处理。标签仍在或查询失败时保留租约。
+- **首轮完成后立即续跑**。原先 `awaitTerminal` 已返回，旧的执行记录尚未释放，`revive` 会被拒绝。现在统一在执行槽释放后通知等待者，取消期间才加入的等待者也能拿到最终报告。运行中仍禁止续跑，`collect` 仍为非阻塞读取。
+- **父子临时目录不一致**。独立探针使用新的 `TMPDIR` 时，常驻 Herdr 服务原有的目录导致孩子拒绝父端的任务路径。两次无提示启动对照复现。现在向带任务目录的标签传递父端已校验的系统临时目录，子端仍拒绝其他目录。复测两种路径都能启动并进入就绪状态。
+
+### 范围限制
+
+本轮没有在 Windows 11 上复跑，没有使用在线模型进行 Reviewer 语义审查。未启用两项外部 Exa 搜索，也未执行 README 中所有其他可选模型探针。本机 PATH 未找到 `bwrap`，未安装额外系统工具，Fixer 仍无内核级隔离。

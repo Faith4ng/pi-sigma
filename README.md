@@ -19,7 +19,7 @@
 | 子代理新建和续跑 | Herdr 工作区、命名管道、PowerShell 和可用的 Pi 启动命令 | Herdr 工作区、Unix 套接字、POSIX shell 和可用的 Pi 启动命令 |
 | Fixer `run` | 工作区 Node 脚本和白名单中的原生只读工具。拒绝需要 POSIX 脚本守卫的 npm 调用 | 同一白名单，支持受保护的 npm 脚本 |
 | Librarian `web_search` | 用户临时目录下的授权文件和本地命名管道 | 私有授权文件和 Unix 套接字 |
-| `sigma_build`、`sigma_job` | 明确提示需要 Linux，拒绝启动 | 需要持久化父会话、可读的 `/proc`、tmux 和 Herdr |
+| `sigma_build`、`sigma_job` | 明确提示需要 Linux，拒绝启动 | 启动需要持久化父会话、可读的 `/proc`、tmux 和 Herdr。缺少运行依赖时仍可查看本会话已保存的结果 |
 | [Reviewer](./docs/reviewer-runtime.md) | 不开放 | 仅开放给满足身份核验和权限条件的托管 Pi 1.11.0 |
 
 两端都需要 Node.js ≥22.19.0 和已安装的 Pi。以下命令从仓库根目录执行。已有 Git 或本地注册的用户先用 `pi list` 核对实际加载路径，避免重复登记。`npm ci` 会重建本机依赖，跨系统交接时只传源码和锁文件。
@@ -204,7 +204,7 @@ frontmatter 的 `tools` 是**唯一真相源**——它同时决定 `--tools` �
 两端都只接收通过白名单检查的 argv，使用 `shell: false`。它会保留必要的 `PATH`、用户、语言、时区和终端变量，同时把 `HOME`、`TMPDIR` 和 npm 缓存指向任务的私有目录。Git 使用系统空设备作为全局配置，禁用系统配置和交互提示。仅执行 Herdr 读取时转交 `HERDR_SOCKET_PATH`。
 
 - **Windows 11** 直接启动当前 Node 或 PATH 中的原生 `.exe`，不借助 `cmd.exe` 执行脚本。保留 `SystemRoot`、`WINDIR`，把 `USERPROFILE`、`APPDATA`、`LOCALAPPDATA`、`TEMP` 和 `TMP` 指向私有工作区。超时或取消时仅通过仍有效的直接子进程句柄停止命令，不能保证回收脚本自行派生的所有后台进程。文件访问权限由所在用户目录的 ACL 控制。请使用个人临时目录，避免共享可写目录。
-- **Linux** 把命令放入独立进程组，超时、取消或组长退出后先发 `SIGTERM`，5 秒后再发 `SIGKILL`。对自行 `setsid()` 的后代尽力通过 `/proc` 启动时间核对身份后回收。私有目录权限为 `0700`，授权文件为 `0600`。
+- **Linux** 把命令放入独立进程组。超时、取消或组长退出时开始回收，先发 `SIGTERM`，必要时在 5 秒后强停。对自行 `setsid()` 的后代尽力通过 `/proc` 启动时间核对身份后回收。组长退出后停止命令计时，继续读取输出。若后台进程仍占用管道，最多再等 6.5 秒，并在结果中标明输出截断。私有目录权限为 `0700`，授权文件为 `0600`。
 
 重定向环境变量不能阻止程序用绝对路径读写其他文件，工作区脚本仍拥有当前用户的系统权限。
 
@@ -307,9 +307,8 @@ modelFallbacks:
    在 pane 进程目录执行。两者历史上确实分家过（fixer 改一棵树、验另一棵），现由 `task-manager.ts`
    钉成同值，子侧守卫再比对 `PI_SIGMA_WORKSPACE_ROOT` 做一致性自检，不一致就一次性告警
    （`runtime/child/access-guard.ts`），不再依赖人跑 grep 才能发现。
-2. **根内的 symlink 会被判越界**：授权比较走 canonical（会跟随 symlink），所以 `node_modules/...`
-   这类指向仓库外的 symlink 目录读不到。拒绝报文现在会直接给出 realpath 并提示用 `authorizedPaths`
-   显式授权它——**不放宽默认判定是刻意选择**，放宽等于允许 symlink 把请求带出围栏。
+2. **读取按链接的实际目标核验**。指向未授权目录的链接（如仓外的 `node_modules/...`）会被拒绝，提示中会给出实际路径及 `authorizedPaths` 用法。
+   失效或循环链接不能用于读取、额外路径授权或 Fixer 的 Node 脚本。脚本路径及实际目标都必须留在工作区内。写入路径的任何一段都不能是符号链接。
 3. **敏感文件与不可写区域优先于授权根**：孩子不得读写 `.env*`、private key、credentials/secrets、
    database/log、`.ssh` 等敏感路径；目录 `grep` 必须给 narrowing `glob`，`grep`/`find` 的 catch-all 或
    sensitive pattern 会被拒。拒绝报文区分“实际路径被禁止”与“搜索模式无法证明安全”，后者给出窄查询建议，
@@ -542,7 +541,7 @@ path-policy 一律保留，`accept` 只作用于弹窗本身，不会放宽角�
 
 ## 验证
 
-以下是可选验证入口；代理仅在用户明确要求后执行，不因修改代码而自动运行。未覆盖的验收范围见 [TODO](./TODO.md)，已完成证据见[历史归档](./docs/HISTORY.md#verification)，探针夹具约定见[维护说明](./docs/MAINTENANCE.md#probe-fixtures)。
+以下是可选验证入口，代理仅在用户明确要求后执行。原生 Linux 的实测环境、结果与未执行范围见[交接记录](./docs/LINUX-HANDOFF.md#linux-results)，其他验收证据见[历史归档](./docs/HISTORY.md#verification)，探针夹具约定见[维护说明](./docs/MAINTENANCE.md#probe-fixtures)。
 
 **两端通用的定向检查**直接读取 `~/.pi/agent/install/current-version`，也可用 `PI_MANAGED_INSTALL_ROOT` 指向包含此文件的安装目录。验证过程不改写安装目录和 `node_modules`，不启动真实 Herdr 或调用模型。`package.json` 中的 `typecheck` 也转发到此入口。仓库没有 `npm test` 别名。
 
@@ -552,18 +551,22 @@ node scripts/check.ts --portable
 node scripts/check.ts test/sigma/platform.test.ts test/job/reload.test.ts
 ```
 
-第一条检查角色档案和 TypeScript，第二条追加跨平台回归，第三条只追加列出的测试文件。Windows 11 上缺少 Linux 进程接口的用例会标记跳过。完整套件和真实验收需单独安排。
+第一条检查角色档案和 TypeScript，第二条追加跨平台回归，第三条只追加列出的测试文件。Windows 11 上缺少 Linux 进程接口的用例会标记跳过。Linux 的 npm 用例在私有临时项目内执行本地脚本。
 
-**原生 Linux 的补充入口**保留 Bash 验证流程。以下检查不调用模型，最后一条会创建真实的 Herdr 标签页和 tmux 会话。
+在原生 Linux 上执行 `node scripts/check.ts --linux-handoff` 可以一次复跑[交接清单](./docs/LINUX-HANDOFF.md)的定向检查，覆盖 `--portable` 及进程、权限、子任务、Job 和 Reviewer 的补充用例。完整套件和真实验收需单独安排。
+
+**原生 Linux 的补充入口**保留 Bash 验证流程。全量测试使用 `openssl` 生成本地 TLS 测试证书，建议先在独立工作副本中确认它在 `PATH` 内。以下检查不调用在线模型，最后一条会创建真实的 Herdr 标签页和 tmux 会话。
 
 ```bash
 bash scripts/link-pi-types.sh
 bash scripts/test.sh              # 角色漂移检查 + typecheck + 单测
 bash scripts/test.sh test/job/*.test.ts  # 示例：只跑 Job 组单测，仍检查角色漂移和类型
-node scripts/verify-test-temp-clean.ts # 运行完整验证链路并检查新增临时目录／共享 claim 泄漏
+node scripts/verify-test-temp-clean.ts --isolated # 全量验证并检查测试目录、认领文件和运行目录中的残留文件
 bash scripts/check-install.sh     # 安装态校验（packages 登记 + 入口存在 + 无旧残留）
 node scripts/probe-builds.ts /absolute/path/to/tmux # 真实 Herdr + 独立测试 Pi，只执行无模型的短命令
 ```
+
+构建探针增加 `--check-focus` 可验证任务结束时保留聚焦标签页。该选项要求专用工作区内仅有发起测试的标签页。Reviewer 的独立终端验收按 [Linux 交接清单](./docs/LINUX-HANDOFF.md#c-额外验收)选择与 Pi 版本匹配的离线场景。
 
 调真模型、真开 pane（会花用量，逐条按需跑）：
 
@@ -575,7 +578,7 @@ env PI_SIGMA_PANE_LIVENESS_AFTER_MS=0 PI_SIGMA_GENERATION_BRIDGE=0 node scripts/
 node scripts/probe-blocked.ts        # 23 项：等待标签 / 通知预算 / ⏸ / 谁能写标签
 node scripts/probe-interrupt.ts      # 父侧与真人 ESC 中断验收
 node scripts/probe-agent-state.ts    # 孩子状态上报（herdr lamp）
-node scripts/verify-pane-resume.ts   # resume 续跑同一 transcript，恰好一次投递
+node scripts/verify-pane-resume.ts   # 立即续跑同一会话，核对每轮投递次数、尝试次数和本轮耗时
 node scripts/verify-pane-manager.ts  # TaskManager 驱动 pane：duplicate guard、lamp、父子链接
 ```
 

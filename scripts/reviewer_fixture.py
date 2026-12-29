@@ -151,7 +151,7 @@ def run(scenario):
         (f.cwd / 'src/main.ts').write_text(entry)
         f.start(SIGMA / 'test/fixtures/reviewer.ts', 'read,grep,find,ls,subagent,review_probe')
         f.enter('parent-only-marker')
-        if scenario in ['denied', 'forged']:
+        if scenario in ['denied', 'forged', 'unsupported-1.12']:
             f.wait('Verified refusal')
             assert len(f.focused()) == 1 and not (f.base / 'receipt.json').exists()
             print('PASS', scenario, flush=True)

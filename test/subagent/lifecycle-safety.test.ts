@@ -4,8 +4,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { tempDir, test } from "../temp-dir.ts";
 import { FileLease, ownerAlive, processStartTime } from "../../runtime/sigma/file-lease.ts";
@@ -134,10 +134,20 @@ test("single-writer leases reject a second process and reclaim a confirmed dead 
 test("a corrupt lease is unknown ownership, never permission to overwrite", () => {
   const root = tempDir("sigma-lease-corrupt-"), identity = join(root, "session.jsonl");
   const lease = FileLease.acquire("transcript writer", identity, root);
-  writeFileSync(lease.path, "corrupt owner");
-  assert.throws(() => FileLease.acquire("transcript writer", identity, root), /unknown/);
+  const valid = JSON.parse(readFileSync(lease.path, "utf8"));
+  for (const entry of [
+    "corrupt owner",
+    JSON.stringify({ ...valid, pid: 2 ** 54 }),
+    JSON.stringify({ ...valid, startTime: 123 }),
+    JSON.stringify({ ...valid, startTime: "unreadable" }),
+    JSON.stringify({ ...valid, token: "" }),
+  ]) {
+    writeFileSync(lease.path, entry);
+    assert.throws(() => FileLease.acquire("transcript writer", identity, root), /unknown/);
+    assert.equal(readFileSync(lease.path, "utf8"), entry);
+  }
   lease.release();
-  assert.equal(readFileSync(lease.path, "utf8"), "corrupt owner");
+  assert.equal(existsSync(lease.path), true);
 });
 
 test("history viewing copies the transcript to a new identity and cannot append to its source", async () => {
@@ -153,7 +163,10 @@ test("history viewing copies the transcript to a new identity and cannot append 
     assert.ok(readFileSync(snapshot, "utf8").endsWith(body));
     appendFileSync(snapshot, '{"type":"model_change"}\n');
     assert.equal(readFileSync(path, "utf8"), raw);
-  } finally { rmSync(snapshot); }
+  } finally {
+    rmSync(snapshot);
+    rmdirSync(dirname(snapshot));
+  }
 });
 
 test("transcript handover refuses active, human, failed-close and unconfirmed writers", async () => {
@@ -337,7 +350,7 @@ for (const stage of ["tab creation", "startup", "delivery", "wall budget"] as co
       __testOnly.herdrFactory = null; __testOnly.socketFactory = null;
       if (previousTmp === undefined) delete process.env.PI_SIGMA_TMP_ROOT; else process.env.PI_SIGMA_TMP_ROOT = previousTmp;
     });
-    const running = runPaneChild({ role: "explorer", prompt: "fixture", name: "fixture", cwd: root,
+    const running = runPaneChild({ role: "explorer", prompt: "fixture", name: "fixture", cwd: root, scratchRoot: join(root, "scratch"),
       parentSessionPath: join(root, "parent.jsonl"), sessionDir: root, sessionId: randomUUID(), attemptId: randomUUID(),
       taskId: randomUUID(), signal: controller.signal, timeoutSeconds: stage === "wall budget" ? 0.05 : 5 });
     await entered.promise;

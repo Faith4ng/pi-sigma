@@ -36,6 +36,7 @@ import type { ReviewerDispatch } from "../reviewer/extension.ts";
 import { deliveredReportRounds, reportRoundKey } from "./result-delivery.ts";
 import {
   automaticReadRoots,
+  canonicalAccessPath,
   canonicalExistingAncestor,
   isWithin,
   resolveAccessRoot,
@@ -1240,7 +1241,7 @@ async function authorizeChildPaths(
   const home = canonicalExistingAncestor(homedir());
   const temp = safeTempRoot();
   for (const raw of requestedPaths) {
-    const target = canonicalExistingAncestor(resolve(ctx.cwd, raw));
+    const target = canonicalAccessPath(resolve(ctx.cwd, raw));
     if (target === home) {
       throw new WorkspacePolicyError(`${accessKind} directly to ~ is forbidden: ${raw}`);
     }

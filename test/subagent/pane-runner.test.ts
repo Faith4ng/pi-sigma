@@ -6,7 +6,7 @@
  */
 import assert from "node:assert/strict";
 import type { ChildRunOptions } from "../../runtime/modules/subagent/types.ts";
-import { failingHerdrCli } from "../herdr-fixture.ts";
+import { failingHerdrCli, stubHerdrCli } from "../herdr-fixture.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, rmSync } from "node:fs";
 import { buildBlockedLabel, decodeBlockedSignal } from "../../runtime/modules/subagent/blocked-policy.ts";
 import { Herdr } from "../../runtime/sigma/herdr.ts";
@@ -912,6 +912,47 @@ test("TTL reclaim of a tab herdr already lost releases the claim and warns nobod
   if (result) releaseTabClaim(tabId);
   assert.equal(readTabClaim(tabId), undefined, "the claim file must not leak");
   assert.equal(herdr.owned.ownsTab(tabId), false);
+});
+
+test("a missing agent releases its retained transcript only after the exact tab is confirmed gone", async (t) => {
+  isolateClaimStore(t);
+  __test__.resetChildTabReaping();
+  t.after(() => __test__.resetChildTabReaping());
+  const tabId = "wA:tManuallyClosed";
+  const herdr = new Herdr({ available: true });
+  herdr.owned.link("wA:pProbe", tabId);
+  claimTab(tabId, { ttlMs: 60_000 });
+  const warnings: string[] = [];
+  let releases = 0;
+  __test__.retainFinishedChildTab(herdr, "wA:pProbe", tabId, 60_000, message => warnings.push(message), {
+    releaseWriter: () => releases++,
+  });
+  stubHerdrCli(t, `
+    const args = process.argv.slice(2).join(" ");
+    if (args === "tab get ${tabId}") {
+      console.log(JSON.stringify({ result: { tab: { tab_id: "${tabId}" } } }));
+    } else {
+      console.error(JSON.stringify({ error: { code: "agent_not_found", message: args } }));
+      process.exitCode = 1;
+    }
+  `);
+  await closeRetainedChildTabsForSessionShutdown("quit");
+  assert.deepEqual(warnings, []);
+  assert.equal(releases, 0, "a shell without a recognized agent may still own the session");
+  assert.ok(readTabClaim(tabId));
+
+  failingHerdrCli(t, "agent_not_found", "agent not found");
+  await closeRetainedChildTabsForSessionShutdown("quit");
+  assert.equal(releases, 0, "ambiguous lookup errors are not proof the tab is gone");
+  assert.ok(readTabClaim(tabId));
+
+  failingHerdrCli(t, "tab_not_found", "tab not found");
+  await closeRetainedChildTabsForSessionShutdown("quit");
+  await closeRetainedChildTabsForSessionShutdown("quit");
+  assert.equal(releases, 1);
+  assert.equal(readTabClaim(tabId), undefined);
+  assert.equal(herdr.owned.ownsTab(tabId), false);
+  assert.equal(__test__.retainedChildTabCount(), 0);
 });
 
 test("initializing pi-sigma does not add a SIGTERM listener", () => {

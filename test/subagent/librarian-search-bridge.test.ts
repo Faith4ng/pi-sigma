@@ -231,6 +231,13 @@ test("bridge rejects extra fields and wrong bearer authorization", async (t) => 
   assert.equal(calls, 0);
 
   const grant = grantOf(bridge.grantPath);
+  if (process.platform !== "win32") {
+    chmodSync(bridge.grantPath, 0o644);
+    const exposed = await requestLibrarianSearch(bridge.grantPath, { query: "must not be forwarded" });
+    assert.equal(exposed.failures[0]?.code, "incompatible");
+    assert.equal(calls, 0);
+    chmodSync(bridge.grantPath, 0o600);
+  }
   const raw = await rawSearchOutcome(grant.socketPath, grant.bearer, {
     query: "raw",
     tool: "web_search",

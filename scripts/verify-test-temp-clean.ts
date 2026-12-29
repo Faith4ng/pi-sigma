@@ -10,26 +10,45 @@
  * builds a *fixed* path with `join(tmpdir(), ...)`, so no list derived from
  * `mkdtempSync` could ever have covered it.
  *
- * The loose pattern below is safe because this script never deletes anything.
- * Deletion stays the tests' own `t.after()` job (see test/temp-dir.ts), so
- * being over-broad here can only produce a false alarm to investigate, never
- * data loss. Contrast with the deletion paths, where a broad `/tmp/pi-sigma*`
- * glob is forbidden.
+ * The pattern only reports leaks. Fixture cleanup belongs to the tests'
+ * `t.after()` hooks (see test/temp-dir.ts). No match is ever deleted.
  *
- * The live runtime root `/tmp/pi-sigma` (state / tab-claims / task scratch) is
- * excluded twice over: it pre-exists every run so it can never appear in the
- * difference, and its name does not match the pattern, which requires a
- * trailing separator.
+ * The live runtime directory `pi-sigma` does not match the pattern. To also
+ * check nested ledgers and scratch files, --isolated runs the suite in a
+ * fresh temp root. Only that exact root is removed after inspection.
  */
-import { readdirSync } from "node:fs";
+import { lstatSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { tabClaimsDir } from "../runtime/sigma/tab-claims.ts";
 import { runTestProcess } from "./test-process.ts";
 
 // Direct node invocation does not get npm's implicit package-root cwd.
 // Normalize before taking snapshots or spawning the shell verification entry.
 process.chdir(join(import.meta.dirname, ".."));
+
+const isolatedRoot = process.argv.includes("--isolated") ? mkdtempSync(resolve(tmpdir(), "ps-")) : undefined;
+if (isolatedRoot) {
+  process.once("exit", () => rmSync(isolatedRoot, { recursive: true, force: true }));
+  process.env.TMPDIR = process.env.PI_SIGMA_TMP_ROOT = isolatedRoot;
+}
+
+function isolatedRuntimeFiles(root: string): number {
+  const entry = readdirSync(root, { withFileTypes: true }).find((child) => child.name === "pi-sigma");
+  if (!entry) return 0;
+  if (!entry.isDirectory()) return 1; // A link is a leak. Never inspect its target.
+  // Node's recursive readdir can follow directory links even with Dirents.
+  const pending = [join(root, entry.name)];
+  let count = 0;
+  while (pending.length) {
+    const dir = pending.pop()!;
+    for (const child of readdirSync(dir, { withFileTypes: true })) {
+      if (child.isDirectory()) pending.push(join(dir, child.name));
+      else count++;
+    }
+  }
+  return count;
+}
 
 /** Any temp directory that looks like it belongs to a pi-sigma test. */
 const TEST_TEMP_NAME = /^(pi[-_]sigma|sigma)[-_]/;
@@ -48,6 +67,7 @@ function snapshotTestTempDirectories(): Set<string> {
  */
 function snapshotClaimFiles(): Set<string> {
   try {
+    if (isolatedRoot && (!lstatSync(join(isolatedRoot, "pi-sigma")).isDirectory() || !lstatSync(tabClaimsDir()).isDirectory())) return new Set();
     return new Set(readdirSync(tabClaimsDir(), { withFileTypes: true })
       .filter((entry) => entry.isFile())
       .map((entry) => entry.name));
@@ -71,13 +91,15 @@ console.log(`new test temp directories leaked: ${leaked.length}`);
 if (leaked.length > 0) console.log(leaked.join("\n"));
 console.log(`new claim files left in ${tabClaimsDir()}: ${leakedClaims.length}`);
 if (leakedClaims.length > 0) console.log(leakedClaims.join("\n"));
+const runtimeFiles = isolatedRoot ? isolatedRuntimeFiles(isolatedRoot) : 0;
+if (isolatedRoot) console.log(`isolated runtime files left: ${runtimeFiles}`);
 
 if (run.error) {
   console.error(`the test suite could not complete: ${run.error.message}`);
   process.exit(1);
 }
 if (run.status !== 0) process.exit(run.status ?? 1);
-if ((leaked.length > 0 || leakedClaims.length > 0) && !process.argv.includes("--allow-leaks")) {
-  console.error("leak detected: each test root must be removed by test/temp-dir.ts's after hook, and claims must live under PI_SIGMA_TMP_ROOT");
+if ((leaked.length > 0 || leakedClaims.length > 0 || runtimeFiles > 0) && !process.argv.includes("--allow-leaks")) {
+  console.error("leak detected: each test must clean up its own temporary directories, runtime files and claims");
   process.exit(1);
 }

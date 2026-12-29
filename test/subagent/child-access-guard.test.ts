@@ -253,6 +253,27 @@ test("a symlinked directory segment still blocks, and now says how to allow it",
   }
 });
 
+test("a broken or looping link is not an ordinary missing path, even below an allowed root", () => {
+  const { workspace, secretDir } = createFixture();
+  symlinkSync(join(secretDir, "missing"), join(workspace, "broken"));
+  symlinkSync("loop", join(workspace, "loop"));
+  symlinkSync("inside.txt", join(workspace, "local"));
+  writeFileSync(join(workspace, "inside.txt"), "ok");
+  for (const path of ["broken", "broken/file.txt", "loop", "loop/file.txt"]) {
+    for (const grant of [resolveAuthorizedReadRoots, resolveAuthorizedRoots]) {
+      assert.throws(() => grant(workspace, workspace, [path]), /cannot resolve/);
+    }
+    for (const action of ["read", "write"] as const) {
+      const blocked = guardToolPath(action, { path }, workspace, [workspace], action);
+      assert.equal(blocked?.block, true, `${action} ${path}`);
+      assert.match(blocked.reason, /symlink|cannot (inspect|resolve)/);
+    }
+  }
+  assert.equal(guardToolPath("read", { path: "local" }, workspace, [workspace], "read"), undefined);
+  assert.equal(guardToolPath("write", { path: "local" }, workspace, [workspace], "write")?.block, true);
+  assert.equal(guardToolPath("write", { path: "missing/new.txt" }, workspace, [workspace], "write"), undefined);
+});
+
 test("an ordinary outside path gets no symlink note", () => {
   const f = createFixture();
   try {
@@ -295,6 +316,30 @@ test("the workspace coherence check only fires when the two trees differ", () =>
     assert.match(warning, /edits one tree and verifies another/);
   } finally {
     cleanup(f);
+  }
+});
+
+test("a Herdr pane with a different temp setting accepts only the parent's validated scratch namespace", () => {
+  const parent = process.platform === "win32" ? safeTempRoot() : tempDir("sigma-guard-parent-");
+  const server = tempDir("sigma-guard-server-");
+  const scratchRoot = join(parent, "pi-sigma", "probe");
+  if (process.platform !== "win32") mkdirSync(scratchRoot, { recursive: true, mode: 0o700 });
+  const saved = { ...process.env };
+  const tempKey = process.platform === "win32" ? "TEMP" : "TMPDIR";
+  try {
+    process.env[tempKey] = parent;
+    const published = childEnv({ role: "explorer", name: "probe", taskId: "probe",
+      parentSessionPath: join(parent, "parent.jsonl"), scratchRoot } as never);
+    process.env[tempKey] = server;
+    Object.assign(process.env, published);
+    const register = () => registerAccessGuard({ on() {} } as never);
+    assert.doesNotThrow(register);
+    assert.equal(safeTempRoot(), canonicalExistingAncestor(parent));
+    process.env.PI_SIGMA_SCRATCH_ROOT = join(server, "pi-sigma", "probe");
+    assert.throws(register, /PI_SIGMA_SCRATCH_ROOT must be inside/);
+  } finally {
+    for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+    Object.assign(process.env, saved);
   }
 });
 

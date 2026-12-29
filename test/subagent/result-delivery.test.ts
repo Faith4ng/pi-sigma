@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import registerPiSigma from "../../runtime/main.ts";
 import { hostState } from "../../runtime/sigma/host-runtime.ts";
 import { currentSettings } from "../../runtime/sigma/settings.ts";
-import { SigmaLiveViewer } from "../../runtime/modules/subagent/live-viewer.ts";
+import { openLiveViewer, SigmaLiveViewer } from "../../runtime/modules/subagent/live-viewer.ts";
 import { StateStore } from "../../runtime/modules/subagent/storage.ts";
 import { deliveredReportRounds, reportRoundKey } from "../../runtime/modules/subagent/result-delivery.ts";
 import type { TaskRecord } from "../../runtime/modules/subagent/types.ts";
@@ -53,9 +53,14 @@ function fixture(t: Parameters<Parameters<typeof test>[1]>[0], overrides: Partia
     message.customType, message.content, message.display, message.details,
   );
   t.after(async () => {
-    await extension?.emit("session_shutdown", { reason: "reload" }, ctx);
-    release();
-    for (const [key, value] of previous) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    try {
+      await extension?.emit("session_shutdown", { reason: "reload" }, ctx);
+    } finally {
+      release();
+      for (const [key, value] of previous) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      // The store hashes our random cwd into a separate system-temp directory.
+      rmSync(store.dir, { recursive: true, force: true });
+    }
   });
   return { root, parent, task, store, ctx, runtimes, persist,
     async start(cold = false) {
@@ -132,6 +137,7 @@ test("a new attempt without a start time cannot borrow the first round's clock",
 
 test("/live list and transcript read the configured limit and time only this attempt", async (t) => {
   const h = fixture(t, {
+    model: "provider/pinned",
     attemptNumber: 2, reviveCount: 1, startedAt: "2026-01-01T00:00:00Z", finishedAt: "2026-01-01T02:00:12Z",
     attempts: [{ attemptId: "new", sessionId: "session", status: "completed",
       startedAt: "2026-01-01T02:00:00Z", finishedAt: "2026-01-01T02:00:12Z" }],
@@ -141,6 +147,9 @@ test("/live list and transcript read the configured limit and time only this att
   const original = limits.maxRevives;
   t.after(() => { limits.maxRevives = original; });
   limits.maxRevives = 5;
+  const notices: string[] = [];
+  await openLiveViewer({ ...h.ctx, ui: { notify(text: string) { notices.push(text); } } }, h.runtimes.get(h.parent).manager);
+  assert.match(notices.at(-1)!, /Provider: provider\nModel: pinned\nAttempt: 2 · Revives: 1\/5\nElapsed: 00m 12s/);
   for (const taskId of [undefined, h.task.taskId]) {
     const viewer = new SigmaLiveViewer({
       taskId, manager: h.runtimes.get(h.parent).manager, theme: { fg: (_: string, s: string) => s },
@@ -149,6 +158,8 @@ test("/live list and transcript read the configured limit and time only this att
     });
     try {
       const rendered = viewer.render(250).join("\n");
+      assert.match(rendered, taskId ? /Provider: provider · Model: pinned/ : /provider\/pinned/);
+      assert.match(rendered, /attempt 2/i);
       assert.match(rendered, /revived 1\/5/i);
       assert.match(rendered, /00m 12s/);
       assert.doesNotMatch(rendered, /2h 00m/);

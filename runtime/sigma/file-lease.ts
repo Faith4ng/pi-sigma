@@ -17,7 +17,10 @@ export function ownerAlive(owner: Pick<Owner, "pid" | "startTime">): boolean {
 function readOwner(path: string): Owner | undefined {
   try {
     const owner = JSON.parse(readFileSync(path, "utf8"));
-    if (!Number.isInteger(owner?.pid) || owner.pid <= 0 || typeof owner.token !== "string") return undefined;
+    // A malformed identity proves neither a dead owner nor a reused PID.
+    // Older and non-Linux leases may legitimately have no start marker.
+    if (!Number.isSafeInteger(owner?.pid) || owner.pid <= 0 || typeof owner.token !== "string" || !owner.token.trim()
+      || (owner.startTime !== undefined && (typeof owner.startTime !== "string" || !/^\d+$/.test(owner.startTime)))) return undefined;
     return owner;
   } catch { return undefined; }
 }

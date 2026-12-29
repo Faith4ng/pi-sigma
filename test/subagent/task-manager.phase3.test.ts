@@ -486,8 +486,13 @@ for (const preAborted of [false, true]) {
       assert.equal(harness.manager.list()[0]?.status, "cancelled");
       assert.equal(returned, false, "the helper must not return a provisional cancellation result before runner shutdown");
 
+      const taskId = harness.manager.list()[0].taskId;
+      assert.throws(() => harness.manager.startRevive({ taskId, message: "too soon" }, new AbortController().signal),
+        /still shutting down/);
+      const late = harness.manager.awaitTerminal(taskId, new AbortController().signal);
       release();
       const settled = await pending;
+      assert.equal((await late)?.report, "report after runner shutdown", "late observers need the same final report");
       assert.equal(settled.task.status, "cancelled");
       assert.equal(settled.task.attempts.at(-1)?.status, "cancelled");
       assert.equal(settled.report, "report after runner shutdown");
@@ -611,7 +616,11 @@ test("completed tasks continue in the same session with a continuation envelope"
   });
 
   try {
-    const completed = await submitAndWait(harness.manager, request(harness, "Inspect and prepare"), new AbortController().signal);
+    // Exercise the public sequence without the test helper's extra promise
+    // turns. A returned result must be safe to continue immediately.
+    const { task } = harness.manager.spawn(request(harness, "Inspect and prepare"));
+    const completed = await harness.manager.awaitTerminal(task.taskId, new AbortController().signal);
+    assert.ok(completed);
     assert.equal(completed.task.status, "completed");
 
     const continued = await harness.manager.revive({
