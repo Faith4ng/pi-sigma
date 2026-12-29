@@ -12,11 +12,10 @@ import {
   cancellationRequested, claimBuildStart, jobKind, logPath, readBuildJson, readJob, sessionName, writeBuildJson,
   type BuildJob, type BuildOutcome, type BuildResult,
 } from "./store.ts";
+import { DRAIN_GRACE_MS, effectiveStopGraceMs } from "./timing.ts";
 
 const exec = promisify(execFile);
 const SELF = fileURLToPath(import.meta.url);
-const DEFAULT_STOP_GRACE_MS = 1_000;
-const DRAIN_GRACE_MS = 1_500;
 
 type StopReason = "timed_out" | "cancelled";
 interface ExitEvidence {
@@ -60,8 +59,7 @@ function runCommandInGroup(dir: string): void {
 async function executeBuild(dir: string, job: BuildJob, log: WriteStream): Promise<Pick<BuildResult, "outcome" | "exitCode" | "signal" | "note"> & { drained: boolean }> {
   const earlyStop = stopReason(dir, job);
   if (earlyStop) return { outcome: earlyStop, exitCode: null, signal: null, drained: true, note: "Command was not started" };
-  const killGraceMs = Number.isInteger(job.stopGraceMs) && (job.stopGraceMs ?? -1) >= 0
-    ? job.stopGraceMs! : DEFAULT_STOP_GRACE_MS;
+  const killGraceMs = effectiveStopGraceMs(job);
   let evaluateStop = () => {};
   const cancelWatch = watch(dir, { persistent: false }, (_event, file) => {
     if (!file || file === "cancel.json") evaluateStop();

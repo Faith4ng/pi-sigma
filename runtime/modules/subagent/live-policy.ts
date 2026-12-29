@@ -2,31 +2,24 @@
  * `/live` selection policy — deliberately free of `pi-tui` imports so the rule
  * can be unit-tested without the TUI package (live-viewer.ts is not).
  *
- * The one runtime import, `isBlocked`, is the manager's own authoritative
- * waiting predicate (`blockedSince` on a child-active attempt). Borrowing it
- * instead of re-deriving the rule here is what keeps "waiting for a human" from
- * silently drifting apart from the marker the Job Board and the notifier use;
- * it pulls in no `pi-tui` code, so this module stays unit-testable on its own.
+ * Use the same waiting marker as the status view and board.
  */
-import { resolve } from "node:path";
-import { isBlocked } from "./task-manager.ts";
+import { relative, win32 } from "node:path";
+import { isBlocked, isTaskActive } from "./task-facts.ts";
+export { isTaskActive as isActiveTask, isTaskTerminal as isTerminalTask } from "./task-facts.ts";
 import type { TaskRecord, TaskStatus } from "./types.ts";
 
-// `blocked` stays deliberately absent: it is a herdr *agent* state, and H5's
-// waiting signal is intentionally NOT an agent state either — the bridge writes
-// a `state_labels` entry orthogonal to the state machine (measured: releasing a
-// herdr `blocked` state lands on `done` 3 times out of 4, and `pane-runner.ts`
-// treats `idle|done` as terminal). A child waiting on a human is still running;
-// `task.blockedSince` is the marker, `LIVE_STATUSES` already covers it.
-const LIVE_STATUSES: readonly TaskStatus[] = ["queued", "starting", "running", "retrying"];
-const TERMINAL_STATUSES: readonly TaskStatus[] = ["completed", "failed", "cancelled", "orphaned"];
-
-export function isActiveTask(status: TaskStatus): boolean {
-  return LIVE_STATUSES.includes(status);
-}
-
-export function isTerminalTask(status: TaskStatus): boolean {
-  return TERMINAL_STATUSES.includes(status);
+export function statusIcon(status: TaskStatus): string {
+  switch (status) {
+    case "running": return "●";
+    case "starting": return "◌";
+    case "queued": return "…";
+    case "retrying": return "↻";
+    case "completed": return "✓";
+    case "failed": return "!";
+    case "cancelled": return "×";
+    case "orphaned": return "?";
+  }
 }
 
 /**
@@ -48,7 +41,7 @@ export function taskAliasIds(task: TaskRecord): string[] {
   }
   if (task.childSessionPath) {
     // `<timestamp>_<uuid>.jsonl` — the uuid is what the tab label shows.
-    const file = task.childSessionPath.split("/").pop() ?? "";
+    const file = win32.basename(task.childSessionPath);
     const stem = file.replace(/\.jsonl$/, "");
     const uuid = stem.includes("_") ? stem.slice(stem.lastIndexOf("_") + 1) : stem;
     if (uuid) ids.push(uuid);
@@ -88,7 +81,7 @@ export function resolveLiveJump(
   tasks: readonly TaskRecord[],
   taskId?: string,
 ): { target?: TaskRecord; alive: TaskRecord[]; chooser: boolean } {
-  const alive = tasks.filter((task) => isActiveTask(task.status));
+  const alive = tasks.filter((task) => isTaskActive(task.status));
   const explicit = taskId ? findTaskById(tasks, taskId) : undefined;
   if (explicit) return { target: explicit, alive, chooser: false };
   const only = alive.length === 1
@@ -150,5 +143,5 @@ export function isRowVisibleInCurrentScope(
   // be the process directory.
   const rowCwd = row.cwd?.trim();
   if (!rowCwd) return false;
-  return resolve(rowCwd) === resolve(scopeCwd);
+  return relative(rowCwd, scopeCwd) === "";
 }

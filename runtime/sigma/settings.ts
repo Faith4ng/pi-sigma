@@ -18,6 +18,8 @@
  * product default, written out with a pointer to the constant it was chosen
  * from so an intentional divergence stays visible instead of silent.
  */
+import { NUMERIC_SETTINGS, numberAt } from "./setting-limits.ts";
+import { isPlainObject } from "./values.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -39,28 +41,28 @@ export interface RoleOverride {
 export type RoleOverrides = Partial<Record<SigmaRole, RoleOverride>>;
 
 export interface LimitSettings {
-  /** Concurrent child ceiling. Source: `MAX_ACTIVE_CHILDREN` (types.ts). */
+  /** Concurrent child ceiling. */
   maxActiveChildren: number;
-  /** Automatic attempts per task. Source: `MAX_ATTEMPTS` (types.ts). */
+  /** Automatic attempts per task. */
   maxAttempts: number;
-  /** Revive budget per task. Source: `MAX_REVIVES` (types.ts). */
+  /** Revive budget per task. */
   maxRevives: number;
-  /** Model fallback tiers, 0 disables the fallback chain. Source: `MAX_MODEL_FALLBACKS`. */
+  /** Model fallback tiers, 0 disables the fallback chain. */
   modelFallbacks: 0 | 1 | 2;
-  /** Resume recommendations per role; 0 hides recommendations, not explicit resume. Source: `DEFAULT_REUSE_CONFIG`. */
+  /** Resume recommendations per role; 0 hides recommendations, not explicit resume. */
   reuseSessionsPerRole: number;
-  /** Recommendation recency window in minutes, not a resume age limit; permissions, preserved session and revive budget still apply. Source: `DEFAULT_REUSE_CONFIG`. */
+  /** Recommendation recency window in minutes, not a resume age limit; permissions, preserved session and revive budget still apply. */
   reuseWindowMinutes: number;
-  /** Default wall clock for a child, clamped to [1, 86400]. Source: `clampTimeout`. */
+  /** Default wall clock for a child, clamped to [1, 86400]. */
   defaultTimeoutSeconds: number;
 }
 
 export interface SupervisionSettings {
-  /** No-activity budget for explorer/librarian. Source: `DEFAULT_STALLED_THRESHOLD_MS`. */
+  /** No-activity budget for explorer/librarian. */
   stalledMs: number;
-  /** No-activity budget for fixer, kept independent of the global value. Source: `DEFAULT_FIXER_STALLED_THRESHOLD_MS`. */
+  /** No-activity budget for fixer, kept independent of the global value. */
   stalledMsFixer: number;
-  /** Grace window between a child's `done` and its settle. Source: `DEFAULT_DONE_GRACE_MS`. */
+  /** Grace window between a child's `done` and its settle. */
   doneGraceMs: number;
 }
 
@@ -70,13 +72,13 @@ export interface PaneSettings {
 }
 
 export interface NotificationSettings {
-  /** Master switch for the stalled wake-up push. Source: `stalledPushEnabled`. */
+  /** Master switch for the stalled wake-up push. */
   stalledPush: boolean;
-  /** Push budget per stalled episode. Source: `STALLED_PUSH_LIMIT`. */
+  /** Push budget per stalled episode. */
   stalledPushLimit: number;
-  /** Master switch for the interrupted-child push. Source: `interruptPushEnabled`. */
+  /** Master switch for the interrupted-child push. */
   interruptPush: boolean;
-  /** Repeat interval for the "waiting for a human" notice. Source: `DEFAULT_BLOCKED_REPEAT_MS`. */
+  /** Repeat interval for the "waiting for a human" notice. */
   blockedRepeatMs: number;
   /** Notice budget per waiting episode; 0 silences it while the board keeps the state. */
   blockedNotifyLimit: number;
@@ -92,7 +94,7 @@ export interface LibrarianSettings {
 }
 
 export interface DisplaySettings {
-  /** Collapsed report-card preview lines, clamped to [1, 20]. Source: `cardPreviewLineCount`. */
+  /** Collapsed report-card preview lines, clamped to [1, 20]. */
   cardLines: number;
 }
 
@@ -150,29 +152,29 @@ export const DEFAULT_SETTINGS: PiSigmaSettings = {
   language: "zh",
   roles: {},
   limits: {
-    maxActiveChildren: 3,
-    maxAttempts: 3,
-    maxRevives: 3,
-    modelFallbacks: 2,
-    reuseSessionsPerRole: 2,
-    reuseWindowMinutes: 120,
-    defaultTimeoutSeconds: 1800,
+    maxActiveChildren: NUMERIC_SETTINGS.maxActiveChildren.initial,
+    maxAttempts: NUMERIC_SETTINGS.maxAttempts.initial,
+    maxRevives: NUMERIC_SETTINGS.maxRevives.initial,
+    modelFallbacks: NUMERIC_SETTINGS.modelFallbacks.initial,
+    reuseSessionsPerRole: NUMERIC_SETTINGS.reuseSessionsPerRole.initial,
+    reuseWindowMinutes: NUMERIC_SETTINGS.reuseWindowMinutes.initial,
+    defaultTimeoutSeconds: NUMERIC_SETTINGS.defaultTimeoutSeconds.initial,
   },
   supervision: {
-    stalledMs: 180_000,
-    stalledMsFixer: 300_000,
-    doneGraceMs: 30_000,
+    stalledMs: NUMERIC_SETTINGS.stalledMs.initial,
+    stalledMsFixer: NUMERIC_SETTINGS.stalledMsFixer.initial,
+    doneGraceMs: NUMERIC_SETTINGS.doneGraceMs.initial,
   },
   panes: {
-    finishedPaneTtlMs: 5 * 60_000,
+    finishedPaneTtlMs: NUMERIC_SETTINGS.finishedPaneTtlMs.initial,
   },
   builds: { tmuxPath: "" },
   notifications: {
     stalledPush: true,
-    stalledPushLimit: 2,
+    stalledPushLimit: NUMERIC_SETTINGS.stalledPushLimit.initial,
     interruptPush: true,
-    blockedRepeatMs: 300_000,
-    blockedNotifyLimit: 6,
+    blockedRepeatMs: NUMERIC_SETTINGS.blockedRepeatMs.initial,
+    blockedNotifyLimit: NUMERIC_SETTINGS.blockedNotifyLimit.initial,
   },
   librarian: {
     searchBackends: [{ ...DEFAULT_MCP_SEARCH_BACKEND }],
@@ -180,11 +182,11 @@ export const DEFAULT_SETTINGS: PiSigmaSettings = {
     trustedEgressCidrs: "",
   },
   display: {
-    cardLines: 1,
+    cardLines: NUMERIC_SETTINGS.cardLines.initial,
   },
   authorization: {
     enabled: false,
-    timeoutMs: 30_000,
+    timeoutMs: NUMERIC_SETTINGS.timeoutMs.initial,
     timeoutAction: "deny",
   },
 };
@@ -202,12 +204,6 @@ export function defaultSettings(): PiSigmaSettings {
   return structuredClone(DEFAULT_SETTINGS);
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
-}
-
 /** Recursive merge of a parsed document onto the defaults; arrays and scalars replace. */
 function deepMerge<T>(base: T, override: unknown): T {
   if (!isPlainObject(base)) return (override as T) ?? base;
@@ -223,11 +219,6 @@ function deepMerge<T>(base: T, override: unknown): T {
     }
   }
   return result as T;
-}
-
-function numberAt(value: unknown, fallback: number, min: number, max: number): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
-  return Math.min(max, Math.max(min, Math.floor(value)));
 }
 
 function booleanAt(value: unknown, fallback: boolean): boolean {
@@ -457,48 +448,48 @@ export function clampSettings(
     // Normalized state uses the current schema. This is not proof of a disk
     // migration: loadSettings checks the raw marker and reports write failures.
     roleDefaultsVersion: 1,
-    language: enumAt(merged.language, ["zh", "en"] as const, "zh"),
+    language: enumAt(merged.language, ["zh", "en"] as const, DEFAULT_SETTINGS.language),
     roles: normalizeRoles(merged.roles, warnings, path),
     limits: {
-      maxActiveChildren: numberAt(merged.limits.maxActiveChildren, 3, 1, 32),
-      maxAttempts: numberAt(merged.limits.maxAttempts, 3, 1, 10),
-      maxRevives: numberAt(merged.limits.maxRevives, 3, 0, 10),
-      modelFallbacks: numberAt(merged.limits.modelFallbacks, 2, 0, 2) as 0 | 1 | 2,
-      reuseSessionsPerRole: numberAt(merged.limits.reuseSessionsPerRole, 2, 0, 32),
-      reuseWindowMinutes: numberAt(merged.limits.reuseWindowMinutes, 120, 0, 10_080),
-      defaultTimeoutSeconds: numberAt(merged.limits.defaultTimeoutSeconds, 1800, 1, 24 * 60 * 60),
+      maxActiveChildren: numberAt(merged.limits.maxActiveChildren, NUMERIC_SETTINGS.maxActiveChildren),
+      maxAttempts: numberAt(merged.limits.maxAttempts, NUMERIC_SETTINGS.maxAttempts),
+      maxRevives: numberAt(merged.limits.maxRevives, NUMERIC_SETTINGS.maxRevives),
+      modelFallbacks: numberAt(merged.limits.modelFallbacks, NUMERIC_SETTINGS.modelFallbacks) as 0 | 1 | 2,
+      reuseSessionsPerRole: numberAt(merged.limits.reuseSessionsPerRole, NUMERIC_SETTINGS.reuseSessionsPerRole),
+      reuseWindowMinutes: numberAt(merged.limits.reuseWindowMinutes, NUMERIC_SETTINGS.reuseWindowMinutes),
+      defaultTimeoutSeconds: numberAt(merged.limits.defaultTimeoutSeconds, NUMERIC_SETTINGS.defaultTimeoutSeconds),
     },
     supervision: {
-      stalledMs: numberAt(merged.supervision.stalledMs, 180_000, 1_000, 24 * 60 * 60 * 1000),
-      stalledMsFixer: numberAt(merged.supervision.stalledMsFixer, 300_000, 1_000, 24 * 60 * 60 * 1000),
-      doneGraceMs: numberAt(merged.supervision.doneGraceMs, 30_000, 0, 10 * 60_000),
+      stalledMs: numberAt(merged.supervision.stalledMs, NUMERIC_SETTINGS.stalledMs),
+      stalledMsFixer: numberAt(merged.supervision.stalledMsFixer, NUMERIC_SETTINGS.stalledMsFixer),
+      doneGraceMs: numberAt(merged.supervision.doneGraceMs, NUMERIC_SETTINGS.doneGraceMs),
     },
     panes: {
-      finishedPaneTtlMs: numberAt(merged.panes.finishedPaneTtlMs, 5 * 60_000, 0, 24 * 60 * 60 * 1000),
+      finishedPaneTtlMs: numberAt(merged.panes.finishedPaneTtlMs, NUMERIC_SETTINGS.finishedPaneTtlMs),
     },
-    builds: { tmuxPath: stringAt(merged.builds?.tmuxPath, "").trim() },
+    builds: { tmuxPath: stringAt(merged.builds?.tmuxPath, DEFAULT_SETTINGS.builds.tmuxPath).trim() },
     notifications: {
-      stalledPush: booleanAt(merged.notifications.stalledPush, true),
-      stalledPushLimit: numberAt(merged.notifications.stalledPushLimit, 2, 0, 100),
-      interruptPush: booleanAt(merged.notifications.interruptPush, true),
-      blockedRepeatMs: numberAt(merged.notifications.blockedRepeatMs, 300_000, 0, 24 * 60 * 60 * 1000),
-      blockedNotifyLimit: numberAt(merged.notifications.blockedNotifyLimit, 6, 0, 100),
+      stalledPush: booleanAt(merged.notifications.stalledPush, DEFAULT_SETTINGS.notifications.stalledPush),
+      stalledPushLimit: numberAt(merged.notifications.stalledPushLimit, NUMERIC_SETTINGS.stalledPushLimit),
+      interruptPush: booleanAt(merged.notifications.interruptPush, DEFAULT_SETTINGS.notifications.interruptPush),
+      blockedRepeatMs: numberAt(merged.notifications.blockedRepeatMs, NUMERIC_SETTINGS.blockedRepeatMs),
+      blockedNotifyLimit: numberAt(merged.notifications.blockedNotifyLimit, NUMERIC_SETTINGS.blockedNotifyLimit),
     },
     librarian: {
       searchBackends: searchBackends ?? [],
-      egressTrust: enumAt(merged.librarian.egressTrust, ["" as const, "proxy" as const], ""),
-      trustedEgressCidrs: stringAt(merged.librarian.trustedEgressCidrs, ""),
+      egressTrust: enumAt(merged.librarian.egressTrust, ["" as const, "proxy" as const], DEFAULT_SETTINGS.librarian.egressTrust),
+      trustedEgressCidrs: stringAt(merged.librarian.trustedEgressCidrs, DEFAULT_SETTINGS.librarian.trustedEgressCidrs),
     },
     display: {
-      cardLines: numberAt(merged.display.cardLines, 1, 1, 20),
+      cardLines: numberAt(merged.display.cardLines, NUMERIC_SETTINGS.cardLines),
     },
     authorization: {
-      enabled: booleanAt(merged.authorization.enabled, false),
+      enabled: booleanAt(merged.authorization.enabled, DEFAULT_SETTINGS.authorization.enabled),
       // 0 and negatives are clamped up to the minimum rather than folded into
       // "off" — `enabled` is the only off switch, and a timeout must stay a
       // positive duration so a timed dialog can never be unbounded.
-      timeoutMs: numberAt(merged.authorization.timeoutMs, 30_000, 1_000, 86_400_000),
-      timeoutAction: enumAt(merged.authorization.timeoutAction, ["accept", "deny"] as const, "deny"),
+      timeoutMs: numberAt(merged.authorization.timeoutMs, NUMERIC_SETTINGS.timeoutMs),
+      timeoutAction: enumAt(merged.authorization.timeoutAction, ["accept", "deny"] as const, DEFAULT_SETTINGS.authorization.timeoutAction),
     },
   };
 }

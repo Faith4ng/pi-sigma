@@ -6,7 +6,8 @@
  */
 import assert from "node:assert/strict";
 import type { ChildRunOptions } from "../../runtime/modules/subagent/types.ts";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, rmSync } from "node:fs";
+import { failingHerdrCli } from "../herdr-fixture.ts";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, rmSync } from "node:fs";
 import { buildBlockedLabel, decodeBlockedSignal } from "../../runtime/modules/subagent/blocked-policy.ts";
 import { Herdr } from "../../runtime/sigma/herdr.ts";
 import { join } from "node:path";
@@ -658,11 +659,11 @@ function isolateClaimStore(t: { after: (fn: () => void) => void }): string {
 test("a sweep leaves tabs that a live parent still retains", async (t) => {
   isolateClaimStore(t);
   const { herdr, closed } = fakeHerdr("wA:tLiveClaim");
-  writeForeignClaim("wA:tLiveClaim", 1, new Date(Date.now() + 600_000).toISOString());
+  writeForeignClaim("wA:tLiveClaim", process.ppid, new Date(Date.now() + 600_000).toISOString());
   const result = await sweepDeadChildTabs(herdr);
   assert.deepEqual(closed, [], "no tab may be closed");
   assert.equal(result.closed.length, 0);
-  assert.match(result.kept.join(" "), /retained by pid 1/);
+  assert.ok(result.kept.join(" ").includes(`retained by pid ${process.ppid}`));
 });
 
 test("an unclaimed sigma tab is left alone instead of guessed at", async (t) => {
@@ -897,37 +898,20 @@ test("cleanup failures reach the task progress channel without escaping", async 
 // tab_not_found, closeLater reported a false cleanup failure and returned
 // false — so the claim was never released. With the idempotent close in
 // runtime/sigma/herdr.ts, the real Herdr now returns success and the claim goes.
-test("TTL reclaim of a tab herdr already lost releases the claim and warns nobody", (t) => {
+test("TTL reclaim of a tab herdr already lost releases the claim and warns nobody", async (t) => {
   isolateClaimStore(t);
-  const root = tempDir("sigma-runner-gone-");
-  const bin = join(root, "gone.sh");
-  // The measured wire response: error JSON on stderr, non-zero exit.
-  writeFileSync(
-    bin,
-    "#!/bin/sh\nprintf '{\"id\":\"x\",\"error\":{\"code\":\"tab_not_found\",\"message\":\"tab wA:tGoneByUser not found\"}}' 1>&2\nexit 1\n",
-    "utf8",
-  );
-  chmodSync(bin, 0o755);
-  const previous = process.env.HERDR_BIN_PATH;
-  process.env.HERDR_BIN_PATH = bin;
-  try {
-    const herdr = new Herdr({ available: true });
-    const tabId = "wA:tGoneByUser";
-    herdr.owned.claimTab(tabId);
-    claimTab(tabId, { ttlMs: 60_000 }); // ours ("mine"), so the D20a fence passes
-    const warnings: string[] = [];
-    const closed = __test__.closeLater(herdr, "gone-agent", tabId, 0, (message) => warnings.push(message));
-    return closed.then((result) => {
-      assert.equal(result, true, "a vanished tab is the desired end state, not a failed cleanup");
-      assert.deepEqual(warnings, [], "no cleanup warning may fire for a tab that is already gone");
-      if (result) releaseTabClaim(tabId); // mirrors retainFinishedChildTab's .then contract
-      assert.equal(readTabClaim(tabId), undefined, "the claim file must not leak");
-      assert.equal(herdr.owned.ownsTab(tabId), false);
-      process.env.HERDR_BIN_PATH = previous;
-    });
-  } finally {
-    if (process.env.HERDR_BIN_PATH === bin) process.env.HERDR_BIN_PATH = previous;
-  }
+  failingHerdrCli(t, "tab_not_found", "tab wA:tGoneByUser not found");
+  const herdr = new Herdr({ available: true });
+  const tabId = "wA:tGoneByUser";
+  herdr.owned.claimTab(tabId);
+  claimTab(tabId, { ttlMs: 60_000 });
+  const warnings: string[] = [];
+  const result = await __test__.closeLater(herdr, "gone-agent", tabId, 0, (message) => warnings.push(message));
+  assert.equal(result, true, "a vanished tab is the desired end state, not a failed cleanup");
+  assert.deepEqual(warnings, [], "no cleanup warning may fire for a tab that is already gone");
+  if (result) releaseTabClaim(tabId);
+  assert.equal(readTabClaim(tabId), undefined, "the claim file must not leak");
+  assert.equal(herdr.owned.ownsTab(tabId), false);
 });
 
 test("initializing pi-sigma does not add a SIGTERM listener", () => {

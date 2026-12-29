@@ -1,12 +1,12 @@
+import { NUMERIC_SETTINGS } from "../../sigma/setting-limits.ts";
 import type { ReuseConfig, SigmaRole } from "../../sigma/roles.ts";
 import type { ChildSelfReport } from "./self-report.ts";
 
 export { MAX_MODEL_FALLBACKS, PARENT_MODEL_TOKEN, ROLES, ROLE_TOOLS, type ReuseConfig, type SigmaRole } from "../../sigma/roles.ts";
 
 export const SIGMA_VERSION = 1 as const;
-export const MAX_ACTIVE_CHILDREN = 3 as const;
-export const MAX_ATTEMPTS = 3 as const;
-export const MAX_REVIVES = 3 as const;
+export const MAX_ACTIVE_CHILDREN = NUMERIC_SETTINGS.maxActiveChildren.initial;
+export const MAX_ATTEMPTS = NUMERIC_SETTINGS.maxAttempts.initial;
 
 export const MAX_MODEL_TIERS = 3 as const;
 
@@ -291,7 +291,7 @@ export interface TaskRecord {
   modelAdvances?: ModelAdvanceRecord[];
   workspaceRoot?: string;
   authorizedPaths: string[];
-  /** Canonical read roots captured for this task, including workspace and /tmp. */
+  /** Canonical read roots captured for this task, including workspace and the system temp directory. */
   readRoots?: string[];
   /** Canonical write roots captured for fixer tasks. */
   writeRoots?: string[];
@@ -347,14 +347,25 @@ export interface SpawnResult {
   duplicateSuppressed: boolean;
 }
 
-export interface CollectItem {
+/** Facts shared by the status view, harvest and terminal notification. */
+export interface TaskResultFacts {
   selfReport?: ChildSelfReport;
   taskId: string;
   status: TaskStatus;
   role: SigmaRole;
   title: string;
-  report?: string;
+  model?: string;
+  attemptNumber: number;
+  reviveCount: number;
+  elapsedSeconds?: number;
+  childSessionPath?: string;
+  reportPath?: string;
+  fallbackLines?: string[];
   error?: string;
+}
+
+export interface CollectItem extends TaskResultFacts {
+  report?: string;
 }
 
 /**
@@ -372,16 +383,11 @@ export interface HarvestResult {
 
 /** Built-in resume recommendation geometry. The live value comes from the settings file. */
 export const DEFAULT_REUSE_CONFIG: ReuseConfig = {
-  maxSessionsPerRole: 2,
-  windowMinutes: 120,
+  maxSessionsPerRole: NUMERIC_SETTINGS.reuseSessionsPerRole.initial,
+  windowMinutes: NUMERIC_SETTINGS.reuseWindowMinutes.initial,
 };
 
-export interface TaskStatusView {
-  selfReport?: ChildSelfReport;
-  taskId: string;
-  status: TaskStatus;
-  role: SigmaRole;
-  title: string;
+export interface TaskStatusView extends TaskResultFacts {
   currentPhase?: string;
   lastActivityAt?: string;
   /** F1: the live child has produced no activity signal for `stalledAfterSeconds`. */
@@ -398,15 +404,10 @@ export interface TaskStatusView {
   blockedDetail?: string;
   /** Seconds the current wait has been up; present only while `blocked`. */
   blockedForSeconds?: number;
-  attemptNumber: number;
-  model?: string;
   lastFailureKind?: ChildFailureKind;
   securityWarnings: string[];
-  childSessionPath?: string;
-  reportPath?: string;
   followUps: number;
   unackedFollowUps: number;
-  reviveCount: number;
   revivedFrom?: RevivedFrom;
   /** Resume recommendation, not admission: false does not bar explicit resume; permissions, preserved session and revive budget still apply. */
   reusable?: boolean;

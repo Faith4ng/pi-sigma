@@ -18,7 +18,7 @@
  * process cwd) while the pane process starts in `workspaceRoot`.
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { tempDir, test } from "../temp-dir.ts";
 import { removeTaskScratchRoot, resolveAccessRoot } from "../../runtime/sigma/path-policy.ts";
@@ -87,7 +87,7 @@ interface Triangle {
 }
 
 function createTriangle(): Triangle {
-  const root = tempDir("pi-sigma-cwd-test-");
+  const root = realpathSync.native(tempDir("pi-sigma-cwd-test-"));
   const parentCwd = join(root, "parent");
   const workspace = join(root, "child-ws");
   const sessionDir = join(root, "sessions");

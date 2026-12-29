@@ -56,6 +56,12 @@ test("guarded npm uses the configured shell with a fixed wrapper, without runnin
   writeFileSync(shell, "# fixture, not executed\n", { mode: 0o700 });
   const env = { PATH: root };
   const { signal } = new AbortController();
+  if (process.platform === "win32") {
+    await assert.rejects(prepareGuardedNpm(wrapper, root, env, signal, async () => {
+      assert.fail("a native Windows host must never start a POSIX npm wrapper");
+    }), /POSIX.*Linux/);
+    return;
+  }
   const launch = await prepareGuardedNpm(wrapper, root, env, signal, async (cwd, received, querySignal) => {
     assert.equal(cwd, root);
     assert.equal(received, env);
@@ -72,6 +78,10 @@ test("unavailable npm wrapper or uninspectable shell never falls back to an ungu
   const wrapper = join(root, "npm-script-shell.sh");
   const inert = join(root, "not-executable.sh");
   writeFileSync(inert, "# fixture\n", { mode: 0o600 });
+  if (process.platform === "win32") {
+    await assert.rejects(prepareGuardedNpm(inert, root, {}), /Guarded npm requires a POSIX script-shell/);
+    return;
+  }
   for (const path of [wrapper, inert]) {
     await assert.rejects(prepareGuardedNpm(path, root, {}, undefined, async () => {
       assert.fail("must reject before reading any npm config if the wrapper is unavailable");

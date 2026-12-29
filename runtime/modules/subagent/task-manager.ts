@@ -1,3 +1,4 @@
+import { NUMERIC_SETTINGS, numberAt } from "../../sigma/setting-limits.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, statSync, unlinkSync } from "node:fs";
 import { kill } from "node:process";
@@ -18,11 +19,17 @@ import { CHILD_CONTEXT_SOURCES, createAttemptId, makeChildPrompt, makeChildSessi
 import { looksLikeProviderQuotaError, classifyProviderFailure, nextModelTier } from "./model-chain.ts";
 import { loadRoleProfile } from "../../sigma/role-profile.ts";
 import { parseSelfReport } from "./self-report.ts";
+import {
+  attemptDurationSeconds, attemptStart, followUpCounts, isBlocked, isChildActive, isTaskActive, isTaskTerminal, isUnreconciled,
+  parseTime, stalledPhase, stalledPhaseText, taskActivity, taskResultFacts,
+} from "./task-facts.ts";
+export { attemptDurationSeconds, blockedForSeconds, isBlocked, isStalled, stalledForSeconds, stalledPhase } from "./task-facts.ts";
 import { openLibrarianSearchBridge, type LibrarianSearchDispatch } from "./librarian-search-bridge.ts";
 import { findSessionFile, GENERATION_PHASE, newestSessionFile, PANE_LIVENESS_PHASE, runPaneChild, TOOL_PHASE, transcriptToolInFlightMs } from "./pane-runner.ts";
 import { toolInFlightEnabled, toolInFlightMaxMs } from "./child/generation-bridge.ts";
 import { reportSuppressed, runGuarded } from "../../sigma/timer-guard.ts";
-import { FileLease, ownerAlive, processStartTime } from "../../sigma/file-lease.ts";
+import { FileLease } from "../../sigma/file-lease.ts";
+import { matchesChildProcess, readProcessStartTime } from "../../sigma/process-identity.ts";
 import type {
   AttemptRecord,
   BlockedEpisodeRef,
@@ -88,7 +95,7 @@ export { looksLikeProviderQuotaError };
  * 3m produced a measured false positive (09e92d3a sat 3m03s quiet and still
  * completed healthy).
  */
-export const DEFAULT_STALLED_THRESHOLD_MS = 180_000;
+export const DEFAULT_STALLED_THRESHOLD_MS = NUMERIC_SETTINGS.stalledMs.initial;
 
 /**
  * F1 role budget for fixer: see the note above the 3m constant. A fixer task
@@ -96,7 +103,7 @@ export const DEFAULT_STALLED_THRESHOLD_MS = 180_000;
  * 1800s default wall clock, so the early-warning property survives.
  * Override with `supervision.stalledMsFixer`.
  */
-export const DEFAULT_FIXER_STALLED_THRESHOLD_MS = 300_000;
+export const DEFAULT_FIXER_STALLED_THRESHOLD_MS = NUMERIC_SETTINGS.stalledMsFixer.initial;
 
 /** Parse a positive-milliseconds env override, falling back on garbage. */
 function positiveMs(value: string | undefined, fallback: number): number {
@@ -324,31 +331,14 @@ export class TaskManager {
     if (includeReport && report !== undefined && isTaskTerminal(task.status)) {
       this.reconcile(task.taskId);
     }
-    const followUps = task.followUps ?? [];
     return {
-      taskId: task.taskId,
-      status: task.status,
-      role: task.role,
-      title: task.taskTitle,
+      ...taskResultFacts(task),
       currentPhase: task.currentPhase,
       lastActivityAt: task.lastActivityAt,
-      stalled: isStalled(task),
-      stalledForSeconds: stalledForSeconds(task),
-      stalledAfterSeconds: task.stalledThresholdSeconds,
-      attemptNumber: task.attemptNumber,
-      model: task.model,
+      ...taskActivity(task),
       lastFailureKind: task.attempts.at(-1)?.failureKind,
-      // Active runs (including retry backoff and queued revive) have no settled declaration.
-      selfReport: isTaskTerminal(task.status)
-        && task.attempts.at(-1)?.attemptId !== task.revivedFrom?.attemptId
-        ? parseSelfReport(task.attempts.at(-1)?.selfReport)
-        : undefined,
       securityWarnings: [...(task.securityWarnings ?? [])],
-      childSessionPath: task.childSessionPath,
-      reportPath: task.reportPath,
-      followUps: followUps.length,
-      unackedFollowUps: followUps.filter((followUp) => !followUp.ackedAt).length,
-      reviveCount: task.reviveCount ?? 0,
+      ...followUpCounts(task),
       revivedFrom: task.revivedFrom,
       reusable: this.isReusable(task),
       reconciled: task.reconciled === true,
@@ -361,7 +351,7 @@ export class TaskManager {
     const tasks = this.list();
     return {
       active: tasks
-        .filter((task) => task.status === "starting" || task.status === "running" || task.status === "retrying")
+        .filter((task) => isChildActive(task.status))
         .map((task) => ({
           taskId: task.taskId,
           role: task.role,
@@ -371,23 +361,10 @@ export class TaskManager {
           // the text is recomputed at read time so the silence keeps counting.
           phase: stalledPhase(task, now) ?? task.currentPhase ?? "unknown",
           // Resumed tasks would otherwise show the gap between rounds as runtime.
-          activeForSeconds: attemptDurationSeconds(task, now) ?? elapsedSeconds(task.startedAt ?? task.createdAt, now),
-          // F1: an observation about a live child, never a status and never an action.
-          stalled: isStalled(task),
-          stalledForSeconds: stalledForSeconds(task, now),
-          stalledAfterSeconds: task.stalledThresholdSeconds,
-          // H5: same treatment as the stalled pair above — a marker on the
-          // record, projected (not inferred) onto the board, with the duration
-          // recomputed from `blockedSince` at read time so the wait keeps
-          // counting. `types.ts` keeps `blocked` required and the three detail
-          // fields optional exactly the way `stalled`/`stalledForSeconds`/
-          // `stalledAfterSeconds` are, so the board never grows a state.
-          blocked: isBlocked(task),
-          blockedForSeconds: blockedForSeconds(task, now),
-          blockedKind: task.blockedKind,
-          blockedDetail: task.blockedDetail,
-          followUps: task.followUps?.length ?? 0,
-          unackedFollowUps: task.followUps?.filter((followUp) => !followUp.ackedAt).length ?? 0,
+          activeForSeconds: attemptDurationSeconds(task, now)
+            ?? (!task.attempts.length && !task.revivedFrom ? elapsedSeconds(task.createdAt, now) : 0),
+          ...taskActivity(task, now),
+          ...followUpCounts(task),
           reviveCount: task.reviveCount ?? 0,
         })),
       queued: tasks
@@ -399,15 +376,14 @@ export class TaskManager {
           reviveCount: task.reviveCount ?? 0,
         })),
       unreconciled: tasks
-        .filter((task) => isTaskTerminal(task.status) && task.reconciled !== true)
+        .filter(isUnreconciled)
         .map((task) => ({
           taskId: task.taskId,
           role: task.role,
           title: task.taskTitle,
           status: task.status as "completed" | "failed" | "cancelled" | "orphaned",
           reportPath: task.reportPath,
-          followUps: task.followUps?.length ?? 0,
-          unackedFollowUps: task.followUps?.filter((followUp) => !followUp.ackedAt).length ?? 0,
+          ...followUpCounts(task),
           reviveCount: task.reviveCount ?? 0,
           reusable: this.isReusable(task),
         })),
@@ -566,9 +542,8 @@ export class TaskManager {
    * that ceiling passes.
    */
   private activityAnchorMs(task: TaskRecord, now: number, thresholdMs: number): number {
-    const roundStart = parseTime(task.attempts.at(-1)?.startedAt)
-      ?? parseTime(task.startedAt)
-      ?? parseTime(task.createdAt)
+    const roundStart = parseTime(attemptStart(task))
+      ?? parseTime(task.revivedFrom || task.attempts.length > 1 ? task.updatedAt : task.createdAt)
       ?? now;
     let anchor = Math.max(roundStart, parseTime(task.lastActivityAt) ?? 0);
     // Healthy children cost nothing: only a task that already looks silent gets
@@ -1000,16 +975,8 @@ export class TaskManager {
       const outcome = this.resultFor(task);
       this.reconcile(task.taskId);
       items.push({
-        taskId: outcome.task.taskId,
-        status: outcome.task.status,
-        role: outcome.task.role,
-        title: outcome.task.taskTitle,
+        ...taskResultFacts(outcome.task),
         report: outcome.report || undefined,
-        // A revive may fail before constructing its first new attempt.
-        selfReport: outcome.task.attempts.at(-1)?.attemptId !== outcome.task.revivedFrom?.attemptId
-          ? parseSelfReport(outcome.task.attempts.at(-1)?.selfReport)
-          : undefined,
-        error: outcome.task.error,
       });
     }
     return { items, unfinished, board: this.board() };
@@ -1215,7 +1182,7 @@ export class TaskManager {
   async cancel(taskId: string, reason = "cancelled by user"): Promise<boolean> {
     const task = this.records.get(taskId);
     if (!task) return false;
-    if (task.status === "completed" || task.status === "failed" || task.status === "cancelled" || task.status === "orphaned") return false;
+    if (isTaskTerminal(task.status)) return false;
 
     const queuedIndex = this.queue.indexOf(taskId);
     if (queuedIndex >= 0) this.queue.splice(queuedIndex, 1);
@@ -1232,7 +1199,7 @@ export class TaskManager {
     if (controller) {
       controller.abort();
     } else {
-      if (task.pid && task.pidStartTime && ownerAlive({ pid: task.pid, startTime: task.pidStartTime })) terminatePid(task.pid);
+      if (task.pid && matchesChildProcess(task.pid, task.pidStartTime)) terminatePid(task.pid);
       this.scheduleScratchCleanup(task);
     }
     // Stopping execution is unconditional, even if diagnostics cannot be saved.
@@ -1640,7 +1607,7 @@ export class TaskManager {
         signal,
         onStarted: (pid, sessionPath) => {
           task.pid = pid;
-          task.pidStartTime = pid ? processStartTime(pid) : undefined;
+          task.pidStartTime = pid ? readProcessStartTime(pid) : undefined;
           if (sessionPath) {
             task.childSessionPath = sessionPath;
             attempt.sessionPath = sessionPath;
@@ -2002,7 +1969,7 @@ export class TaskManager {
 
   /**
    * E6: whether to recommend a terminal task for resume: within the recency
-   * window, below the per-role recommendation cap, and below MAX_REVIVES.
+   * window, below the per-role recommendation cap, and below the configured revive limit.
    * A zero cap hides recommendations. Neither the cap nor the window gates
    * explicit resume; permissions, a preserved session and revive budget still apply.
    */
@@ -2127,51 +2094,10 @@ function withoutScratchRoot(roots: readonly string[], scratchRoot: string | unde
   return roots.filter((root) => canonicalExistingAncestor(root) !== scratch);
 }
 
-/**
- * Wall time of the *latest attempt*, not of the task's whole life.
- *
- * Measured on a live resumed turn: a continuation that took ~30s was pushed as
- * `completed (51m01s)`, because `task.startedAt` is assigned once with `??=`
- * and is never reset by revive — so the idle gap between two rounds got billed
- * to the second one. Any "how long did this take" surface must go through here
- * (the result push and the Job Board's activeForSeconds both did).
- */
-export function attemptDurationSeconds(
-  task: Pick<TaskRecord, "startedAt" | "finishedAt" | "attempts">,
-  now?: number,
-): number | undefined {
-  const attempt = task.attempts?.[task.attempts.length - 1];
-  const startedAt = attempt?.startedAt ?? task.startedAt;
-  if (!startedAt) return undefined;
-  const start = Date.parse(startedAt);
-  if (!Number.isFinite(start)) return undefined;
-  const endedAt = attempt?.finishedAt ?? task.finishedAt;
-  const end = endedAt ? Date.parse(endedAt) : (now ?? Date.now());
-  if (!Number.isFinite(end)) return undefined;
-  return Math.max(0, Math.round((end - start) / 1000));
-}
-
 function elapsedSeconds(startedAt: string, now: number): number {
   const started = Date.parse(startedAt);
   if (!Number.isFinite(started)) return 0;
   return Math.max(0, Math.floor((now - started) / 1_000));
-}
-
-type StalledView = Pick<TaskRecord, "status" | "stalled" | "stalledSinceAt" | "stalledThresholdSeconds">;
-
-/**
- * A child process exists for these statuses. `queued` deliberately does not
- * qualify: a task waiting for a slot is starved by the queue, not stalled by
- * its child, and flagging it would blame the wrong thing.
- */
-function isChildActive(status: TaskRecord["status"]): boolean {
-  return status === "starting" || status === "running" || status === "retrying";
-}
-
-function parseTime(value: string | undefined): number | undefined {
-  if (!value) return undefined;
-  const at = Date.parse(value);
-  return Number.isFinite(at) ? at : undefined;
 }
 
 /**
@@ -2246,48 +2172,6 @@ export function toolInFlightAnchorMs(input: {
   return ceiling;
 }
 
-/** F1: is a *live* child currently degraded? Never reads as true for a settled task. */
-export function isStalled(task: StalledView): boolean {
-  return task.stalled === true && isChildActive(task.status);
-}
-
-/** How long the silence has run so far, while `stalled` is set. */
-export function stalledForSeconds(task: StalledView, now = Date.now()): number | undefined {
-  if (!isStalled(task)) return undefined;
-  const anchor = parseTime(task.stalledSinceAt);
-  if (anchor === undefined) return undefined;
-  return Math.max(0, Math.round((now - anchor) / 1_000));
-}
-
-/** H5 view of the waiting marker — see `isStalled` for the same per-attempt rule. */
-type BlockedView = Pick<TaskRecord, "status" | "blockedSince">;
-
-/**
- * F1's sibling: is a *live* child currently waiting for a human? Like a stall
- * this is an observation, not a status — a settled task can never read as
- * blocked, because the wait it reported died with it.
- */
-export function isBlocked(task: BlockedView): boolean {
-  return typeof task.blockedSince === "number" && Number.isFinite(task.blockedSince) && isChildActive(task.status);
-}
-
-/** How long the current wait has been up, computed at read time. */
-export function blockedForSeconds(task: BlockedView, now = Date.now()): number | undefined {
-  if (!isBlocked(task) || task.blockedSince === undefined) return undefined;
-  return Math.max(0, Math.round((now - task.blockedSince) / 1_000));
-}
-
-/** `stalled: no activity for Ns`, recomputed at read time so the number keeps growing. */
-export function stalledPhase(task: StalledView, now = Date.now()): string | undefined {
-  const seconds = stalledForSeconds(task, now);
-  if (seconds === undefined) return undefined;
-  return stalledPhaseText(seconds, task.stalledThresholdSeconds);
-}
-
-function stalledPhaseText(idleSeconds: number, thresholdSeconds?: number): string {
-  return `stalled: no activity for ${idleSeconds}s${thresholdSeconds ? ` (idle threshold ${thresholdSeconds}s; reported, not killed)` : ""}`;
-}
-
 function isStalledPhase(phase: string | undefined): boolean {
   return typeof phase === "string" && phase.startsWith("stalled:");
 }
@@ -2305,17 +2189,9 @@ function uniqueStrings(values: readonly string[]): string[] {
   return [...new Set(values.filter((value) => value.trim().length > 0))];
 }
 
-function isTaskActive(status: TaskRecord["status"]): boolean {
-  return status === "queued" || status === "starting" || status === "running" || status === "retrying";
-}
-
-function isTaskTerminal(status: TaskRecord["status"]): status is "completed" | "failed" | "cancelled" | "orphaned" {
-  return status === "completed" || status === "failed" || status === "cancelled" || status === "orphaned";
-}
-
 function clampTimeout(value: number | undefined): number {
   if (!Number.isFinite(value)) return defaultTimeoutSeconds();
-  return Math.max(1, Math.min(24 * 60 * 60, Math.floor(value as number)));
+  return numberAt(value, NUMERIC_SETTINGS.defaultTimeoutSeconds);
 }
 
 function retryDelay(attemptNumber: number): number {
@@ -2521,16 +2397,6 @@ function terminatePid(pid: number): void {
     } catch {
       // The process may have exited already.
     }
-  }
-}
-
-function isPidAlive(pid: number | undefined): boolean {
-  if (!pid) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
   }
 }
 

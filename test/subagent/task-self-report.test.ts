@@ -296,10 +296,4 @@ test("raw JSON, integers and whitespace-rich bodies survive manager result surfa
   }
 });
 
-test("main threads self-report sources through all three result envelopes", () => {
-  // The subagent extension imports the host SDK; inspect only the three wiring sites here.
-  const source = readFileSync(new URL("../../runtime/modules/subagent/extension.ts", import.meta.url), "utf8");
-  assert.match(source, /selfReport: task\.attempts\.at\(-1\)\?\.attemptId !== task\.revivedFrom\?\.attemptId\s*\? task\.attempts\.at\(-1\)\?\.selfReport\s*: undefined/);
-  assert.match(source, /selfReport: item\.selfReport/);
-  assert.match(source, /selfReport: status\.selfReport/);
-});
+// The actual push, status and collect envelopes are exercised in result-delivery.test.ts.

@@ -1,3 +1,5 @@
+import { extractMessageText } from "./transcript.ts";
+import { isRecord } from "./values.ts";
 import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -146,7 +148,7 @@ export function buildAutoNameExcerpt(messages: readonly unknown[]): string {
   let hasAssistant = false;
   for (const message of messages) {
     if (!isRecord(message) || (message.role !== "user" && message.role !== "assistant")) continue;
-    const text = messageText(message).replace(/\s+/g, " ").trim();
+    const text = extractMessageText(message).replace(/\s+/g, " ").trim();
     if (!text) continue;
     if (message.role === "assistant") hasAssistant = true;
     transcript.push(`${message.role}: ${text.slice(0, MAX_MESSAGE_CHARS)}`);
@@ -167,18 +169,4 @@ function assistantText(message: AssistantMessage): string {
     .filter((part): part is TextContent => part.type === "text")
     .map((part) => part.text)
     .join(" ");
-}
-
-function messageText(message: Record<string, unknown>): string {
-  if (typeof message.content === "string") return message.content;
-  if (!Array.isArray(message.content)) return "";
-  return message.content
-    .filter((part): part is Record<string, unknown> => isRecord(part) && part.type === "text")
-    .map((part) => typeof part.text === "string" ? part.text : "")
-    .filter(Boolean)
-    .join(" ");
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }

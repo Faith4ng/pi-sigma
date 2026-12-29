@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { test } from "node:test";
 import { EXA_REST_BACKEND } from "../../runtime/modules/subagent/librarian-exa-search.ts";
-import { createLibrarianSearchDispatch, EXA_REST_TOOL_NAME } from "../../runtime/modules/subagent/librarian-search-dispatch.ts";
+import { createLibrarianSearchDispatch, EXA_REST_TOOL_NAME, type SearchToolRegistry } from "../../runtime/modules/subagent/librarian-search-dispatch.ts";
 import { normalizeLibrarianSearchBackends } from "../../runtime/sigma/search-backends.ts";
 
 const exa = "mcp__exa__web_search_exa";
@@ -25,9 +25,9 @@ function fixture(
   run: (name: string, signal?: AbortSignal) => { text: string; error?: boolean; skipped?: boolean } | Promise<{ text: string; error?: boolean; skipped?: boolean }>,
 ) {
   const calls: Array<{ name: string; args: unknown }> = [];
-  const pi = {
+  const pi: SearchToolRegistry = {
     getAllTools: () => listed,
-    getPendingNamespaces: (): ReturnType<ExtensionAPI["getPendingNamespaces"]> => [],
+    getPendingNamespaces: () => [],
   };
   const ctx: Pick<ExtensionToolContext, "tools" | "executeTool"> = {
     get tools() { return listed.filter((tool) => tool.exposure !== "hidden") as unknown as Tool[]; },
@@ -68,6 +68,16 @@ test("a different provider with explicit field mappings can serve a fallback wit
   assert.equal(result.failures[0]?.code, "rate-limit");
   assert.doesNotMatch(JSON.stringify(result), /sensitive-stub-value/);
   assert.deepEqual(calls[1], { name: docs, args: { phrase: query.query, top_k: 2 } });
+});
+
+test("without deferred discovery, missing MCP tools are unavailable and registered ones still work", async () => {
+  const { pi, ctx, calls } = fixture([exaInfo], () => ({ text: "ready" }));
+  delete pi.getPendingNamespaces;
+  const run = createLibrarianSearchDispatch(pi, ctx, [{ tool: docs }, { tool: exa }], freshSignal());
+  const result = await run(query, freshSignal());
+  assert.equal(result.ok && result.backend, exa);
+  assert.equal(result.failures[0]?.code, "unavailable");
+  assert.deepEqual(calls.map(call => call.name), [exa]);
 });
 
 test("waits for the configured deferred namespace, not unrelated servers", async () => {

@@ -1,3 +1,5 @@
+import { SEARCH_LIMITS } from "./librarian-search-request.ts";
+import { asRecord } from "../../sigma/values.ts";
 import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { EXA_REST_BACKEND, type LibrarianSearchBackend, type McpSearchBackend } from "../../sigma/search-backends.ts";
 import { abortable, checkRunning } from "../../sigma/run-lifecycle.ts";
@@ -11,15 +13,8 @@ export const EXA_REST_TOOL_NAME = "pi_sigma_exa_rest_search";
 const QUERY_FIELDS = ["query", "q", "searchQuery", "search_query", "keywords"];
 const LIMIT_FIELDS = ["limit", "numResults", "num_results", "maxResults", "max_results", "count"];
 const OBJECTIVE_FIELDS = ["objective"];
-const DEFAULT_LIMIT = 5;
 const TOOL_BUDGET_MS = 15_000;
 const MAX_TEXT_CHARS = 12_000;
-
-function record(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : undefined;
-}
 
 function propertyName(
   properties: Record<string, unknown>,
@@ -35,8 +30,8 @@ function searchArguments(
   parameters: unknown,
   request: LibrarianSearchRequest,
 ): Record<string, string | number> | undefined {
-  const schema = record(parameters);
-  const properties = record(schema?.properties);
+  const schema = asRecord(parameters);
+  const properties = asRecord(schema?.properties);
   if (!properties) return undefined;
   const query = propertyName(properties, backend.queryParam, QUERY_FIELDS);
   const limit = propertyName(properties, backend.limitParam, LIMIT_FIELDS);
@@ -47,7 +42,7 @@ function searchArguments(
   if (new Set(assigned).size !== assigned.length) return undefined;
 
   const args: Record<string, string | number> = { [query]: request.query };
-  if (limit) args[limit] = request.limit ?? DEFAULT_LIMIT;
+  if (limit) args[limit] = request.limit ?? SEARCH_LIMITS.default;
   if (objective) args[objective] = request.objective ?? `Find web sources relevant to this search query: ${request.query}`;
   if (Array.isArray(schema?.required) && schema.required.some((key: unknown) => typeof key !== "string" || !Object.hasOwn(args, key))) {
     return undefined;
@@ -85,7 +80,7 @@ function resultText(content: readonly unknown[]): string {
   const blocks: string[] = [];
   let remaining = MAX_TEXT_CHARS;
   for (const item of content) {
-    const block = record(item);
+    const block = asRecord(item);
     if (block?.type !== "text" || typeof block.text !== "string") continue;
     // Bound before stripping controls, so unexpected backend output cannot
     // inject terminal escapes or make the bridge serialize an oversized result.
@@ -104,8 +99,13 @@ function classifyBackendFailure(text: string): LibrarianSearchFailure["code"] {
   return "backend-error";
 }
 
+/** Hosts without deferred MCP discovery can still use already registered tools. */
+export interface SearchToolRegistry extends Pick<ExtensionAPI, "getAllTools"> {
+  getPendingNamespaces?(): readonly { namespace: { name: string }; ready: Promise<void> }[];
+}
+
 export function createLibrarianSearchDispatch(
-  pi: Pick<ExtensionAPI, "getAllTools" | "getPendingNamespaces">,
+  pi: SearchToolRegistry,
   ctx: Pick<ExtensionToolContext, "tools" | "executeTool">,
   backends: readonly LibrarianSearchBackend[],
   sessionSignal: AbortSignal,
@@ -126,7 +126,7 @@ export function createLibrarianSearchDispatch(
         checkRunning(callSignal);
         const findTool = () => pi.getAllTools().find(({ name }) => name === toolName);
         let info = findTool();
-        if (!info && backend !== EXA_REST_BACKEND) {
+        if (!info && backend !== EXA_REST_BACKEND && pi.getPendingNamespaces) {
           const pending = pi.getPendingNamespaces()
             .filter(({ namespace }) => toolName.startsWith(`${namespace.name}__`))
             .sort((a, b) => b.namespace.name.length - a.namespace.name.length)[0];
@@ -170,7 +170,7 @@ export function createLibrarianSearchDispatch(
           // can choose any denial text, so don't classify it by message.
           return { ok: false, failures: [...failures, failure("policy", label)] };
         }
-        const tagged = backend === EXA_REST_BACKEND ? record(outcome.result.details)?.exaRestFailure : undefined;
+        const tagged = backend === EXA_REST_BACKEND ? asRecord(outcome.result.details)?.exaRestFailure : undefined;
         const code = backend !== EXA_REST_BACKEND ? classifyBackendFailure(text)
           : typeof tagged === "string" && Object.hasOwn(DIAGNOSTICS, tagged) ? tagged as LibrarianSearchFailure["code"]
           : "backend-error";

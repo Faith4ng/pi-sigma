@@ -45,6 +45,7 @@ async function run() {
   const manager = sdk.SessionManager.inMemory(init.workspace);
   const runtime = await sdk.ModelRuntime.create({ allowModelNetwork: false, refreshOnCreate: false,
     modelsPath: null, authPath: join(process.env.HOME!, "auth.json") });
+  ensure("dispose" in runtime && typeof runtime.dispose === "function", "reviewer runtime cannot be disposed");
   const model = init.model;
   // The parent owns the exact physical model and authentication. Only the
   // child's independent SDK-projected messages cross the private channel.

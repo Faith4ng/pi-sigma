@@ -16,22 +16,25 @@
  *    times, which is exactly why H5 never drives that state machine; see
  *    `runtime/modules/subagent/blocked-policy.ts`).
  */
+import { NUMERIC_SETTINGS } from "../../sigma/setting-limits.ts";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
+import { paneLauncher } from "../../sigma/command.ts";
+export { shellQuote } from "../../sigma/command.ts";
 import { join, resolve } from "node:path";
 import {
-  SUPPORTED_HERDR_PROTOCOLS,
+  type HerdrAvailability,
   type AgentInfo,
   Herdr,
   HerdrSocket,
   HERDR_EVENT,
   decodeBlockedLabel,
   detectContext,
-  isSupportedProtocol,
-  statusAsync,
+  herdrAvailability,
+  waitForShellReady,
   type TabInfo,
   toAgentName,
   toPaneLabel,
@@ -250,7 +253,7 @@ export function childClaimTtlMs(timeoutSeconds: number, ttlMs: number = finished
 }
 
 /** Default width of the V13 mid-run-`done` grace window. */
-export const DEFAULT_DONE_GRACE_MS = 30_000;
+export const DEFAULT_DONE_GRACE_MS = NUMERIC_SETTINGS.doneGraceMs.initial;
 
 /**
  * Parse `supervision.doneGraceMs`. `0` is a legal value — it restores the old
@@ -315,10 +318,7 @@ const FOLLOW_UP_ACK_TIMEOUT_MS = 20_000;
 /** Above this, the envelope is handed over as a file the child must read (V12). */
 export const DIRECT_PROMPT_LIMIT = 12_000;
 
-export interface PaneBackendAvailability {
-  available: boolean;
-  reason?: string;
-}
+export type PaneBackendAvailability = HerdrAvailability;
 
 /**
  * Cheap gate for the only backend: is a usable herdr session present right now?
@@ -326,17 +326,7 @@ export interface PaneBackendAvailability {
  * there is no herdr environment — there is no other backend to fall back to.
  */
 export async function paneBackendAvailable(signal?: AbortSignal): Promise<PaneBackendAvailability> {
-  const context = detectContext();
-  if (!context.available) return { available: false, reason: context.reason };
-  const server = await statusAsync(undefined, signal);
-  if (!server.serverRunning) return { available: false, reason: "herdr server is not running" };
-  if (!isSupportedProtocol(server.serverProtocol)) {
-    return {
-      available: false,
-      reason: `herdr protocol ${server.serverProtocol} unsupported (measured: ${SUPPORTED_HERDR_PROTOCOLS.join(", ")})`,
-    };
-  }
-  return { available: true };
+  return herdrAvailability(detectContext(), signal);
 }
 
 /**
@@ -588,25 +578,9 @@ export function buildPaneChildArgs(
   return args;
 }
 
-/**
- * Quote one argv token for the *pane's* shell.
- *
- * `pane run` types a command string into a real shell, so an unquoted value
- * like `--name explorer: read the file` would be word-split into orphan
- * arguments — and a stray token that pi cannot parse is fed to the model as a
- * prompt (measured twice: D13/D16). Anything outside a safe charset gets
- * single-quoted with the POSIX `'"'"'` idiom. (A backslash escape is *not* an
- * option here: inside `'...'` a backslash is a literal character, so `'it\''s'`
- * yields `it\s`, not `it's` — measured by the round-trip test.)
- */
-export function shellQuote(value: string): string {
-  if (value === "") return "''";
-  return /^[A-Za-z0-9_.@:/+=-]+$/.test(value) ? value : `'${value.replace(/'/g, `'"'"'`)}'`;
-}
-
 /** The shell command that starts one sigma child inside an existing pane. */
 export function paneRunCommand(args: string[], bin = process.env.PI_SIGMA_PI_BIN?.trim() || "pi"): string {
-  return [bin, ...args].map(shellQuote).join(" ");
+  return paneLauncher(bin, args);
 }
 
 /**
@@ -757,7 +731,7 @@ export function childEnv(options: ChildRunOptions): Record<string, string> {
     // consumer was removed because its newSession() call silenced herdr's agent
     // state reporter (D21).
     PI_SIGMA_SESSION_LINKED: options.sessionLaunchPath ? "1" : "",
-    PI_SIGMA_HOME: process.env.HOME ?? "",
+    PI_SIGMA_HOME: homedir(),
     // Child-internal generation telemetry: createChildTab receives an explicit
     // env map, so these controls must be forwarded rather than assumed inherited.
     PI_SIGMA_GENERATION_BRIDGE: process.env.PI_SIGMA_GENERATION_BRIDGE ?? "",
@@ -1346,7 +1320,7 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
   sweepChildTabsBeforeSpawn(herdr);
   const context = herdr.context;
   const sourceDir = RUNTIME_DIR;
-  const agentDir = process.env.PI_CODING_AGENT_DIR || join(process.env.HOME ?? "/tmp", ".pi", "agent");
+  const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
   // Local sink: `note()`/`stderrParts` are declared below this point.
   const preflight: string[] = [];
   let sessionLaunchPath = options.resumeSessionPath;
@@ -1533,8 +1507,8 @@ async function runPaneChildRun(options: ChildRunOptions): Promise<ChildRunResult
       // (a) the new tab's shell is not at its prompt yet, so a command typed
       // immediately is silently dropped (D9) — confirm the prompt with the
       // split-marker dance before typing anything that matters.
-      const shellReady = await abortable(herdr.runInPaneUntil(paneId!, "true", { attempts: 6, timeoutMs: 2_500, signal: options.signal }), options.signal);
-      if (!shellReady) throw new Error(`the child shell never reached its prompt in ${paneId}`);
+      const shellReady = await abortable(waitForShellReady(herdr, paneId!, { attempts: 6, timeoutMs: 2_500, signal: options.signal }), options.signal);
+      if (!shellReady) throw new Error(`the child shell never reached its prompt in ${paneId} (expected ${process.platform === "win32" ? "PowerShell" : "a POSIX shell"})`);
       checkRunning(options.signal);
       // (b) launch pi ourselves: there is no readiness gate to time out on.
       const command = paneRunCommand(childArgs);

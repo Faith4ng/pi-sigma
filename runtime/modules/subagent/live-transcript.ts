@@ -1,10 +1,10 @@
+import { matchesSessionHeader, SESSION_HEADER_BYTES, sessionCandidates, transcriptTail } from "../../sigma/transcript.ts";
 import { open, readdir, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { TaskRecord } from "./types.ts";
 
 /** Display-only budget. Authoritative supervision/report extraction is separate. */
 export const LIVE_TRANSCRIPT_BYTES = 2 * 1024 * 1024;
-const HEADER_BYTES = 64 * 1024;
 
 export interface LiveTranscriptSnapshot {
   path?: string;
@@ -26,12 +26,9 @@ async function headerMatches(path: string, sessionId: string): Promise<boolean> 
   let file: Awaited<ReturnType<typeof open>> | undefined;
   try {
     file = await open(path, "r");
-    const bytes = Buffer.allocUnsafe(HEADER_BYTES);
+    const bytes = Buffer.allocUnsafe(SESSION_HEADER_BYTES);
     const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
-    const end = bytes.subarray(0, bytesRead).indexOf(10);
-    if (end < 0 && bytesRead === HEADER_BYTES) return false;
-    const header = JSON.parse(bytes.subarray(0, end < 0 ? bytesRead : end).toString("utf8"));
-    return header?.type === "session" && header?.id === sessionId;
+    return matchesSessionHeader(bytes.subarray(0, bytesRead), sessionId);
   } catch { return false; }
   finally { await file?.close(); }
 }
@@ -42,9 +39,7 @@ async function resolveSession(task: TaskRecord, sessionDir: string, cached?: str
   if (await exists(cached)) return { path: cached, current: true };
   if (discover && attempt?.sessionId) {
     try {
-      const names = (await readdir(sessionDir)).filter((name) => name.endsWith(".jsonl"));
-      const prefix = attempt.sessionId.slice(0, 8);
-      for (const group of [names.filter((name) => name.includes(prefix)), names.filter((name) => !name.includes(prefix))]) {
+      for (const group of sessionCandidates(await readdir(sessionDir), attempt.sessionId)) {
         for (const name of group) {
           const path = resolve(sessionDir, name);
           if (await headerMatches(path, attempt.sessionId)) return { path, current: true };
@@ -97,12 +92,7 @@ export class LiveTranscriptReader {
         if (!bytesRead) break;
         count += bytesRead;
       }
-      let tail = bytes.subarray(0, count);
-      if (start > 0) {
-        const end = tail.indexOf(10);
-        // Never parse a partial first JSON record or split UTF-8 character.
-        tail = end < 0 ? Buffer.alloc(0) : tail.subarray(end + 1);
-      }
+      const tail = transcriptTail(bytes.subarray(0, count), start);
       this.stamp = stamp;
       this.snapshot = { path, text: tail.toString("utf8"), truncated: start > 0 };
       return this.snapshot;

@@ -14,7 +14,7 @@ import { hostState } from "../../runtime/sigma/host-runtime.ts";
 import { TaskManager } from "../../runtime/modules/subagent/task-manager.ts";
 import { removeTaskScratchRoot } from "../../runtime/sigma/path-policy.ts";
 import { runPaneChild, createViewSnapshot, releaseTranscriptOwner, __test__, __testOnly } from "../../runtime/modules/subagent/pane-runner.ts";
-import { assertNoForeignSessionWriters, moveGroupToTrash } from "../../runtime/modules/subagent/picker.ts";
+import { assertNoForeignSessionWriters, deleteSessionGroup, moveGroupToTrash } from "../../runtime/modules/subagent/picker.ts";
 import type { ChildRunOptions, ChildRunResult, TaskRecord } from "../../runtime/modules/subagent/types.ts";
 
 const exec = promisify(execFile);
@@ -127,7 +127,8 @@ test("single-writer leases reject a second process and reclaim a confirmed dead 
   reclaimed.release();
   assert.equal(existsSync(first.path), false);
   assert.equal(ownerAlive({ pid: process.pid, startTime: processStartTime(process.pid) }), true);
-  assert.equal(ownerAlive({ pid: process.pid, startTime: "wrong-kernel-start" }), false);
+  // No kernel start marker means we cannot prove that a live PID was reused.
+  assert.equal(ownerAlive({ pid: process.pid, startTime: "wrong-kernel-start" }), !processStartTime(process.pid));
 });
 
 test("a corrupt lease is unknown ownership, never permission to overwrite", () => {
@@ -274,6 +275,28 @@ test("deletion guard refuses foreign writers but permits only explicitly owned p
   const agents = [{ agent_session: { value: path } }];
   assert.throws(() => assertNoForeignSessionWriters([path], agents, new Set()), /still open/);
   assert.doesNotThrow(() => assertNoForeignSessionWriters([path], agents, new Set([path])));
+});
+
+test("missing trash refuses deletion before contacting Herdr or cancelling tasks", async (t) => {
+  const path = join(tempDir("sigma-no-trash-"), "session.jsonl");
+  writeFileSync(path, "original session");
+  const previous = process.env.PATH;
+  process.env.PATH = "";
+  t.after(() => {
+    if (previous === undefined) delete process.env.PATH;
+    else process.env.PATH = previous;
+  });
+  const messages: string[] = [];
+  const ctx = {
+    sessionManager: { getSessionFile: () => undefined },
+    ui: { notify: (message: string) => messages.push(message) },
+  };
+  let cancelled = false;
+  const manager = { cancelForSessions() { cancelled = true; } };
+  assert.deepEqual(await deleteSessionGroup(ctx as never, manager as never, [{ path }] as never), []);
+  assert.equal(cancelled, false);
+  assert.match(messages.join(" "), /gio trash or trash on PATH/);
+  assert.equal(readFileSync(path, "utf8"), "original session");
 });
 
 test("unavailable trash preserves every source file and never falls back to permanent unlink", async () => {

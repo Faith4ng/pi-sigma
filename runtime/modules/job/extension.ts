@@ -3,11 +3,13 @@ import { resolve } from "node:path";
 import { Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { loadSettings } from "../../sigma/settings.ts";
+import { linuxProcessRequirement } from "../../sigma/process-identity.ts";
 import type { TaskSource } from "../../sigma/tasks.ts";
 import { closeFinishedJobViewsForSessionShutdown, rememberJobView } from "./retention.ts";
 import { jobKind, listBuilds, ownedJob, readBuildStatus, taskRoot, type BuildJob, type BuildOwner, type BuildStatus, type JobKind } from "./store.ts";
 import { openSubscriptions, sameOwner, saveForReload, type JobSubscriptions, type Subscription } from "./subscriptions.ts";
 import { launchBuild, openBuildView, requestBuildCancel } from "./terminal.ts";
+import { resultObservationDeadline } from "./timing.ts";
 
 const JobParameters = Type.Object({
   action: Type.Union([Type.Literal("start"), Type.Literal("status")], { description: "Submit a new run or inspect an existing run from this session" }),
@@ -68,11 +70,19 @@ interface ActiveSession {
 }
 
 /** Only presentation and delivery run in Pi; quitting never signals a build. */
-export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => string; launch: typeof launchBuild }, kind: JobKind = "build") {
+interface TaskRuntime {
+  root(): string;
+  launch: typeof launchBuild;
+  /** Injected runners can have a different manifest store. Ownership is checked here regardless. */
+  read?: (dir: string) => BuildJob;
+}
+
+export function registerBuildTasks(pi: ExtensionAPI, runtime?: TaskRuntime, kind: JobKind = "build") {
   const taskRuntime = runtime ?? { root: () => taskRoot(kind), launch: launchBuild };
   const noun = kind === "job" ? "task" : "build";
   const toolName = kind === "job" ? "sigma_job" : "sigma_build";
   const toolLabel = kind === "job" ? "Pi Sigma Task" : "Pi Sigma Build";
+  const unavailable = runtime ? undefined : linuxProcessRequirement();
   let active: ActiveSession | undefined;
   const observers = new Set<() => void>();
 
@@ -152,7 +162,7 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => str
     } catch {
       // The bounded deadline read below is still available without a watcher.
     }
-    timer = setTimeout(() => inspect(true), Math.max(1, job.deadlineAt + 8_000 - Date.now()));
+    timer = setTimeout(() => inspect(true), Math.max(1, resultObservationDeadline(job) - Date.now()));
     timer.unref();
     observers.add(dispose);
     inspect();
@@ -160,6 +170,7 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => str
 
   pi.on("session_start", (event, ctx) => {
     clearSession();
+    if (unavailable) return;
     const subscriptions = openSubscriptions(kind, buildOwner(ctx), event.reason === "reload");
     if (!subscriptions) return;
     const session = { ctx, subscriptions };
@@ -173,7 +184,7 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => str
       if (active !== session) return;
       for (const [id, subscription] of inherited) {
         try {
-          const { dir, job } = ownedJob(taskRuntime.root(), id, subscriptions.owner);
+          const { dir, job } = ownedJob(taskRuntime.root(), id, subscriptions.owner, runtime?.read);
           if (jobKind(job) === kind) {
             // observe installs the watcher before inspecting a possible gap result.
             observe(dir, job, session, subscription);
@@ -188,7 +199,7 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => str
   pi.on("session_shutdown", async (event) => {
     if (event?.reason === "reload" && active) saveForReload(kind, active.subscriptions);
     clearSession();
-    if (kind === "job") await closeFinishedJobViewsForSessionShutdown(event?.reason);
+    if (!unavailable && kind === "job") await closeFinishedJobViewsForSessionShutdown(event?.reason);
   });
   pi.on("session_tree", invalidateUserTask);
   pi.on("input", (event) => {
@@ -210,13 +221,13 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => str
 
   pi.registerTool({
     name: toolName, label: toolLabel,
-    description: kind === "job"
+    description: unavailable ? `Unavailable here. The tmux task runner ${unavailable}.` : kind === "job"
       ? "Run an authorized long non-interactive local task (e.g. download, extraction, verification, or upload) in a non-focused Herdr tab. Start requires cwd, argv, and timeoutSeconds and returns without waiting. Status takes the full task ID. No child agent is started."
       : "Start an authorized non-interactive local build in a non-focused Herdr tab, or read that build's status by ID. Start returns without waiting for the build. It never runs a child agent.",
-    promptSnippet: kind === "job"
+    promptSnippet: unavailable ? `Unavailable here. The tmux task runner ${unavailable}.` : kind === "job"
       ? "Run an authorized long local task in a non-focused Herdr tab or inspect its saved status"
       : "Start an authorized visible local build or inspect its saved result without waiting",
-    promptGuidelines: kind === "job"
+    promptGuidelines: unavailable ? [`${toolName} is unavailable on this host and ${unavailable}.`] : kind === "job"
       ? [
         "In a Herdr Pi parent session, use sigma_job for authorized non-interactive local tasks that are long-running or would need a separate terminal for progress or to survive closing the view (e.g. download, extraction, verification, or local upload steps). Do not launch these via the bash tool or by opening Kitty or tmux yourself. Use sigma_build for builds and bash for ordinary short commands. Installation, privilege escalation, interactive work, and remote execution follow their own workflows.",
         "For sigma_job start, pass an absolute cwd, argv for a real program such as pi-download or an existing script, and timeoutSeconds. Do not pass inline shell commands or credentials.",
@@ -231,11 +242,12 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => str
     parameters: kind === "job" ? JobParameters : BuildParameters,
     async execute(_callId, params, signal, _onUpdate, ctx) {
       try {
+        if (unavailable) throw new Error(`The tmux task runner ${unavailable}; nothing was started`);
         const owner = buildOwner(ctx);
         if (!owner) throw new Error(`${toolLabel} requires a persisted parent session`);
         const root = taskRuntime.root();
         if (params.action === "status") {
-          const { dir, job } = ownedJob(root, params.id ?? "", owner);
+          const { dir, job } = ownedJob(root, params.id ?? "", owner, runtime?.read);
           const status = readBuildStatus(dir, job);
           return { content: [{ type: "text" as const, text: formatBuild(status, jobKind(job)) }], details: { status } };
         }
@@ -278,15 +290,17 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: { root: () => str
 
   return {
     list(ctx: ExtensionContext): BuildStatus[] {
+      if (unavailable) return [];
       const owner = buildOwner(ctx);
       return owner ? listBuilds(taskRuntime.root(), owner) : [];
     },
     async select(ctx: ExtensionCommandContext, id: string): Promise<void> {
+      if (unavailable) return ctx.ui.notify(`The tmux task runner ${unavailable}`, "warning");
       const owner = buildOwner(ctx);
       if (!owner) return;
       const root = taskRuntime.root();
       try {
-        const { dir, job } = ownedJob(root, id, owner);
+        const { dir, job } = ownedJob(root, id, owner, runtime?.read);
         const status = readBuildStatus(dir, job);
         const actions = ["Details", "Open Herdr tab"];
         if (status.state === "submitted" || status.state === "running") actions.push(`Cancel ${noun}`);

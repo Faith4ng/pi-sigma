@@ -2,19 +2,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { closeSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalExistingAncestor, ensureDirectoryWithoutSymlinks, safeTempRoot } from "./path-policy.ts";
+import { processPresence, readProcessStartTime as processStartTime } from "./process-identity.ts";
+export { processStartTime };
 
 interface Owner { pid: number; startTime?: string; token: string }
 
-export function processStartTime(pid: number): string | undefined {
-  try {
-    const raw = readFileSync(`/proc/${pid}/stat`, "utf8");
-    return raw.slice(raw.lastIndexOf(")") + 1).trim().split(/\s+/)[19];
-  } catch { return undefined; }
-}
-
 export function ownerAlive(owner: Pick<Owner, "pid" | "startTime">): boolean {
-  if (!Number.isInteger(owner.pid) || owner.pid <= 0) return false;
-  try { process.kill(owner.pid, 0); } catch (error: any) { return error?.code === "EPERM"; }
+  const presence = processPresence(owner.pid);
+  if (presence !== "present") return presence === "inaccessible";
   const current = processStartTime(owner.pid);
   return !owner.startTime || !current || owner.startTime === current;
 }

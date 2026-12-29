@@ -1,3 +1,4 @@
+import { matchesSessionHeader, parseTranscriptRecord, SESSION_HEADER_BYTES, sessionCandidates, transcriptTail } from "./transcript.ts";
 import { closeSync, fstatSync, openSync, readSync, readdirSync, statSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -26,19 +27,12 @@ export function readTranscriptTail(path: string): TranscriptEntry[] {
       if (!n) break;
       count += n;
     }
-    let tail = bytes.subarray(0, count);
-    if (start > 0) {
-      const boundary = tail.indexOf(10);
-      if (boundary < 0) return [];
-      tail = tail.subarray(boundary + 1); // Discard the possibly truncated first record.
-    }
+    const tail = transcriptTail(bytes.subarray(0, count), start);
     const entries: TranscriptEntry[] = [];
     for (const line of tail.toString("utf8").split("\n")) {
       if (!line.trim()) continue;
-      try {
-        const value = JSON.parse(line);
-        if (value && typeof value === "object" && !Array.isArray(value)) entries.push(value);
-      } catch { /* An incomplete last record is normal while streaming. */ }
+      const entry = parseTranscriptRecord(line);
+      if (entry) entries.push(entry);
     }
     return entries;
   } finally { closeSync(fd); }
@@ -49,12 +43,9 @@ function headerMatches(path: string, sessionId: string): boolean {
   let fd: number | undefined;
   try {
     fd = openSync(path, "r");
-    const bytes = Buffer.allocUnsafe(CHUNK_BYTES);
+    const bytes = Buffer.allocUnsafe(SESSION_HEADER_BYTES);
     const count = readSync(fd, bytes, 0, bytes.length, 0);
-    const end = bytes.subarray(0, count).indexOf(10);
-    if (end < 0 && count === CHUNK_BYTES) return false;
-    const header = JSON.parse(bytes.subarray(0, end < 0 ? count : end).toString("utf8"));
-    return header?.type === "session" && header?.id === sessionId;
+    return matchesSessionHeader(bytes.subarray(0, count), sessionId);
   } catch {
     return false;
   } finally {
@@ -62,16 +53,10 @@ function headerMatches(path: string, sessionId: string): boolean {
   }
 }
 
-function candidateGroups(sessionDir: string, sessionId: string): string[][] {
-  const names = readdirSync(sessionDir).filter((name) => name.endsWith(".jsonl"));
-  const prefix = sessionId.slice(0, 8);
-  return [names.filter((name) => name.includes(prefix)), names.filter((name) => !name.includes(prefix))];
-}
-
 /** Prefer id-bearing filenames; legacy names are inspected only on a miss. */
 export function findSessionFile(sessionDir: string, sessionId: string): string | undefined {
   try {
-    for (const group of candidateGroups(sessionDir, sessionId)) {
+    for (const group of sessionCandidates(readdirSync(sessionDir), sessionId)) {
       for (const name of group) {
         const path = resolve(sessionDir, name);
         if (headerMatches(path, sessionId)) return path;
@@ -85,7 +70,7 @@ export function findSessionFile(sessionDir: string, sessionId: string): string |
 
 export function newestSessionFile(sessionDir: string, sessionId: string): string | undefined {
   try {
-    for (const group of candidateGroups(sessionDir, sessionId)) {
+    for (const group of sessionCandidates(readdirSync(sessionDir), sessionId)) {
       let best: { path: string; mtime: number } | undefined;
       for (const name of group) {
         const path = resolve(sessionDir, name);
@@ -218,14 +203,8 @@ export class ChildTranscriptReader {
         let start = 0;
         for (let end = combined.indexOf(10); end >= 0; end = combined.indexOf(10, start)) {
           const line = combined.subarray(start, end).toString("utf8").trim();
-          if (line) {
-            try {
-              const entry = JSON.parse(line);
-              if (entry && typeof entry === "object" && !Array.isArray(entry)) this.entries.push(entry);
-            } catch {
-              // Malformed complete records do not poison later valid lines.
-            }
-          }
+          const entry = line && parseTranscriptRecord(line);
+          if (entry) this.entries.push(entry);
           start = end + 1;
         }
         this.pending = Buffer.from(combined.subarray(start));

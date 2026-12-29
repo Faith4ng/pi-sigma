@@ -91,11 +91,14 @@ export function canonicalWritePath(inputPath: string): string {
   }
 }
 
-export function isWithin(root: string, candidate: string): boolean {
-  const rootPath = canonicalExistingAncestor(root);
-  const candidatePath = canonicalExistingAncestor(candidate);
-  const remainder = relative(rootPath, candidatePath);
+/** Lexical containment alone does not check for symlinks or junctions. */
+export function isLexicallyWithin(root: string, candidate: string): boolean {
+  const remainder = relative(root, candidate);
   return remainder === "" || (remainder !== ".." && !remainder.startsWith(`..${sep}`) && !isAbsolute(remainder));
+}
+
+export function isWithin(root: string, candidate: string): boolean {
+  return isLexicallyWithin(canonicalExistingAncestor(root), canonicalExistingAncestor(candidate));
 }
 
 export function assertDirectory(pathValue: string, label: string): string {
@@ -337,10 +340,7 @@ function symlinkOutboundHint(targetPath: string, resolved: string, allowedRoots:
   try {
     const lexical = resolve(targetPath);
     if (lexical === resolved) return "";
-    const previouslyInside = allowedRoots.find((root) => {
-      const base = resolve(root);
-      return lexical === base || lexical.startsWith(base + sep);
-    });
+    const previouslyInside = allowedRoots.find(root => isLexicallyWithin(root, lexical));
     if (!previouslyInside) return "";
     return `; note: ${lexical} sits lexically inside authorized root ${previouslyInside}, but a symlink on the way resolves it outside every root; if that is intended, add "${resolved}" (or its directory) to authorizedPaths`;
   } catch {
@@ -354,7 +354,8 @@ function formatRoots(roots: readonly string[]): string {
 }
 
 function hasPathSegment(pathValue: string, wanted: string): boolean {
-  return resolve(pathValue).split(sep).some((segment) => segment === wanted);
+  return resolve(pathValue).split(sep).some((segment) =>
+    process.platform === "win32" ? segment.replace(/[. ]+$/, "").toLowerCase() === wanted.toLowerCase() : segment === wanted);
 }
 
 function assertGitMetadataImmutable(resolved: string, requestedPath: string): void {

@@ -5,8 +5,11 @@ import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { isDeepStrictEqual } from "node:util";
-import type { ExtensionAPI, ExtensionToolContext, UsageRecord } from "@earendil-works/pi-coding-agent";
-import { Herdr } from "../../sigma/herdr.ts";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { Herdr, herdrAvailability, waitForShellReady } from "../../sigma/herdr.ts";
+import { linuxProcessRequirement } from "../../sigma/process-identity.ts";
+import { quotePosixArg } from "../../sigma/command.ts";
 import { safeTempRoot } from "../../sigma/path-policy.ts";
 import { type ReviewEvidence } from "./reviewer-evidence.ts";
 import { bind, citationRequest, compareReadVersions, decode, ensure, followupQuoteRequest, rejectionRequest, reviewerPrompt, type Delivery, type Execution, type Identity, type Tool } from "./reviewer-v2.ts";
@@ -14,12 +17,12 @@ import { bind, citationRequest, compareReadVersions, decode, ensure, followupQuo
 export type ReviewRun = {
   ids: Identity; evidence: ReviewEvidence; context: ExtensionToolContext; packageRoot: string;
   signal: AbortSignal; current(): void; ready(execution: Execution): void;
-  meter(tokens: number, usage?: UsageRecord["usage"]): void;
+  meter(tokens: number, usage?: AssistantMessage["usage"]): void;
   thinking?: ReturnType<ExtensionAPI["getThinkingLevel"]>;
 };
 const quote = (s: string) => {
   ensure(!/[\p{Cc}\p{Cf}]/u.test(s), "unsafe launcher path");
-  return "'" + s.replaceAll("'", "'\\''") + "'";
+  return quotePosixArg(s);
 };
 
 async function converse(socket: Socket, tabId: string, paneId: string, herdr: Herdr, ticket: string, run: ReviewRun,
@@ -154,8 +157,11 @@ async function converse(socket: Socket, tabId: string, paneId: string, herdr: He
 }
 
 export async function runReviewerPane(run: ReviewRun): Promise<Delivery> {
+  const missing = linuxProcessRequirement();
+  if (missing) throw new Error(`Reviewer ${missing}`);
   const herdr = new Herdr();
-  ensure(herdr.available && herdr.context.workspaceId, "Herdr required");
+  const gate = await herdrAvailability(herdr.context, run.signal);
+  ensure(gate.available, gate.reason ?? "Herdr required");
   const { evidence } = run;
   const link = new AbortController();
   const signal = AbortSignal.any([run.signal, link.signal]);
@@ -171,14 +177,18 @@ export async function runReviewerPane(run: ReviewRun): Promise<Delivery> {
   try {
     ensure(Buffer.byteLength(path) < 106, "private socket path too long");
     run.current();
-    server.listen(path);
-    await once(server, "listening", { signal });
+    signal.throwIfAborted();
     const { tab, pane } = await herdr.createChildTabAsync({
       cwd: evidence.work.workspace, label: `reviewer-${run.ids.taskId.slice(0, 8)}`, env: { SIGMA_REVIEW_TICKET: ticket },
     });
     tabId = tab.tab_id;
-    ensure(pane.tab_id === tabId && pane.workspace_id === herdr.context.workspaceId && tab.focused !== true
-      && pane.pane_id !== herdr.context.paneId && tabId !== herdr.context.tabId, "reviewer tab mismatch");
+    ensure(tab.focused !== true, "reviewer tab unexpectedly focused");
+    ensure(await waitForShellReady(herdr, pane.pane_id, {
+      attempts: 3, timeoutMs: 1_500, signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+    }), "reviewer shell did not become ready");
+    signal.throwIfAborted();
+    server.listen(path);
+    await once(server, "listening", { signal });
     run.current();
     signal.throwIfAborted();
     let accept!: (report: Delivery) => void;

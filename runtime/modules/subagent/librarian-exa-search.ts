@@ -1,3 +1,5 @@
+import { INVALID_SEARCH_REQUEST, normalizeSearchRequest, SEARCH_LIMITS } from "./librarian-search-request.ts";
+import { asRecord } from "../../sigma/values.ts";
 import { abortable, checkRunning } from "../../sigma/run-lifecycle.ts";
 import { EXA_REST_BACKEND } from "../../sigma/search-backends.ts";
 import { boundedResponse, cancelResponse, requestBudget, WebResponseError } from "./child/web-response.ts";
@@ -12,11 +14,6 @@ export { EXA_REST_BACKEND };
 
 const EXA_SEARCH_ENDPOINT = "https://api.exa.ai/search";
 const DEFAULT_TIMEOUT_MS = 12_000;
-const DEFAULT_NUM_RESULTS = 5;
-const MIN_NUM_RESULTS = 1;
-const MAX_NUM_RESULTS = 10;
-const MAX_QUERY_CHARS = 2000;
-const MAX_OBJECTIVE_CHARS = 8000;
 const MAX_REQUEST_BYTES = 64 * 1024;
 const MAX_RESPONSE_BYTES = 512 * 1024;
 const MAX_TEXT_CHARS = 12_000;
@@ -32,47 +29,9 @@ const TIMEOUT_MESSAGE = "Exa REST search exceeded its request deadline. Retry la
 const NETWORK_ERROR_MESSAGE = "Exa REST search failed before a valid response was received. Retry later or check network connectivity.";
 const INVALID_RESPONSE_MESSAGE = "Exa REST search returned an invalid or oversized response. Retry later or check the Exa service.";
 const NO_RESULTS_MESSAGE = "Exa REST search returned no usable results. Try a broader or different query.";
-const INVALID_REQUEST_MESSAGE = "Search requires a non-empty query (max 2000 characters), an optional integer limit from 1 to 10, and an optional objective (max 8000 characters).";
-
-interface NormalizedSearchRequest {
-  query: string;
-  limit: number;
-  objective?: string;
-}
-
-function record(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : undefined;
-}
 
 function failure(code: LibrarianSearchFailure["code"], message: string): LibrarianSearchOutcome {
   return { ok: false, failures: [{ backend: EXA_REST_BACKEND, code, message }] };
-}
-
-function normalizeRequest(value: unknown): NormalizedSearchRequest | undefined {
-  const input = record(value);
-  if (!input || !Object.keys(input).every((key) => key === "query" || key === "limit" || key === "objective")) {
-    return undefined;
-  }
-  const query = typeof input.query === "string" ? input.query.trim() : "";
-  if (!query || query.length > MAX_QUERY_CHARS) return undefined;
-  let limit = DEFAULT_NUM_RESULTS;
-  if (input.limit !== undefined) {
-    if (typeof input.limit !== "number" || !Number.isInteger(input.limit)
-      || input.limit < MIN_NUM_RESULTS || input.limit > MAX_NUM_RESULTS) {
-      return undefined;
-    }
-    limit = input.limit;
-  }
-  let objective: string | undefined;
-  if (input.objective !== undefined) {
-    if (typeof input.objective !== "string") return undefined;
-    const trimmed = input.objective.trim();
-    if (trimmed.length > MAX_OBJECTIVE_CHARS) return undefined;
-    if (trimmed) objective = trimmed;
-  }
-  return objective ? { query, limit, objective } : { query, limit };
 }
 
 function createRedactor(apiKey: string): (value: string) => string {
@@ -155,13 +114,13 @@ function boundedHighlights(value: unknown, redact: (value: string) => string): s
 
 /** Select only title, safe http(s) URL, and bounded highlights from Exa results. */
 function formatResults(payload: unknown, limit: number, redact: (value: string) => string): string | undefined {
-  const input = record(payload);
+  const input = asRecord(payload);
   if (!input || !Array.isArray(input.results)) return undefined;
   const blocks: string[] = [];
-  const maxResults = Math.min(limit, MAX_NUM_RESULTS);
+  const maxResults = Math.min(limit, SEARCH_LIMITS.max);
   for (const item of input.results) {
     if (blocks.length >= maxResults) break;
-    const result = record(item);
+    const result = asRecord(item);
     if (!result) continue;
     const url = safeSourceUrl(result.url, redact);
     if (!url) continue;
@@ -200,8 +159,9 @@ export function createExaRestSearch(options: {
   return async (request: LibrarianSearchRequest, signal?: AbortSignal): Promise<LibrarianSearchOutcome> => {
     const caller = signal ?? new AbortController().signal;
     checkRunning(caller);
-    const input = normalizeRequest(request);
-    if (!input) return failure("invalid-request", INVALID_REQUEST_MESSAGE);
+    const input = normalizeSearchRequest(request);
+    if (!input) return failure("invalid-request", INVALID_SEARCH_REQUEST);
+    const limit = input.limit ?? SEARCH_LIMITS.default;
 
     let apiKey = "";
     try {
@@ -217,13 +177,13 @@ export function createExaRestSearch(options: {
     const requestBody = {
       type: "lite",
       query: input.query,
-      numResults: input.limit,
+      numResults: limit,
       ...(input.objective ? { objective: input.objective } : {}),
       contents: { highlights: true },
     };
     const body = JSON.stringify(requestBody);
     if (Buffer.byteLength(body) > MAX_REQUEST_BYTES) {
-      return failure("invalid-request", INVALID_REQUEST_MESSAGE);
+      return failure("invalid-request", INVALID_SEARCH_REQUEST);
     }
 
     const budget = requestBudget([caller], timeoutMs);
@@ -277,7 +237,7 @@ export function createExaRestSearch(options: {
       if (caller.aborted) checkRunning(caller);
       if (budget.signal.aborted) return failure("timeout", TIMEOUT_MESSAGE);
 
-      const text = formatResults(payload, input.limit, redact);
+      const text = formatResults(payload, limit, redact);
       if (text === undefined) return failure("backend-error", INVALID_RESPONSE_MESSAGE);
       if (!text) return failure("no-results", NO_RESULTS_MESSAGE);
       return { ok: true, backend: EXA_REST_BACKEND, text, failures: [] };

@@ -1,7 +1,7 @@
 import { Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, MouseRegion, Text } from "@earendil-works/pi-tui";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { installSessionCompatibility, uninstallSessionCompatibility } from "../../sigma/compatibility.ts";
 import { interruptPushEnabled, stalledPushEnabled, stalledPushLimit, authorizationPolicy } from "../../sigma/config.ts";
@@ -26,7 +26,6 @@ import {
   cardExpansionKey,
   cardLines,
   contentText,
-  formatElapsedSeconds,
   formatReportEnvelope,
   renderCard,
 } from "./report-card.ts";
@@ -61,7 +60,8 @@ import {
 import { BlockedWaitNotifier, SuppressedPushNotifier } from "./push-notify.ts";
 import { Herdr, detectContext } from "../../sigma/herdr.ts";
 import { StateStore } from "./storage.ts";
-import { TaskManager, attemptDurationSeconds, isStalled, looksLikeProviderQuotaError, stalledForSeconds, stalledPhase } from "./task-manager.ts";
+import { followUpCounts, isStalled, isUnreconciled, stalledForSeconds, stalledPhase, taskActivity, taskResultFacts } from "./task-facts.ts";
+import { TaskManager, looksLikeProviderQuotaError } from "./task-manager.ts";
 import { ROLES, type HarvestResult, type ModelPlan, type ModelTierSource, type SigmaRole, type TaskRecord } from "./types.ts";
 
 /**
@@ -630,41 +630,12 @@ export function registerSubagent(pi: ExtensionAPI, dispatchReview: ReviewerDispa
           return;
         }
         const task = result.task;
-        // Step 2 observability (design §12.2): every recorded tier advance is
-        // stated once, above the report body, so a pushed report says which
-        // model it actually ran on and why the switch happened. A task without
-        // advances gets no such line — the body stays byte-for-byte today's.
-        const fallbackLines = (task.modelAdvances ?? []).map((advance) => {
-          const plan = task.modelPlan;
-          const fromIndex = plan?.tiers.findIndex((tier) => tier.model === advance.from) ?? -1;
-          const toIndex = plan?.tiers.findIndex((tier) => tier.model === advance.to) ?? -1;
-          const from = fromIndex >= 0 ? `tier ${fromIndex + 1} ${advance.from}` : advance.from;
-          const to = toIndex >= 0 ? `tier ${toIndex + 1} ${advance.to}` : advance.to;
-          return `[model fallback] ${advance.reason} — ${from} → ${to}`;
-        });
-        // Per-attempt, not per-task: a resumed child must not report the idle
-        // time between its two rounds as if it had been working (measured: a
-        // ~30s continuation pushed as `completed (51m01s)`).
-        const seconds = attemptDurationSeconds(task);
         const report = result.report || task.error || "(no report)";
         const envelope = buildResultEnvelope({
           kind: "result",
-          taskId: task.taskId,
-          role: task.role,
-          title: task.taskTitle,
-          status: task.status,
-          selfReport: task.attempts.at(-1)?.attemptId !== task.revivedFrom?.attemptId
-            ? task.attempts.at(-1)?.selfReport
-            : undefined,
+          ...taskResultFacts(task),
           report,
-          elapsedSeconds: seconds,
-          model: task.model,
-          attemptNumber: task.attemptNumber,
-          reviveCount: task.reviveCount,
-          fallbackLines,
-          error: task.error,
           transcriptPath: task.childSessionPath,
-          reportPath: task.reportPath,
           actions: task.status === "completed" ? [] : ["inspect with subagent_status", "inspect child with /live"],
         });
         const delivered = await deliverPiMessage(
@@ -710,7 +681,7 @@ export function registerSubagent(pi: ExtensionAPI, dispatchReview: ReviewerDispa
     promptSnippet: "Delegate to a bounded Pi Sigma child",
     promptGuidelines: [
       "Choose explorer (read-only local), librarian (web), or fixer (authorized writes). Reviewer is host-only. One level, three active children, then queued.",
-      "Local reads stay in workspace and /tmp unless visibly authorized. Fixer run is restricted to npm test, repo probe/verify, read-only git and herdr reads. Require raw command output or treat claims as unverified.",
+      `Local reads stay in the workspace and system temp directory (${tmpdir()}) unless visibly authorized. Fixer run accepts workspace Node scripts and allowlisted read-only commands${process.platform === "win32" ? ". Guarded npm requires Linux" : " plus guarded npm verification"}. Require raw command output or treat claims as unverified.`,
       "Continue independent work or end your turn. Never poll, sleep, tail, assume results or request abbreviated reports. Use subagent_status for the board, terminal reports or collect, subagent_message for corrections, /live for the child's Herdr tab.",
       "After rejection change scope, evidence, role or permissions. Only use allowDuplicate for a clean rerun of an unreconciled task after fixing an external failure.",
       "New tasks resolve model and thinking independently from explicit overrides, session role, persistent /pi-sigma defaults, then parent/model defaults. Unusable configured models fall back with notice and unreadable profiles also produce a notice. Profiles still define tools, instructions and model fallbacks. Settings changes affect new tasks only, never retries.",
@@ -997,14 +968,10 @@ export function registerSubagent(pi: ExtensionAPI, dispatchReview: ReviewerDispa
           parts.push(`## ${item.taskId} · ${item.status} · ${item.role} · ${item.title}`, "");
           parts.push(formatReportEnvelope(buildResultEnvelope({
             kind: "result",
-            taskId: item.taskId,
-            role: item.role,
-            title: item.title,
-            status: item.status,
-            selfReport: item.selfReport,
+            ...item,
             report: item.report,
+            transcriptPath: item.childSessionPath,
             missingReport: "(no report artifact)",
-            error: item.error,
             actions: item.status === "completed" ? [] : ["inspect with subagent_status", "inspect with /live"],
           })), "");
         }
@@ -1263,10 +1230,9 @@ async function authorizeChildPaths(
   accessKind: "read" | "read/write",
   signal?: AbortSignal,
 ): Promise<string[]> {
-  // `/tmp` remains an automatic read root for compatibility, but it is no
+  // The system temp directory remains an automatic read root for compatibility, but it is no
   // longer an automatic write root. A fixer's transient files belong in its
-  // per-task scratch directory (auto-created under /tmp/pi-sigma/), and any
-  // other location below /tmp must be granted as a *concrete subdirectory*.
+  // per-task scratch directory. Grant any other temp location as a concrete subdirectory.
   // A bare top-level request is therefore refused up front with actionable
   // guidance, rather than offered a confirm dialog whose grant would then
   // fail in `resolveAuthorizedRoots`.
@@ -1290,7 +1256,7 @@ async function authorizeChildPaths(
     // and ESC always deny; only a real timeout may apply `timeoutAction`, and
     // an external abort (turn ESC, teardown) always denies.
     const policy = authorizationPolicy();
-    const baseMessage = `The child wants ${accessKind} access to:\n${target}\nThis path is outside its automatic ${accessKind === "read/write" ? "write workspace" : "read workspace and /tmp"} roots.`;
+    const baseMessage = `The child wants ${accessKind} access to:\n${target}\nThis path is outside its automatic ${accessKind === "read/write" ? "write workspace" : `read workspace and ${tmpdir()}`} roots.`;
     const decision = await authorizePathDialog({
       title: "Authorize Pi Sigma child path?",
       message: authorizationPromptMessage(baseMessage, policy),
@@ -1333,11 +1299,12 @@ function appendChildTasks(ctx: ExtensionCommandContext, manager: TaskManager, ro
 }
 
 function formatTask(task: TaskRecord, reusable = false): string {
+  const { followUps, unackedFollowUps } = followUpCounts(task);
   return [
     `${task.status}: ${task.role} · ${task.taskTitle}${reusable ? " · RESUME RECOMMENDED" : ""}`,
     `Task: ${task.taskId}`,
     `Attempts: ${task.attempts.length} total · ${task.reviveCount ?? 0} revive(s)`,
-    `Follow-ups: ${task.followUps?.length ?? 0} total · ${task.followUps?.filter((followUp) => !followUp.ackedAt).length ?? 0} not yet observed in child transcript`,
+    `Follow-ups: ${followUps} total · ${unackedFollowUps} not yet observed in child transcript`,
     task.revivedFrom ? `Revived from: ${task.revivedFrom.attemptId} · ${task.revivedFrom.reason}` : "",
     `Reconciled: ${task.reconciled === true ? `yes${task.reconciledAt ? ` (${task.reconciledAt})` : ""}` : "no"}`,
     `Phase: ${stalledPhase(task) ?? task.currentPhase ?? "unknown"}`,
@@ -1351,11 +1318,6 @@ function formatTask(task: TaskRecord, reusable = false): string {
     task.securityWarnings?.length ? `Security warnings: ${task.securityWarnings.join(" | ")}` : "",
     task.error ? `Error: ${task.error}` : "",
   ].filter(Boolean).join("\n");
-}
-
-function isUnreconciled(task: TaskRecord): boolean {
-  return (task.status === "completed" || task.status === "failed" || task.status === "cancelled" || task.status === "orphaned")
-    && task.reconciled !== true;
 }
 
 function formatBoard(board: ReturnType<TaskManager["board"]>): string {
@@ -1376,17 +1338,9 @@ function formatStatus(status: ReturnType<TaskManager["status"]>): string {
       "",
       formatReportEnvelope(buildResultEnvelope({
         kind: status.stalled ? "stalled" : "result",
-        taskId: status.taskId,
-        role: status.role,
-        title: status.title,
-        status: status.status,
-        selfReport: status.selfReport,
+        ...status,
         report,
-        model: status.model,
-        attemptNumber: status.attemptNumber,
-        reviveCount: status.reviveCount,
         transcriptPath: status.childSessionPath,
-        reportPath: status.reportPath,
         actions: status.status === "completed" ? [] : ["inspect with /live", "use subagent with resume when appropriate"],
       })),
       "",
@@ -1434,18 +1388,10 @@ const REMOVED_WAIT_NOTICE =
 
 function taskDetails(task: TaskRecord, extra: Record<string, unknown> = {}): Record<string, unknown> {
   return {
-    taskId: task.taskId,
-    status: task.status,
-    role: task.role,
-    title: task.taskTitle,
-    attemptNumber: task.attemptNumber,
-    // F1: the stall marker travels with every tool result, so the parent model
-    // can see a degrading child without polling the board.
-    stalled: isStalled(task),
-    stalledForSeconds: stalledForSeconds(task),
+    ...taskResultFacts(task),
+    ...taskActivity(task),
     stalledSinceAt: task.stalledSinceAt,
     attempts: task.attempts,
-    model: task.model,
     prompt: task.prompt,
     childPrompt: task.childPrompt,
     readRoots: task.readRoots,
@@ -1457,16 +1403,12 @@ function taskDetails(task: TaskRecord, extra: Record<string, unknown> = {}): Rec
     duplicateKey: task.duplicateKey,
     duplicateOverride: task.duplicateOverride,
     followUps: task.followUps,
-    reviveCount: task.reviveCount,
     revivedFrom: task.revivedFrom,
     reviveHistory: task.reviveHistory,
     pendingRevive: task.pendingRevive,
     reconciled: task.reconciled,
     reconciledAt: task.reconciledAt,
     securityWarnings: task.securityWarnings,
-    childSessionPath: task.childSessionPath,
-    reportPath: task.reportPath,
-    error: task.error,
     ...extra,
   };
 }

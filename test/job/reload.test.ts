@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createBuildDir, writeBuildJson, type BuildJob, type BuildOwner, type BuildResult, type JobKind } from "../../runtime/modules/job/store.ts";
+import { createBuildDir, readBuildJson, writeBuildJson, type BuildJob, type BuildOwner, type BuildResult, type JobKind } from "../../runtime/modules/job/store.ts";
+import { openSubscriptions, saveForReload, type JobSubscriptions } from "../../runtime/modules/job/subscriptions.ts";
+import { hostState, RUNTIME_DIR } from "../../runtime/sigma/host-runtime.ts";
 import { tempDir, test } from "../temp-dir.ts";
 
 const success: BuildResult = { outcome: "succeeded", startedAt: 10, finishedAt: 20, exitCode: 0, signal: null, logSaved: true };
 
-async function fixture(t: TestContext, kind: JobKind) {
+async function fixture(t: TestContext, kind: JobKind, stopGraceMs?: number) {
   const root = tempDir("sigma-reload-");
   const owner = { sessionId: randomUUID(), sessionFile: join(root, "parent.jsonl") };
   const notices: string[] = [], pushes: string[] = [], launches: string[] = [];
@@ -41,11 +44,16 @@ async function fixture(t: TestContext, kind: JobKind) {
       },
     } as unknown as ExtensionAPI, {
       root: () => root,
+      // Windows has no POSIX owner/mode bits or tmux paths. Only replace
+      // the runner's private directory for this non-executing fixture.
+      read: process.platform === "win32" ? (dir) => readBuildJson<BuildJob>(dir, "job.json")! : undefined,
       launch: async (_root: string, launchOwner: BuildOwner) => {
-        const id = randomUUID(), dir = createBuildDir(root, id);
+        const id = randomUUID(), dir = join(root, id);
+        if (process.platform === "win32") mkdirSync(dir);
+        else createBuildDir(root, id);
         const job: BuildJob = {
           id, version: 1, kind, owner: launchOwner, cwd: root, argv: ["true"], title: "fixture",
-          createdAt: Date.now(), deadlineAt: Date.now() + 30_000, tmux: "/example/tmux",
+          createdAt: Date.now(), deadlineAt: Date.now() + 30_000, stopGraceMs, tmux: "/example/tmux",
           herdr: { binary: "/example/herdr", socket: "/example/herdr.sock", identity: "fixture" },
         };
         writeBuildJson(dir, "job.json", job);
@@ -58,7 +66,7 @@ async function fixture(t: TestContext, kind: JobKind) {
   }
   async function launch(continueAfter = true): Promise<string> {
     const result = await execute("fixture", { action: "start", argv: ["true"], cwd: root, timeoutSeconds: 30, continueAfter }, undefined, undefined, ctx);
-    assert.equal(result.isError, false);
+    assert.equal(result.isError, false, result.content[0].text);
     return result.details.status.id;
   }
   const finish = (id: string, result = success) => writeBuildJson(join(root, id), "result.json", result);
@@ -78,7 +86,91 @@ async function fixture(t: TestContext, kind: JobKind) {
     setIdle(value: boolean) { idle = value; }, setQueued(value: boolean) { queued = value; } };
 }
 
+test("a reload during TERM grace still observes a timeout written after the old 8s cutoff", async (t) => {
+  const f = await fixture(t, "job", 30_000);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const id = await f.launch();
+  t.mock.timers.tick(30_000 + 8_000);
+  assert.deepEqual(f.notices, []);
+  await f.shutdown(); await f.load();
+  t.mock.timers.tick(4_000);
+  assert.deepEqual(f.notices, []);
+  f.finish(id, { ...success, outcome: "timed_out", signal: "SIGTERM", exitCode: null });
+  t.mock.timers.tick(60_000); // Final read also works if the filesystem event hasn't arrived.
+  assert.equal(f.notices.length, 1);
+  assert.match(f.notices[0], /timed_out/);
+  assert.deepEqual(f.pushes, []);
+});
+
+test("observation is bounded for a missing result and respects the manifest's custom grace", async (t) => {
+  const f = await fixture(t, "job", 90_000);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  await f.launch();
+  t.mock.timers.tick(30_000 + 90_000 + 1_500);
+  assert.deepEqual(f.notices, []);
+  t.mock.timers.tick(10_000);
+  assert.equal(f.notices.length, 1);
+  assert.match(f.notices[0], /unknown/);
+});
+
+test("an old build without a grace field keeps the original 8s observation window", async (t) => {
+  const f = await fixture(t, "build");
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  await f.launch();
+  t.mock.timers.tick(30_000 + 7_999);
+  assert.deepEqual(f.notices, []);
+  t.mock.timers.tick(1);
+  assert.equal(f.notices.length, 1);
+  assert.match(f.notices[0], /unknown/);
+});
+
+function legacySubscriptions() {
+  return hostState(`job-subscriptions:${RUNTIME_DIR}`, () => new Map<JobKind, JobSubscriptions>());
+}
+
+test("consume legacy data per kind, prefer the new slot, and discard stale owners on first open", () => {
+  const legacy = legacySubscriptions();
+  const owner = { sessionId: "original", sessionFile: "parent.jsonl" };
+  const state: JobSubscriptions = { owner, generation: 2, eligible: true, watching: new Map(), pending: new Map() };
+  legacy.set("build", state);
+  legacy.set("job", state);
+  const newer = { ...state, generation: 3, watching: new Map([["id", { generation: 3, continueAfter: true }]]) };
+  saveForReload("job", newer);
+  assert.equal(openSubscriptions("job", owner, true), newer);
+  assert.equal(openSubscriptions("job", owner, true)?.generation, 0);
+  assert.equal(openSubscriptions("build", owner, true), state);
+  for (const [current, reload] of [
+    [{ ...owner, sessionId: "different" }, true], [{ ...owner, sessionFile: "different" }, true],
+    [undefined, true], [owner, false],
+  ] as const) {
+    legacy.set("job", state);
+    assert.notEqual(openSubscriptions("job", current, reload), state);
+    assert.equal(openSubscriptions("job", owner, true)?.generation, 0);
+  }
+  assert.equal(legacy.size, 0);
+});
+
 for (const kind of ["job", "build"] as const) {
+  test(`${kind}: first upgrade restores legacy observers and pending continuations exactly once`, async (t) => {
+    const f = await fixture(t, kind);
+    const running = await f.launch();
+    await f.shutdown();
+    const state = openSubscriptions(kind, f.owner, true)!;
+    const pending = randomUUID();
+    state.pending.set(pending, { id: pending, title: "earlier", cwd: f.root, deadlineAt: 100,
+      state: "succeeded", result: success, logPath: "saved.log" });
+    legacySubscriptions().set(kind, state); // Shape and key written by the pre-handoff extension.
+    f.finish(running);
+    await f.load();
+    await f.shutdown(); await f.load(); await f.settle();
+    assert.equal(f.notices.length, 1);
+    assert.ok(f.notices[0].includes(running));
+    assert.equal(f.pushes.length, 1);
+    assert.ok(f.pushes[0].includes(pending) && f.pushes[0].includes(running));
+    assert.deepEqual(f.launches, [running]);
+    assert.equal(legacySubscriptions().has(kind), false);
+  });
+
   test(`${kind}: repeated reload reattaches one observer without relaunching or replaying`, async (t) => {
     const f = await fixture(t, kind);
     const id = await f.launch();

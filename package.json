@@ -28,7 +28,7 @@
     "register": "pi install .",
     "verify:install": "bash scripts/check-install.sh",
     "verify:test-temp-clean": "node scripts/verify-test-temp-clean.ts",
-    "typecheck": "bash scripts/typecheck.sh",
+    "typecheck": "node scripts/check.ts",
     "link-pi-types": "bash scripts/link-pi-types.sh",
     "verify:pane:resume": "node scripts/verify-pane-resume.ts",
     "verify:pane:manager": "node scripts/verify-pane-manager.ts"

@@ -236,6 +236,11 @@ test("an active wait stays on the board and is not cleared by supervision", asyn
     assert.equal(task.blockedDetail, "which report should I keep?");
     const row = harness.manager.board().active.find((entry) => entry.taskId === task.taskId);
     assert.equal(row?.blocked, true);
+    const status = harness.manager.status(task.taskId);
+    assert.equal(status.blocked, true);
+    assert.equal(status.blockedKind, row.blockedKind);
+    assert.equal(status.blockedDetail, row.blockedDetail);
+    assert.ok(typeof status.blockedForSeconds === "number");
     assert.equal(row?.blockedKind, "sigma:permission");
     assert.equal(row?.blockedDetail, "which report should I keep?");
     assert.equal(task.status, "running", "a wait is never a status");

@@ -16,7 +16,7 @@ export function registerGate(pi: ExtensionAPI, scope: "parent" | "fixer"): void 
     description: "Show the scope of Pi Sigma's built-in command guard",
     handler: async (_args, ctx) => {
       const targets = scope === "fixer"
-        ? "Fixer run (npm script checks required)"
+        ? (process.platform === "win32" ? "Fixer run (guarded npm requires Linux)" : "Fixer run (npm script checks required)")
         : "model bash, sigma_build start, sigma_job start";
       ctx.ui.notify(`pi-gate loaded (built into Pi Sigma): ${targets}. Not an OS sandbox.`, "info");
     },

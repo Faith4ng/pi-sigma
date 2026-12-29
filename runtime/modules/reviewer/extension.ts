@@ -3,6 +3,7 @@ import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir, getPackageDir, VERSION, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { ReviewerManager, type Lease, type ReviewQueue } from "./reviewer-manager.ts";
+import { linuxProcessRequirement } from "../../sigma/process-identity.ts";
 import { CAPABILITY, checkedWork, ensure, REVIEW_CHANNEL, type ReviewWork, type Tool } from "./reviewer-v2.ts";
 
 export type ReviewerDispatch = ReturnType<typeof registerReviewer>;
@@ -13,6 +14,13 @@ type Order = { work: ReviewWork; lease: Lease; parent: string; call?: string };
 // The one-use dispatch ticket is useless without a matching nested subagent
 // call, and goes through every installed Pi permission handler.
 export function registerReviewer(pi: ExtensionAPI, origin: string) {
+  const appendUsage = "appendUsage" in pi && typeof pi.appendUsage === "function" ? pi.appendUsage.bind(pi) : undefined;
+  function unavailable(): string | undefined {
+    const missing = linuxProcessRequirement();
+    if (missing) return `Reviewer ${missing}`;
+    if (VERSION !== "1.11.0" || !appendUsage) return `Reviewer requires Pi 1.11.0 with usage accounting (found ${VERSION})`;
+    return undefined;
+  }
   let session: ExtensionContext | undefined;
   let broker: ReviewerManager | undefined;
   let actual: string | undefined;
@@ -48,7 +56,7 @@ export function registerReviewer(pi: ExtensionAPI, origin: string) {
 
   pi.events.on(REVIEW_CHANNEL, event => {
     const connect = (event as { connect?: unknown })?.connect;
-    if (typeof connect !== "function" || VERSION !== "1.11.0" || !current()) return;
+    if (typeof connect !== "function" || unavailable() || !current()) return;
     const ctx = session!;
     const check = (input: unknown) => {
       const work = checkedWork(input);
@@ -77,6 +85,8 @@ export function registerReviewer(pi: ExtensionAPI, origin: string) {
 
   pi.on("tool_call", e => {
     if (e.toolName !== "subagent" || e.input.role !== "reviewer") return;
+    const missing = unavailable();
+    if (missing) return { block: true, reason: missing };
     const order = orders.get(String(e.input.task));
     if (!order || order.call || e.parentToolCallId !== order.parent || !order.lease.valid()
       || e.input.workspaceRoot !== order.work.workspace || Object.keys(e.input).length !== 3) {
@@ -96,7 +106,7 @@ export function registerReviewer(pi: ExtensionAPI, origin: string) {
     const owner = session;
     const ids = broker.dispatch(order.work, order.lease, { context: ctx, manager, packageRoot, allowed, thinking: pi.getThinkingLevel(),
       appendUsage(record) {
-        if (owner && owner === session && owner.sessionManager.getSessionId() === order.work.controller) pi.appendUsage(record);
+        if (owner && owner === session && owner.sessionManager.getSessionId() === order.work.controller) appendUsage?.(record);
       } });
     return { content: [{ type: "text" as const, text: "Independent review accepted." }],
       details: { kind: "receipt", ...ids } };

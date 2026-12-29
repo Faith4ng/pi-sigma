@@ -175,6 +175,7 @@ test("a valid call returns short confirmation content plus the marker'd details"
 
 test("the tool result carries only the marker'd report, no free-text side channel", async () => {
   const result = await execute({ delivery: "partial", verification: "not_run" });
+  assert.ok(result.details && typeof result.details === "object");
   const keys = Object.keys(result.details).sort();
   assert.deepEqual(keys, ["delivery", "kind", "verification", "version"]);
   // No note / stdout / log / prose field may be smuggled into details.

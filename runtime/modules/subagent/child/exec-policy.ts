@@ -29,7 +29,10 @@
  *   - `npx`, `python -m`, `sh -c`, interpreter `-e`: all are a shell in disguise.
  */
 
-import { isAbsolute, resolve, sep } from "node:path";
+import { isAbsolute, resolve } from "node:path";
+import { homedir } from "node:os";
+import { isStringArgv } from "../../../sigma/command.ts";
+import { isLexicallyWithin, isWithin } from "../../../sigma/path-policy.ts";
 
 export interface ExecDecision {
   readonly ok: boolean;
@@ -179,11 +182,9 @@ function hasFlag(args: readonly string[]): boolean {
  * file up as local.
  */
 export function isWorkspaceScript(scriptPath: string, cwd: string): boolean {
-  // Always resolve: an *absolute* path with `..` segments otherwise slips past
-  // the prefix test (`<cwd>/scripts/../../outside.ts` starts with `<cwd>/`).
-  const absolute = resolve(isAbsolute(scriptPath) ? scriptPath : resolve(cwd, scriptPath));
-  const root = resolve(cwd);
-  return absolute === root || absolute.startsWith(root + sep);
+  // Both the name passed to Node and its resolved target must stay local.
+  const candidate = resolve(cwd, scriptPath);
+  return isLexicallyWithin(cwd, candidate) && isWithin(cwd, candidate);
 }
 
 function checkNpm(args: readonly string[]): ExecDecision {
@@ -296,11 +297,10 @@ function checkHerdr(args: readonly string[]): ExecDecision {
  * `idle-run` cannot reach a different file), and nesting is refused — one layer
  * keeps the recursion honest and stops `idle-run -- idle-run -- …` shenanigans.
  */
-const IDLE_RUN_PATH = resolve(process.env.PI_SIGMA_IDLE_RUN ?? "/home/oyxl/Tools/scripts/idle-run");
+const IDLE_RUN_PATH = resolve(homedir(), "Tools/scripts/idle-run");
 
 function isIdleRun(program: string): boolean {
-  if (program.length === 0 || program.startsWith("-")) return false;
-  return resolve(program) === IDLE_RUN_PATH;
+  return process.platform === "linux" && isAbsolute(program) && resolve(program) === IDLE_RUN_PATH;
 }
 
 function positiveInt(value: string | undefined): boolean {
@@ -326,8 +326,8 @@ function checkIdleRun(args: readonly string[], context: ExecPolicyContext): Exec
 }
 
 /**
- * Validate a requested command. Pure and dependency-free on purpose: the
- * judgment must stay assertable without the pi runtime.
+ * Validate argv independently of the Pi runtime. Script containment also
+ * resolves existing ancestors on disk to catch links out of the workspace.
  */
 export function validateExecRequest(
   command: readonly string[],
@@ -337,15 +337,15 @@ export function validateExecRequest(
     return deny("command must be a non-empty argv array (no shell string)");
   }
   if (command.length > MAX_ARGS) return deny(`too many arguments (max ${MAX_ARGS})`);
+  if (!isStringArgv(command)) return deny("every argument must be a string");
   for (const arg of command) {
-    if (typeof arg !== "string") return deny("every argument must be a string");
     if (FORBIDDEN_ARG_PATTERN.test(arg)) return deny("nul byte in argument");
   }
-  const [program, ...args] = command as [string, ...string[]];
+  const [program, ...args] = command;
   if (isIdleRun(program)) return checkIdleRun(args, context);
   if (!ALLOWED_PROGRAMS.has(program)) {
     return deny(
-      `"${program}" is not allowed. Allowed: npm (test | run any package.json script), node (workspace .ts/.js), git (read-only), pkg-config/shellcheck (read-only), herdr (read + child-tab cleanup).`,
+      `"${program}" is not allowed. Use ${process.platform === "win32" ? "" : "guarded npm test/run, "}workspace Node scripts, read-only git, pkg-config, shellcheck or Herdr reads.`,
       program,
     );
   }

@@ -193,6 +193,23 @@ test("every catalog field declares a distinct key and a known group", (context) 
   );
 });
 
+test("numeric settings have the same defaults and limits on disk and in the UI", (context) => {
+  useAgentDir(context);
+  for (const field of SIGMA_SETTING_FIELDS) {
+    const { key, control } = field;
+    if (control.type !== "number") continue;
+    const initial = readPath(DEFAULT_SETTINGS, key);
+    const normalize = (value: number) => readPath(clampSettings(withPath(defaultSettings(), key, value)), key);
+    assert.equal(normalize(NaN), initial, key);
+    for (const [value, expected] of [
+      [control.min - 1, control.min], [control.max + 1, control.max], [control.min + 0.75, control.min],
+    ]) {
+      assert.equal(normalize(value), expected, key);
+      assert.equal(readPath(applyEditedValue(defaultSettings(), field, String(value))!, key), expected, key);
+    }
+  }
+});
+
 test("withPath addresses nested leaves and deletes on undefined", (context) => {
   useAgentDir(context);
   const base = defaultSettings();
@@ -401,12 +418,16 @@ test("a non-object roles value warns instead of throwing", (context) => {
   assert.deepEqual(loaded.settings.roles, {}, "array roles degrade to no overrides");
 });
 
-test("saving is an atomic, owner-only write that leaves no temporary behind", (context) => {
+test("saving replaces a complete document with no temporary files and private POSIX permissions", (context) => {
   useAgentDir(context);
   const path = settingsPath();
   assert.equal(existsSync(path), false, "fixture starts without a file");
-  assert.equal(saveSettings(loadSettings().settings), true);
-  assert.equal(statSync(path).mode & 0o777, 0o600);
+  const settings = loadSettings().settings;
+  assert.equal(saveSettings(settings), true);
+  settings.limits.maxRevives = 5;
+  assert.equal(saveSettings(settings), true);
+  assert.equal(JSON.parse(readFileSync(path, "utf8")).limits.maxRevives, 5);
+  if (process.platform !== "win32") assert.equal(statSync(path).mode & 0o777, 0o600);
   assert.deepEqual(
     readdirSync(dirname(path)).filter((name) => name.endsWith(".tmp")),
     [],

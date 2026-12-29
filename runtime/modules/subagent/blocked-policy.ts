@@ -1,3 +1,4 @@
+import { NUMERIC_SETTINGS } from "../../sigma/setting-limits.ts";
 import { blockedNotifyLimit as configBlockedNotifyLimit, blockedRepeatMs as configBlockedRepeatMs } from "../../sigma/config.ts";
 /**
  * H5 (DESIGN-v2 §9) — 「blocked 等待真人」的纯规则。
@@ -167,8 +168,8 @@ export function blockedBridgeEnabled(env: NodeJS.ProcessEnv = process.env): bool
  * got, so the rule is a pure function of the clock: first notice immediate
  * (`since + 0 * repeat`), then one per `repeatMs`, then silence at `limit`.
  */
-export const DEFAULT_BLOCKED_REPEAT_MS = 300_000;
-export const DEFAULT_BLOCKED_NOTIFY_LIMIT = 6;
+export const DEFAULT_BLOCKED_REPEAT_MS = NUMERIC_SETTINGS.blockedRepeatMs.initial;
+export const DEFAULT_BLOCKED_NOTIFY_LIMIT = NUMERIC_SETTINGS.blockedNotifyLimit.initial;
 
 export function blockedRepeatMs(): number {
   return configBlockedRepeatMs();

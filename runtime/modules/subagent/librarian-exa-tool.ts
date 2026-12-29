@@ -1,3 +1,4 @@
+import { SEARCH_LIMITS } from "./librarian-search-request.ts";
 import { Type } from "@earendil-works/pi-ai";
 import type { AgentToolResult, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createExaRestSearch } from "./librarian-exa-search.ts";
@@ -19,9 +20,9 @@ export function registerExaRestSearchTool(
     exposure: "codemode",
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
     parameters: Type.Object({
-      query: Type.String({ minLength: 1, maxLength: 2000 }),
-      limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })),
-      objective: Type.Optional(Type.String({ maxLength: 8000 })),
+      query: Type.String({ minLength: 1, maxLength: SEARCH_LIMITS.queryChars }),
+      limit: Type.Optional(Type.Integer({ minimum: SEARCH_LIMITS.min, maximum: SEARCH_LIMITS.max })),
+      objective: Type.Optional(Type.String({ maxLength: SEARCH_LIMITS.objectiveChars })),
     }, { additionalProperties: false }),
     async execute(_id, request, signal): Promise<AgentToolResult<ExaRestDetails>> {
       if (!enabled()) return {

@@ -10,16 +10,17 @@ import {
 import { existsSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { basename, resolve } from "node:path";
+import { basename, relative, resolve } from "node:path";
 import {
   descendantsOf, flattenForest, getCachedSessionForest, invalidateSessionIndex,
-  loadSessionForest, searchForest, sessionFileMatches, type SessionForest, type SessionRow,
+  linkSessionRows, loadSessionForest, searchForest, sessionFileMatches, type SessionForest, type SessionRow,
 } from "./session-index.ts";
-import { isRowVisibleInCurrentScope } from "./live-policy.ts";
+import { isActiveTask, isRowVisibleInCurrentScope, statusIcon } from "./live-policy.ts";
 import { openLiveViewer } from "./live-viewer.ts";
 import { hoistPinnedRows, loadSessionPins, saveSessionPins, withPin, withoutPin } from "./session-pins.ts";
 import type { TaskManager } from "./task-manager.ts";
 import type { TaskRecord } from "./types.ts";
+import { executableOnPath } from "../../sigma/command.ts";
 import { FileLease } from "../../sigma/file-lease.ts";
 import { Herdr } from "../../sigma/herdr.ts";
 import { canonicalExistingAncestor } from "../../sigma/path-policy.ts";
@@ -327,7 +328,7 @@ export class SigmaSessionPicker implements Component, Focusable {
     this.visible = hoisted.map((row) => ({
       row,
       depth: depths?.get(row.resolvedPath) ?? 0,
-      current: currentPath !== undefined && resolve(row.path) === currentPath,
+      current: currentPath !== undefined && relative(row.path, currentPath) === "",
     }));
     // Base the columns on all matching rows, so scrolling does not shift titles.
     this.rowColumns = {
@@ -373,7 +374,7 @@ export class SigmaSessionPicker implements Component, Focusable {
         if (!await this.options.verifyRow(row) || this.disposed) return;
       } finally { this.busy = false; }
     }
-    if (row.managedTask && isLiveTask(row.managedTask.status)) {
+    if (row.managedTask && isActiveTask(row.managedTask.status)) {
       this.options.done({ kind: "live", taskId: row.managedTask.taskId });
       return;
     }
@@ -462,7 +463,7 @@ export class SigmaSessionPicker implements Component, Focusable {
     if (this.preview) return;
     const row = this.current();
     if (!row) return;
-    if (this.options.currentSessionPath && resolve(this.options.currentSessionPath) === resolve(row.path)) return;
+    if (this.options.currentSessionPath && canonicalExistingAncestor(this.options.currentSessionPath) === canonicalExistingAncestor(row.path)) return;
     const group = descendantsOf(this.forest, row.path);
     if (group.length === 0) return;
     this.pendingDeleteGroup = group;
@@ -489,21 +490,8 @@ export class SigmaSessionPicker implements Component, Focusable {
   private removeDeletedRows(paths: readonly string[]): void {
     const deleted = new Set(paths.map((path) => resolve(path)));
     const rows = this.forest.rows.filter((row) => !deleted.has(resolve(row.path)));
-    const byPath = new Map(rows.map((row) => [row.resolvedPath, row]));
-    const roots: SessionRow[] = [];
-    for (const row of rows) row.children = [];
-    for (const row of rows) {
-      const parent = row.parentPath ? byPath.get(row.parentPath) : undefined;
-      if (parent && parent !== row) {
-        parent.children.push(row);
-        row.orphanedParent = false;
-      } else {
-        row.orphanedParent = Boolean(row.parentPath);
-        roots.push(row);
-      }
-    }
-    const remaining = new Set(byPath.keys());
-    this.forest = { roots, rows };
+    this.forest = linkSessionRows(rows);
+    const remaining = new Set(rows.map(row => row.resolvedPath));
     for (const path of [...this.collapsed]) {
       if (!remaining.has(path)) this.collapsed.delete(path);
     }
@@ -556,7 +544,7 @@ export async function openSessionPicker(
     const choice = await ctx.ui.select("Pi Sigma Sessions", rows.map(label));
     const row = rows.find((candidate) => label(candidate) === choice);
     if (!row) return;
-    if (row.managedTask && isLiveTask(row.managedTask.status)) {
+    if (row.managedTask && isActiveTask(row.managedTask.status)) {
       await openLiveViewer(ctx, taskManager, row.managedTask.taskId);
     } else {
       await ctx.switchSession(row.path);
@@ -617,31 +605,37 @@ export async function openSessionPicker(
 
 export async function deleteSessionGroup(ctx: ExtensionCommandContext, taskManager: TaskManager, rows: SessionRow[]): Promise<string[]> {
   const currentPath = ctx.sessionManager.getSessionFile();
-  if (currentPath && rows.some((row) => resolve(row.path) === resolve(currentPath))) {
+  if (currentPath && rows.some((row) => canonicalExistingAncestor(row.path) === canonicalExistingAncestor(currentPath))) {
     ctx.ui.notify("Cannot delete the active session from a session group", "warning");
     return [];
   }
   const paths = rows.map((row) => row.path).filter((path) => existsSync(path));
+  if (!paths.length) return [];
+  const runTrash = resolveTrashRunner();
+  if (!runTrash) {
+    ctx.ui.notify("Session deletion requires gio trash or trash on PATH. Sessions and running tasks were left intact.", "warning");
+    return [];
+  }
   const leases: FileLease[] = [];
   try {
-  for (const path of paths.slice().sort()) leases.push(FileLease.acquire("parent session", path));
-  const herdr = new Herdr();
-  if (!herdr.available) throw new Error("Cannot verify live session owners without herdr; deletion refused");
-  const owned = new Set(taskManager.list().flatMap((task) => [task.childSessionPath, ...task.attempts.map((attempt) => attempt.sessionPath)])
-    .filter((path): path is string => Boolean(path)).map(canonicalExistingAncestor));
-  assertNoForeignSessionWriters(paths, await herdr.listAgentsAsync(), owned);
-  await taskManager.cancelForSessions(paths, "parent/session group deleted");
-  for (const path of paths) {
-    if (owned.has(canonicalExistingAncestor(path))) await releaseTranscriptOwner(herdr, path);
-  }
-  for (const path of paths.slice().sort()) leases.push(FileLease.acquire("transcript writer", path));
-  assertNoForeignSessionWriters(paths, await herdr.listAgentsAsync(), new Set());
-  const { deleted, failures } = await moveGroupToTrash(paths.slice().reverse());
-  invalidateSessionIndex(deleted);
-  await taskManager.removeFinishedForSessions(deleted);
-  if (failures.length > 0) ctx.ui.notify(`Some session files could not be deleted:\n${failures.join("\n")}`, "error");
-  else ctx.ui.notify(`Deleted session group (${deleted.length} file(s))`, "info");
-  return deleted;
+    for (const path of paths.slice().sort()) leases.push(FileLease.acquire("parent session", path));
+    const herdr = new Herdr();
+    if (!herdr.available) throw new Error("Cannot verify live session owners without herdr; deletion refused");
+    const owned = new Set(taskManager.list().flatMap((task) => [task.childSessionPath, ...task.attempts.map((attempt) => attempt.sessionPath)])
+      .filter((path): path is string => Boolean(path)).map(canonicalExistingAncestor));
+    assertNoForeignSessionWriters(paths, await herdr.listAgentsAsync(), owned);
+    await taskManager.cancelForSessions(paths, "parent/session group deleted");
+    for (const path of paths) {
+      if (owned.has(canonicalExistingAncestor(path))) await releaseTranscriptOwner(herdr, path);
+    }
+    for (const path of paths.slice().sort()) leases.push(FileLease.acquire("transcript writer", path));
+    assertNoForeignSessionWriters(paths, await herdr.listAgentsAsync(), new Set());
+    const { deleted, failures } = await moveGroupToTrash(paths.slice().reverse(), runTrash);
+    invalidateSessionIndex(deleted);
+    await taskManager.removeFinishedForSessions(deleted);
+    if (failures.length > 0) ctx.ui.notify(`Some session files could not be deleted:\n${failures.join("\n")}`, "error");
+    else ctx.ui.notify(`Deleted session group (${deleted.length} file(s))`, "info");
+    return deleted;
   } catch (error) {
     ctx.ui.notify(`Session deletion refused; files preserved: ${String(error)}`, "error");
     return [];
@@ -652,24 +646,45 @@ export function assertNoForeignSessionWriters(
   paths: readonly string[], agents: readonly { agent_session?: { value?: string } }[], allowed: ReadonlySet<string>,
 ): void {
   const targets = new Set(paths.map(canonicalExistingAncestor));
+  const allowedPaths = new Set(Array.from(allowed, canonicalExistingAncestor));
   for (const agent of agents) {
     const path = agent.agent_session?.value;
-    if (path && targets.has(canonicalExistingAncestor(path)) && !allowed.has(canonicalExistingAncestor(path))) {
+    if (!path) continue;
+    const actual = canonicalExistingAncestor(path);
+    if (targets.has(actual) && !allowedPaths.has(actual)) {
       throw new Error(`Session is still open in another pane: ${path}`);
     }
   }
 }
 
+type TrashRunner = (command: string, args: string[]) => Promise<unknown>;
+const TRASH_TOOLS = [
+  { command: "gio", prefix: ["trash"] },
+  { command: "trash", prefix: [] },
+];
+
+// Resolve before cancelling any task. Reuse the same absolute paths during
+// deletion so Win32 never searches the workspace for a replacement binary.
+function resolveTrashRunner(): TrashRunner | undefined {
+  const commands = new Map<string, string>();
+  for (const { command } of TRASH_TOOLS) {
+    const path = executableOnPath(command);
+    if (path) commands.set(command, path);
+  }
+  if (!commands.size) return undefined;
+  return async (command, args) => {
+    const path = commands.get(command);
+    if (path) await execFileAsync(path, args, { windowsHide: true });
+  };
+}
+
 export async function moveGroupToTrash(
   paths: readonly string[],
-  runTrash: (command: string, args: string[]) => Promise<unknown> = execFileAsync,
+  runTrash: TrashRunner | undefined = resolveTrashRunner(),
 ): Promise<{ deleted: string[]; failures: string[] }> {
   let remaining = paths.filter((path) => existsSync(path));
-  for (const candidate of [
-    { command: "gio", prefix: ["trash"] },
-    { command: "trash", prefix: [] },
-  ]) {
-    if (remaining.length === 0) break;
+  for (const candidate of TRASH_TOOLS) {
+    if (!runTrash || remaining.length === 0) break;
     try {
       await runTrash(candidate.command, [...candidate.prefix, ...remaining]);
     } catch {
@@ -774,21 +789,4 @@ function collapseWhitespace(text: string): string {
 
 function markerColumn(enabled: boolean, icon?: string): string {
   return enabled ? `${icon ?? " "} ` : "";
-}
-
-function statusIcon(status: TaskRecord["status"]): string {
-  switch (status) {
-    case "running": return "●";
-    case "queued": return "…";
-    case "retrying": return "↻";
-    case "completed": return "✓";
-    case "failed": return "!";
-    case "cancelled": return "×";
-    case "orphaned": return "?";
-    default: return "·";
-  }
-}
-
-function isLiveTask(status: string): boolean {
-  return status === "queued" || status === "starting" || status === "running" || status === "retrying";
 }

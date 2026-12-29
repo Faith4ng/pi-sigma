@@ -4,8 +4,8 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { devNull, homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after } from "node:test";
 import {
@@ -184,9 +184,13 @@ test("metacharacters are literal arguments, not syntax", () => {
   assert.deepEqual([...withPipe.argv!], ["node", "scripts/a.ts", "--filter=x|y"]);
 });
 
-const IDLE_RUN = "/home/oyxl/Tools/scripts/idle-run";
+const IDLE_RUN = join(homedir(), "Tools/scripts/idle-run");
 
 test("idle-run is transparent to the policy, not a hole in it", () => {
+  if (process.platform === "win32") {
+    assert.equal(validateExecRequest([IDLE_RUN, "60", "--", "git", "status"], ctx).ok, false);
+    return;
+  }
   const reason = (cmd: string[]) => validateExecRequest(cmd, ctx).reason ?? "";
   // Permitted only because what is inside is permitted on its own merits.
   assert.equal(validateExecRequest([IDLE_RUN, "60", "780", "--", "npm", "run", "probe:pane"], ctx).ok, true);
@@ -204,7 +208,7 @@ test("idle-run is transparent to the policy, not a hole in it", () => {
   // unknown program, so the wrapper cannot be adopted by renaming something.
   assert.match(reason(["/tmp/idle-run", "60", "--", "npm", "test"]), /is not allowed/);
   // And `..` segments cannot dress a different file up as the wrapper.
-  assert.equal(validateExecRequest(["/tmp/../home/oyxl/Tools/scripts/idle-run", "60", "--", "npm", "test"], ctx).ok, true);
+  assert.equal(validateExecRequest([`/tmp/..${IDLE_RUN}`, "60", "--", "npm", "test"], ctx).ok, true);
 });
 
 test("node scripts may live anywhere inside the workspace, never outside it", () => {
@@ -217,6 +221,19 @@ test("node scripts may live anywhere inside the workspace, never outside it", ()
   // …and refused the moment it resolves outside.
   assert.equal(isWorkspaceScript(`${cwd}/scripts/../../../outside/x.ts`, cwd), false);
   assert.equal(isWorkspaceScript("/tmp/elsewhere/x.ts", cwd), false);
+});
+
+test("workspace scripts must stay in the project through directory links in both directions", () => {
+  const root = tempDir("sigma-script-links-");
+  const workspace = join(root, "project"), outside = join(root, "outside");
+  mkdirSync(workspace);
+  mkdirSync(outside);
+  const kind = process.platform === "win32" ? "junction" : "dir";
+  symlinkSync(outside, join(workspace, "out"), kind);
+  symlinkSync(workspace, join(root, "back"), kind);
+  assert.equal(isWorkspaceScript("out/file.ts", workspace), false);
+  assert.equal(isWorkspaceScript("../back/file.ts", workspace), false);
+  assert.equal(isWorkspaceScript("local/file.ts", workspace), true);
 });
 
 test("output is capped with the tail preserved (that is where errors live)", () => {
@@ -232,7 +249,7 @@ test("run env drops parent secrets and installs a private scratch HOME", async (
   const workspace = tempDir("pi-sigma-run-env-");
   const script = join(workspace, "print-env.js");
   writeFileSync(script, `
-    import { homedir } from "node:os";
+    import { homedir, tmpdir } from "node:os";
     console.log(JSON.stringify({
       key: process.env.OPENCODE_API_KEY,
       session: process.env.PI_SESSION_FILE,
@@ -240,6 +257,8 @@ test("run env drops parent secrets and installs a private scratch HOME", async (
       home: process.env.HOME,
       tilde: homedir(),
       tmp: process.env.TMPDIR,
+      systemTmp: tmpdir(), profile: process.env.USERPROFILE,
+      path: process.env.PATH, local: process.env.LOCALAPPDATA,
       cache: process.env.npm_config_cache,
       gitGlobal: process.env.GIT_CONFIG_GLOBAL,
       gitSystem: process.env.GIT_CONFIG_NOSYSTEM,
@@ -268,10 +287,17 @@ test("run env drops parent secrets and installs a private scratch HOME", async (
     assert.notEqual(runTmp(home), home);
     assert.equal(runTmp(home).startsWith(`${home}/`), false);
     assert.equal(childEnv.cache, join(home, ".npm"));
-    assert.equal(childEnv.gitGlobal, "/dev/null");
+    assert.equal(childEnv.gitGlobal, devNull);
     assert.equal(childEnv.gitSystem, "1");
     assert.equal(childEnv.gitPrompt, "0");
     assert.equal(childEnv.npmNotifier, "false");
+    if (process.platform === "win32") {
+      assert.equal(childEnv.systemTmp, runTmp(home));
+      assert.equal(childEnv.profile, home);
+      assert.equal(childEnv.path, process.env.PATH);
+      assert.equal(childEnv.local, join(home, "AppData", "Local"));
+      return;
+    }
     for (const directory of [home, runTmp(home), join(home, ".npm")]) {
       assert.equal(statSync(directory).mode & 0o777, 0o700);
     }
@@ -381,6 +407,11 @@ console.log(args.join(" ") === "--ignore-scripts config get script-shell" ? "sh"
     process.env.PI_SIGMA_PI_GATE_NPM_SHELL = join(root, "legacy.sh");
     const command = ["npm", "run", "verify", "--", "two words"];
     const result = await runTool.execute("fixture", { command }, undefined, undefined, { cwd: root } as never);
+    if (process.platform === "win32") {
+      assert.equal(result.details.status, "blocked");
+      assert.match(result.details.reason!, /POSIX.*Linux/);
+      return;
+    }
     assert.equal(result.details.status, "passed");
     const wrapper = join(import.meta.dirname, "../../runtime/modules/gate/npm-script-shell.sh");
     const output = result.content[0];
@@ -393,7 +424,8 @@ console.log(args.join(" ") === "--ignore-scripts config get script-shell" ? "sh"
   }
 });
 
-test("reapTracked skips a reused pid whose start time no longer matches", async () => {
+test("reapTracked skips a reused pid whose start time no longer matches", async (t) => {
+  if (process.platform !== "linux") return t.skip("Requires Linux process groups and /proc");
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
   assert.ok(child.pid);
   const startTime = await waitForStartTime(child.pid);
@@ -407,7 +439,8 @@ test("reapTracked skips a reused pid whose start time no longer matches", async 
   }
 });
 
-test("reapTracked signals a pid whose start time still matches", async () => {
+test("reapTracked signals a pid whose start time still matches", async (t) => {
+  if (process.platform !== "linux") return t.skip("Requires Linux process groups and /proc");
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
   assert.ok(child.pid);
   const startTime = await waitForStartTime(child.pid);
@@ -497,7 +530,8 @@ test("timeout and abort settle once and stop partial updates", async () => {
   assert.equal(abortUpdates.length, abortCount, "abort clears the progress timer");
 });
 
-test("timeout reclaims a detached grandchild process", async () => {
+test("timeout reclaims a detached grandchild process", async (t) => {
+  if (process.platform !== "linux") return t.skip("Requires Linux process groups and /proc");
   const workspace = tempDir("pi-sigma-run-timeout-");
   const pidFile = join(workspace, "grandchild.pid");
   const script = join(workspace, "timeout-tree.js");
@@ -514,7 +548,8 @@ test("timeout reclaims a detached grandchild process", async () => {
   await waitForPidGone(Number(readFileSync(pidFile, "utf8")));
 });
 
-test("a normally-exiting command leaves no surviving background process", async () => {
+test("a normally-exiting command leaves no surviving background process", async (t) => {
+  if (process.platform !== "linux") return t.skip("Requires Linux process groups and /proc");
   const workspace = tempDir("pi-sigma-run-close-");
   const pidFile = join(workspace, "background.pid");
   const script = join(workspace, "background.js");

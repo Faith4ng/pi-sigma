@@ -3,7 +3,7 @@
 
 Uses only a private server, config, claims and precisely created workspaces.
 The model is synthetic; Pi, pi-sigma, child dispatch, TUI and input paths are real.
-This measures WSL PTY responsiveness, not Windows Terminal GPU/IME performance.
+Measures Linux PTY responsiveness. Windows Terminal rendering and IME are outside this probe.
 """
 import argparse
 import ctypes

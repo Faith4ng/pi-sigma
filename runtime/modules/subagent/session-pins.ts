@@ -1,3 +1,4 @@
+import { isPlainObject } from "../../sigma/values.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -20,12 +21,6 @@ export function pinStorePath(agentDir: string = getAgentDir()): string {
 export interface LoadedSessionPins {
   pins: SessionPin[];
   warnings: string[];
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
 }
 
 function wholeFileWarning(path: string, detail: string): string {

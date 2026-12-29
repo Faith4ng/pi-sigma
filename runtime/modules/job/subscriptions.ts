@@ -1,5 +1,6 @@
-import { hostState, RUNTIME_DIR } from "../../sigma/host-runtime.ts";
-import type { BuildOwner, BuildStatus, JobKind } from "./store.ts";
+import { hostState, reloadHandoff, RUNTIME_DIR, type ReloadHandoff } from "../../sigma/host-runtime.ts";
+import { sameOwner, type BuildOwner, type BuildStatus, type JobKind } from "./store.ts";
+export { sameOwner };
 
 export interface Subscription {
   generation: number;
@@ -15,20 +16,34 @@ export interface JobSubscriptions {
   pending: Map<string, BuildStatus>;
 }
 
-// One handoff per tool, consumed by the next session_start, never a disk scan.
-const handoffs = hostState(`job-subscriptions:${RUNTIME_DIR}`, () => new Map<JobKind, JobSubscriptions>());
-
-export function sameOwner(a: BuildOwner, b: BuildOwner): boolean {
-  return a.sessionId === b.sessionId && a.sessionFile === b.sessionFile;
+function isJobSubscriptions(value: unknown): value is JobSubscriptions {
+  if (!value || typeof value !== "object") return false;
+  const state = value as Partial<JobSubscriptions>;
+  return !!state.owner && typeof state.owner.sessionId === "string" && typeof state.owner.sessionFile === "string" &&
+    typeof state.generation === "number" && typeof state.eligible === "boolean" &&
+    state.watching instanceof Map && state.pending instanceof Map;
 }
 
+// A pre-upgrade session_shutdown writes both kinds into this single registry.
+// Consume each old entry once, even if a newer slot wins or the owner changed.
+const legacy = hostState(`job-subscriptions:${RUNTIME_DIR}`,
+  () => new Map<JobKind, unknown>(), (value) => value instanceof Map);
+
+// One handoff per tool kind, consumed by the next session_start, never a disk scan.
+const handoffs: Record<JobKind, ReloadHandoff<JobSubscriptions>> = {
+  build: reloadHandoff<JobSubscriptions>(`job-subscriptions:${RUNTIME_DIR}:build`, isJobSubscriptions),
+  job: reloadHandoff<JobSubscriptions>(`job-subscriptions:${RUNTIME_DIR}:job`, isJobSubscriptions),
+};
+
 export function saveForReload(kind: JobKind, state: JobSubscriptions): void {
-  if (state.watching.size || state.pending.size) handoffs.set(kind, state);
+  if (state.watching.size || state.pending.size) handoffs[kind].save(state);
+  else handoffs[kind].clear();
 }
 
 export function openSubscriptions(kind: JobKind, owner: BuildOwner | undefined, reload: boolean): JobSubscriptions | undefined {
-  const saved = handoffs.get(kind);
-  handoffs.delete(kind);
+  const previous = legacy.get(kind);
+  legacy.delete(kind);
+  const saved = handoffs[kind].take() ?? (isJobSubscriptions(previous) ? previous : undefined);
   if (!owner) return undefined;
   if (reload && saved && sameOwner(owner, saved.owner)) return saved;
   return { owner, generation: 0, eligible: false, watching: new Map(), pending: new Map() };

@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, linkSync, lstatSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { ExtensionToolContext, UsageRecord } from "@earendil-works/pi-coding-agent";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { ensureDirectoryWithoutSymlinks } from "../../sigma/path-policy.ts";
 import { writeTextAtomically } from "../../sigma/files.ts";
 import { ReviewEvidence } from "./reviewer-evidence.ts";
@@ -17,7 +18,7 @@ export interface ReviewQueue {
 export type Runtime = {
   context: ExtensionToolContext; manager: ReviewQueue; packageRoot: string;
   allowed(tool: Tool): boolean;
-  appendUsage?(record: UsageRecord): void;
+  appendUsage?(record: Pick<AssistantMessage, "provider" | "model" | "usage"> & { kind: "sigma-reviewer" }): void;
   thinking?: ReviewRun["thinking"];
 };
 function identity(record: RecordFile): Identity {

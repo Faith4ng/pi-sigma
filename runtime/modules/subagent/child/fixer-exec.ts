@@ -3,11 +3,15 @@ import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { chmodSync, mkdtempSync, readFileSync } from "node:fs";
+import { devNull } from "node:os";
 import { join, resolve } from "node:path";
+import { executableOnPath } from "../../../sigma/command.ts";
 import { ensureDirectoryWithoutSymlinks, safeTempRoot, WorkspacePolicyError } from "../../../sigma/path-policy.ts";
 import { registerGate } from "../../gate/extension.ts";
-import { GATE_NPM_SHELL, prepareGuardedNpm } from "../child-pi-gate.ts";
+import { GATE_NPM_SHELL, prepareGuardedNpm } from "../../gate/npm-shell.ts";
 import { validateExecRequest } from "./exec-policy.ts";
+import { matchesChildProcess, readProcessStartTime } from "../../../sigma/process-identity.ts";
+export { readProcessStartTime };
 
 /**
  * `run` — a verification-only command tool for fixer children (D19).
@@ -24,6 +28,7 @@ const MAX_TIMEOUT_SECONDS = 1800;
 const KILL_GRACE_MS = 5_000;
 const PROGRESS_UPDATE_MS = 250;
 const OUTPUT_MAX_CHARS = 20_000;
+const windows = process.platform === "win32";
 const RUN_ENV_PASSTHROUGH = new Set(["PATH", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "TZ", "CI"]);
 const CREDENTIAL_ENV_NAME = /KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|COOKIE|AUTH/i;
 let resolvedRunHome: string | undefined;
@@ -39,7 +44,7 @@ export function runHome(): string {
   // Re-check on every spawn: a long-lived pi process can outlive task cleanup.
   ensureDirectoryWithoutSymlinks(resolvedRunHome);
   ensureDirectoryWithoutSymlinks(join(resolvedRunHome, ".npm"));
-  for (const directory of [resolvedRunHome, join(resolvedRunHome, ".npm")]) chmodSync(directory, 0o700);
+  if (!windows) for (const directory of [resolvedRunHome, join(resolvedRunHome, ".npm")]) chmodSync(directory, 0o700);
   return resolvedRunHome;
 }
 
@@ -55,7 +60,7 @@ export function runHome(): string {
 export function runTmp(home = runHome()): string {
   const tmp = `${home}-tmp`;
   ensureDirectoryWithoutSymlinks(tmp);
-  chmodSync(tmp, 0o700);
+  if (!windows) chmodSync(tmp, 0o700);
   return tmp;
 }
 
@@ -63,7 +68,8 @@ export function runTmp(home = runHome()): string {
 export function buildRunEnvironment(home = runHome(), program?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(process.env)) {
-    if (value !== undefined && (RUN_ENV_PASSTHROUGH.has(name) || name.startsWith("LC_"))) env[name] = value;
+    const key = windows ? name.toUpperCase() : name;
+    if (value !== undefined && (RUN_ENV_PASSTHROUGH.has(key) || key.startsWith("LC_"))) env[key] = value;
   }
 
   const rawAllow = process.env.PI_SIGMA_RUN_ENV_ALLOW?.trim();
@@ -85,21 +91,33 @@ export function buildRunEnvironment(home = runHome(), program?: string): NodeJS.
       if (process.env[item] === undefined) {
         throw new WorkspacePolicyError(`PI_SIGMA_RUN_ENV_ALLOW variable is not present in the parent environment: ${item}`);
       }
-      env[item] = process.env[item];
+      env[windows ? item.toUpperCase() : item] = process.env[item];
     }
   }
 
-  return {
-    ...env,
+  const tmp = runTmp(home);
+  const fixed: NodeJS.ProcessEnv = {
+    ...(windows ? {
+      SYSTEMROOT: process.env.SystemRoot,
+      WINDIR: process.env.WINDIR,
+      USERPROFILE: home,
+      APPDATA: join(home, "AppData", "Roaming"),
+      LOCALAPPDATA: join(home, "AppData", "Local"),
+      TEMP: tmp, TMP: tmp,
+    } : {}),
     HOME: home,
-    TMPDIR: runTmp(home),
+    TMPDIR: tmp,
     npm_config_cache: join(home, ".npm"),
-    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_GLOBAL: devNull,
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_TERMINAL_PROMPT: "0",
     npm_config_update_notifier: "false",
     ...herdrClientEnv(program),
   };
+  // Win32 treats names case-insensitively. Do not let an allowed spelling
+  // override a private path when Node deduplicates keys before spawning.
+  if (windows) for (const name of Object.keys(fixed)) delete env[name.toUpperCase()];
+  return { ...env, ...fixed };
 }
 
 /**
@@ -165,19 +183,6 @@ class BoundedOutput {
   }
 }
 
-/** Read field 22 from procfs stat without being confused by spaces/parens in comm. */
-export function readProcessStartTime(pid: number): string | undefined {
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    const commEnd = stat.lastIndexOf(")");
-    if (commEnd < 0) return undefined;
-    // The suffix starts at field 3 (`state`), so field 22 is suffix index 19.
-    return stat.slice(commEnd + 1).trim().split(/\s+/)[19] || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 /** Signal only a process whose pid and kernel start time still match. */
 export function reapTracked(
   snapshot: Iterable<TrackedProcess>,
@@ -191,7 +196,7 @@ export function reapTracked(
   const kill = deps.kill ?? process.kill.bind(process);
   for (const tracked of snapshot) {
     try {
-      if (readStartTime(tracked.pid) !== tracked.startTime) continue;
+      if (!matchesChildProcess(tracked.pid, tracked.startTime, readStartTime)) continue;
       kill(tracked.pid, signal);
     } catch {
       /* gone, inaccessible, or already reaped */
@@ -224,7 +229,9 @@ const parameters = Type.Object({
     minItems: 1,
     maxItems: 32,
     description:
-      'argv array, never a shell string. Allowed programs: ["npm","test"], ["npm","run",<any package.json script>], ["node",<workspace .ts/.js, no flags>], read-only git (status/diff/log/show/… incl. --check/--cached and count flags like -3), ["pkg-config",…] and ["shellcheck",…] (read-only), and herdr reads (status, tab/pane/agent list|get, pane read)',
+      'Pass an argv array. Allowed programs include '
+      + (windows ? "" : '["npm","test"], ["npm","run",<any package.json script>], ')
+      + '["node",<workspace .ts/.js, no flags>], read-only git (status/diff/log/show/… incl. --check/--cached and count flags like -3), ["pkg-config",…] and ["shellcheck",…] (read-only), and herdr reads (status, tab/pane/agent list|get, pane read)',
   }),
   timeoutSeconds: Type.Optional(Type.Number({ description: `Wall limit, default ${DEFAULT_TIMEOUT_SECONDS}s, max ${MAX_TIMEOUT_SECONDS}s` })),
 });
@@ -258,7 +265,9 @@ export const runTool = defineTool({
   name: "run",
   label: "Run Verification Command",
   description:
-    "Run one allowlisted verification command (npm test, a repo probe/verify script, read-only git, or herdr status reads) and return its exit code and output. Not a shell: argv only, allowlisted programs, no writes to git state, no spawning agents.",
+    "Run a workspace Node script or an allowlisted read-only command and return its exit code and output. "
+    + (windows ? "Guarded npm requires Linux. " : "Guarded npm test and package scripts are also available. ")
+    + "Pass argv only. No writes to git state or spawning agents.",
   parameters,
   async execute(_toolCallId, params, signal, onUpdate, ctx): Promise<{ content: Array<{ type: "text"; text: string }>; details: ExecDetails }> {
     // Verify the same tree the file tools edit. `process.cwd()` only happened to
@@ -288,8 +297,10 @@ export const runTool = defineTool({
       details: { status: "aborted", aborted: true, argv: decision.argv },
     });
     let launchArgs = args;
+    let executable = program;
     let childEnv: NodeJS.ProcessEnv;
     try {
+      if (signal?.aborted) return cancelledBeforeLaunch();
       childEnv = buildRunEnvironment(runHome(), program);
       if (program === "npm") {
         if (signal?.aborted) return cancelledBeforeLaunch();
@@ -297,6 +308,12 @@ export const runTool = defineTool({
         if (signal?.aborted) return cancelledBeforeLaunch();
         launchArgs = [guarded.option, ...args];
         childEnv = guarded.env;
+      } else if (windows) {
+        // Win32's default search also checks cwd. Never run a workspace-local
+        // git.exe (or a cmd shim) in place of the allowlisted program.
+        const path = program === "node" ? process.execPath : executableOnPath(program, childEnv.PATH);
+        if (!path) throw new WorkspacePolicyError(`${program}.exe was not found on PATH`);
+        executable = path;
       }
     } catch (error) {
       if (!(error instanceof WorkspacePolicyError)) throw error;
@@ -336,10 +353,11 @@ export const runTool = defineTool({
       aborted: boolean;
       spawnError?: string;
     }>((resolvePromise) => {
-      const child = spawn(program, launchArgs, {
+      const child = spawn(executable, launchArgs, {
         cwd: context.cwd,
         shell: false,
-        detached: true,
+        detached: !windows,
+        windowsHide: true,
         env: childEnv,
       });
       const stdoutDecoder = new StringDecoder("utf8");
@@ -366,15 +384,15 @@ export const runTool = defineTool({
       };
       const progressTimer = setInterval(emitRunning, PROGRESS_UPDATE_MS);
       progressTimer.unref();
-      const descendantTracker = setInterval(() => {
+      const descendantTracker = process.platform === "linux" ? setInterval(() => {
         if (!child.pid) return;
         for (const pid of descendantPids(child.pid)) {
           if (knownDescendants.has(pid)) continue;
           const startTime = readProcessStartTime(pid);
           if (startTime) knownDescendants.set(pid, { pid, startTime });
         }
-      }, 50);
-      descendantTracker.unref();
+      }, 50) : undefined;
+      descendantTracker?.unref();
 
       const killGroup = (killSignal: NodeJS.Signals) => {
         let groupKilled = false;
@@ -400,6 +418,14 @@ export const runTool = defineTool({
       };
 
       const reapGroup = () => {
+        if (windows) {
+          // There is no POSIX process group on Windows. Only signal the
+          // live child by its handle, never a historical PID or negative PID.
+          if (child.exitCode === null && child.signalCode === null) child.kill();
+          child.stdout.destroy();
+          child.stderr.destroy();
+          return;
+        }
         killGroup("SIGTERM");
         setTimeout(() => killGroup("SIGKILL"), KILL_GRACE_MS).unref();
       };
@@ -448,7 +474,7 @@ export const runTool = defineTool({
         // A pgid survives its leader. Reap immediately so a script cannot leave
         // background work behind; PID reuse is possible in theory, but this kill
         // happens synchronously with close and therefore minimizes that window.
-        reapGroup();
+        if (!windows) reapGroup();
         settle(code, sig);
       });
     });

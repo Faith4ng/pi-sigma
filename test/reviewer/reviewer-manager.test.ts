@@ -499,7 +499,7 @@ test("unchanged search output is not proof of an unchanged directory or underlyi
     writeFileSync(join(workspace, dependency), "export const limit = 5;\n");
     assert.throws(() => evidence.recheck());
     writeFileSync(join(workspace, dependency), bound);
-    assert.throws(() => evidence.recheck());
+    assert.throws(() => evidence.recheck(), /review evidence changed/);
   }
 });
 

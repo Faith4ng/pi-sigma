@@ -9,31 +9,33 @@
 - Runtime 源码：[`runtime/`](./runtime/) ｜ 扩展入口：[`index.ts`](./index.ts)（default export 即扩展工厂）
 - 生效位置：用 `pi list` 核对实际加载的包目录。Git 注册时 Pi 加载托管副本，修改开发目录不会自动更新它。
 
-## 30 秒上手
+## 支持平台和安装
 
-以下是本地路径安装步骤。已经用 Git 注册 Sigma 的用户不要再用 `pi install .` 重复注册。
+支持目标为 **Windows 11** 和 **原生 Linux**。两端使用同一套扩展代码，按当前宿主检测依赖。缺少依赖时只拒绝受影响的操作，已保存的子任务和报告仍可查看。Linux 物理机接手时请先读[开发交接与验收清单](./docs/LINUX-HANDOFF.md)。
 
-```bash
-# 需要 Node.js ≥22.19.0；验证/生成/类型检查都不经过 npm。npm 只用来装依赖：
-# 开发期是 typescript + @types/node，运行期只有 undici（pi 加载扩展时从本仓库解析）。
-npm ci --ignore-scripts         # 装上述依赖；不执行任何包的生命周期脚本
-bash scripts/link-pi-types.sh   # 链接已安装 Pi 的类型（npm ci 会清掉这些额外 symlink）
-pi install .                    # 把本仓库登记进 settings.json 的 packages
-bash scripts/check-install.sh   # 校验登记生效且无旧部署残留
-bash scripts/test.sh            # 角色漂移检查 + typecheck + 全部单测
+| 功能 | Windows 11 | 原生 Linux |
+|---|---|---|
+| 配置、角色、会话列表、`/board`、`/live` 历史记录、`/tasks` 子任务 | 本机运行 | 本机运行 |
+| 子代理新建和续跑 | Herdr 工作区、命名管道、PowerShell 和可用的 Pi 启动命令 | Herdr 工作区、Unix 套接字、POSIX shell 和可用的 Pi 启动命令 |
+| Fixer `run` | 工作区 Node 脚本和白名单中的原生只读工具。拒绝需要 POSIX 脚本守卫的 npm 调用 | 同一白名单，支持受保护的 npm 脚本 |
+| Librarian `web_search` | 用户临时目录下的授权文件和本地命名管道 | 私有授权文件和 Unix 套接字 |
+| `sigma_build`、`sigma_job` | 明确提示需要 Linux，拒绝启动 | 需要持久化父会话、可读的 `/proc`、tmux 和 Herdr |
+| [Reviewer](./docs/reviewer-runtime.md) | 不开放 | 仅开放给满足身份核验和权限条件的托管 Pi 1.11.0 |
+
+两端都需要 Node.js ≥22.19.0 和已安装的 Pi。以下命令从仓库根目录执行。已有 Git 或本地注册的用户先用 `pi list` 核对实际加载路径，避免重复登记。`npm ci` 会重建本机依赖，跨系统交接时只传源码和锁文件。
+
+```text
+npm ci --ignore-scripts
+pi install .
 ```
 
-`package.json` 里**没有 `test` 脚本**：`npm test` 会直接报 Missing script，唯一的测试入口是
-`bash scripts/test.sh`。其余 npm scripts（`typecheck`、`generate:roles`、`probe:*` 等）只是转发到同名
-shell/node 入口；验证本身不经过 npm，也不触发它的 `pre*`/`post*` 钩子。
+首次登记后在 Pi 中执行 `/reload`。将 Herdr 的 Windows 默认 shell 配置为 PowerShell，Linux 使用 POSIX shell。子代理派发需要 `HERDR_ENV=1`、`HERDR_SOCKET_PATH`、`HERDR_WORKSPACE_ID` 以及可用的 Herdr CLI。不要在普通终端手工伪造这些值。CLI 可通过 `HERDR_BIN_PATH` 指定，Pi 启动程序可通过 `PI_SIGMA_PI_BIN` 指定。只重试无副作用的就绪探测，实际启动命令只发送一次。
 
-然后在当前 pi 会话里执行 `/reload`（改 `runtime/` 任何文件都只需 `/reload`，入口也在其中）。
-新增工具同时修改代码白名单与角色档案后，必须先 reload 再派发；旧父进程会把档案里的新工具名拒为 unknown tool。
-验证它真的活着：`node scripts/probe-pane-runner.ts`（**会真调模型**，约 1 分钟，20 项检查）。
+`/pi-sigma` 打开设置，`/pi-gate` 显示命令检查范围。开发时运行[定向验证](#验证)。新增工具时同步更新代码白名单、角色档案和生成文件，重新加载后再派发。
 
 ## 你会用到的工具与命令
 
-所有编排能力都在上面这张表里，**不依赖任何外部 orchestrator skill**（原来那个已移除，只在 `/tmp` 留了备份）。
+编排能力由扩展提供，无需额外安装 orchestrator skill。
 
 | 名称 | 干什么 | 一句话用法 |
 |---|---|---|
@@ -90,7 +92,7 @@ shell/node 入口；验证本身不经过 npm，也不触发它的 `pre*`/`post*
 - **同一会话 `/reload`**：在同一个 Pi 进程中重载扩展，会接回正在监听的任务和待回唤的结果。重载期间完成的任务也会按原规则交付，不会重新执行命令或恢复已失效的回唤资格。切换会话或重启 Pi 后只在原会话的 `/tasks` 查看，不自动补发。
 - **环境与文件**：runner 继承调用方环境（仅删除 `HERDR_*` / `PI_SIGMA_*`）并把 `PATH` 固定为派发时的值，因此任务脚本需要的变量应在脚本内显式设置。任务产物及其日志默认不删除。
 
-`tmux` 默认从 `PATH` 查找。也可在 `pi-sigma.json` 配置 `builds.tmuxPath` 为可执行的绝对路径（构建与长任务共用）；无效时明确报错，不擅自安装或降级。首次从不支持重载接管的旧版本升级时，请等当前任务完成后再 `/reload`，旧版本不会交接这些任务。
+`tmux` 默认从 `PATH` 查找。也可在 `pi-sigma.json` 配置 `builds.tmuxPath` 为可执行的绝对路径（构建与长任务共用）；无效时明确报错，不擅自安装或降级。同进程 `/reload` 支持从旧版共享订阅表一次性交接给新槽。更早的版本若完全没有交接数据，升级前应等在途任务结束。父会话会给超时后的停止、排空输出和结果落盘留出时间，命令本身的时限保持不变。
 
 ### `/board` 键位
 
@@ -142,12 +144,12 @@ shell/node 入口；验证本身不经过 npm，也不触发它的 `pre*`/`post*
 
 ### 台账、单 writer 与 reload
 
-- 台账在 `/tmp/pi-sigma/state/<cwd hash>/tasks.d/` 按任务原子写入，多个父进程不会再读改写同一份总表。旧 `tasks.json` 只读兼容；删除写 tombstone，不重写总表。坏 JSON、未知版本和坏任务记录会明确拒绝读写，保留原文件，不按空台账覆盖。
-- 同一个父会话只允许一个 Sigma supervisor；同一 child transcript 只允许一个 Sigma writer。租约非阻塞，记录 PID 与进程启动时间；已确认死亡的属主可回收，未知或仍存活则拒绝抢占。不要混跑升级前后的父进程。
+- 台账在 `<系统临时目录>/pi-sigma/state/<cwd hash>/tasks.d/` 按任务原子写入，多个父进程不会再读改写同一份总表。旧 `tasks.json` 只读兼容；删除写 tombstone，不重写总表。坏 JSON、未知版本和坏任务记录会明确拒绝读写，保留原文件，不按空台账覆盖。
+- 同一个父会话只允许一个 Sigma supervisor；同一 child transcript 只允许一个 Sigma writer。租约非阻塞，两端记录 PID，Linux 还会核对内核启动时间。无法确认属主已经退出时保留租约，无法核对进程身份时不凭旧 PID 发信号。不要混跑升级前后的父进程。
 - 续跑前必须确认旧 pane 已退出。仍在 working/blocked、人类拥有的 tab、Herdr 不可读或 close 未确认都拒绝续跑。历史 `/live` 的 `↺` tab 打开独立副本，不再把原始 transcript 当只读文件交给可写 Pi。
 - 同进程 `/reload` 复用真实监督器、队列、取消控制器与 follow-up 通道，重新挂接结果交付；父回合的 abort 锁存不会被 reload 清空，晚到报告不触发自动续跑。真正进程重启后，没有控制器的旧活动记录标记 orphaned，不自动重放，也不回收可能仍被孩子使用的 scratch。
 - wall budget 包含启动与投递；取消在这些阶段也会停止等待并回收已创建的 surface。即使诊断文件写失败，也先中止执行。回收不向孩子输入 `/quit`。
-- `/board` 删除先拒绝外部活跃 writer，再等待本监督器的真实 teardown，取得 writer 租约后才移入回收站；回收站不可用时保留原文件，不退化为永久删除。
+- `/board` 删除需要 PATH 中的 `gio trash` 或 `trash`。缺少这两种工具时会先提示，保留文件和运行中的任务。通过检查后还需核实 Herdr 中的会话归属，等待本监督器结束写入并取得租约，才会尝试移入回收站。移入失败时保留原文件。
 
 首次升级到本版本时，先结束旧版本仍运行的父/子任务再重启 Pi，让进程内注册表生效。此后 reload 可保留运行中的监督器；修改监督器类本身的代码仍建议在任务结束后重启，避免旧实例继续使用旧方法。
 
@@ -199,23 +201,18 @@ frontmatter 的 `tools` 是**唯一真相源**——它同时决定 `--tools` �
 
 #### fixer `run` 的进程与环境边界
 
-`run` 以独立 process group 启动命令；timeout、abort，以及 leader 正常退出后都会先向整个 group 发
-`SIGTERM`，5 秒后再发 `SIGKILL`，避免 `npm → node → 子进程` 留在后台。Linux 下还会尽力记录并回收主动
-`setsid()` 逃出 group 的 descendant。
+两端都只接收通过白名单检查的 argv，使用 `shell: false`。它会保留必要的 `PATH`、用户、语言、时区和终端变量，同时把 `HOME`、`TMPDIR` 和 npm 缓存指向任务的私有目录。Git 使用系统空设备作为全局配置，禁用系统配置和交互提示。仅执行 Herdr 读取时转交 `HERDR_SOCKET_PATH`。
 
-child env 是 fail-closed allowlist：只继承存在的 `PATH`、`USER`、`LOGNAME`、`SHELL`、`TERM`、`LANG`、
-`TZ`、`CI` 和 `LC_*`。每次固定设置 `HOME=<scratch>/run-home`、`TMPDIR=<scratch>/run-home-tmp`
-（**HOME 的兄弟目录**，因为 `safeTempRoot()` 禁止 temp 落在 `~` 内，放 `$HOME/tmp` 会让本仓库自己的
-suite 在 hardened `run` 里跑不起来）、`npm_config_cache=$HOME/.npm`、`GIT_CONFIG_GLOBAL=/dev/null`、`GIT_CONFIG_NOSYSTEM=1`、
-`GIT_TERMINAL_PROMPT=0`、`npm_config_update_notifier=false`；这些目录权限为 `0700`。因此 child 看不到真实
-`~/.npmrc`、`~/.ssh` 或 `~/.pi`，npm cache 首次运行会是 cold start。**这不阻止用 absolute path 读取真实
-home**；那属于单独的 sandbox 设计，而不是 `HOME` 隔离能提供的保证。
+- **Windows 11** 直接启动当前 Node 或 PATH 中的原生 `.exe`，不借助 `cmd.exe` 执行脚本。保留 `SystemRoot`、`WINDIR`，把 `USERPROFILE`、`APPDATA`、`LOCALAPPDATA`、`TEMP` 和 `TMP` 指向私有工作区。超时或取消时仅通过仍有效的直接子进程句柄停止命令，不能保证回收脚本自行派生的所有后台进程。文件访问权限由所在用户目录的 ACL 控制。请使用个人临时目录，避免共享可写目录。
+- **Linux** 把命令放入独立进程组，超时、取消或组长退出后先发 `SIGTERM`，5 秒后再发 `SIGKILL`。对自行 `setsid()` 的后代尽力通过 `/proc` 启动时间核对身份后回收。私有目录权限为 `0700`，授权文件为 `0600`。
+
+重定向环境变量不能阻止程序用绝对路径读写其他文件，工作区脚本仍拥有当前用户的系统权限。
 
 确需额外环境变量的仓库可在 parent 设置 `PI_SIGMA_RUN_ENV_ALLOW='["NAME"]'`。变量必须确实存在，JSON
 必须是 string array；名称命中 `KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|COOKIE|AUTH` 时一律拒绝，不能用此
 入口转交 credentials。
 
-`npm` 的子命令放行时是**强制注入** `--ignore-scripts` 后的 argv（位置在 `npm` 之后、子命令之前）：npm 会用
+Linux 上 `npm` 的子命令放行时会**强制注入** `--ignore-scripts` 后的 argv（位置在 `npm` 之后、子命令之前）：npm 会用
 shell 解释 package.json 里的 `pre*`/`post*` 生命周期钩子，所以裸 `npm test` / `npm run <script>` 实际是一次
 任意 shell 执行（npm 11.8.0 实测：`npm test` 触发 `pretest`，`npm run verify` 触发 `preverify`）。注入后
 钩子被跳过而脚本主体照常运行，`-- <args>` 透传不受影响。pi-gate 使用包内的 `npm-script-shell.sh` 检查
@@ -295,7 +292,7 @@ modelFallbacks:
 - **运行期只在很窄的条件下推进**：该 attempt **没有产出任何报告**、失败类别是 `missing_report|premature_exit|process_error`、
   失败文本里有以 `Error:` 开头的 provider 特征行（quota / auth / transport）。孩子的报告正文**永不参与判定**
   （它引用的任何 `429 quota exceeded` 都不会换模型）；长静默（stall）与丢 pane 也不算 provider 故障。
-- 一次推进消耗的是**同一个** `MAX_ATTEMPTS=3` attempt 预算（换模型 ≠ 多给重试）；换过不再回头，
+- 切换模型会占用 `limits.maxAttempts` 的一次尝试（默认共 3 次），不会增加重试预算。换过不再回头，
   `revive`/continuation 里从不自动推进。
 - 留痕：`task.modelAdvances` / `attempts[].model` / phase 文本 / 推送报告首行 `[model fallback] …` /
   终态报告的 `## Model chain` 段。
@@ -319,12 +316,13 @@ modelFallbacks:
    并不表示已发现或读取敏感文件；这不是放宽过滤规则。任何 `.git` metadata 与 `~/miniconda3`（可由 `PI_SIGMA_WRITE_DENY_ROOTS`
    扩展）永久不可写，`authorizedPaths` 不能覆盖这些禁令。
 
-### 并发与重试上限（`runtime/modules/subagent/types.ts`）
+### 并发与重试上限
 
-- 同时最多 **3** 个活跃孩子，多余的排队（`task-manager.ts:1110`）
-- 可重试类失败**自动**重派，最多 3 次尝试（`MAX_ATTEMPTS`）；手动 `resume` 不叠加自动重试（只跑一次）
+- `limits.maxActiveChildren` 默认允许 3 个活跃子任务，其余排队。
+- `limits.maxAttempts` 默认最多 3 次尝试。可重试类失败自动重派，手动 `resume` 只跑一次。
 - 自动 sibling 是新会话，但会收到上一 attempt ID、失败类别与至多 2000 字符的已有报告片段（未验证数据）。无报告表示进度/副作用未知，不等于没有改动；不编造文件归属、不自动回滚，原 Task 与权限不变。
-- 手动 `resume`（revive）上限 3 次（`MAX_REVIVES`）
+- `limits.maxRevives` 默认允许手动续跑 3 次。`/live`、推送和收割按当前轮次显示模型、耗时与续跑次数，等待下一轮时不会沿用上一轮自报。
+- [数值规则](./runtime/sigma/setting-limits.ts)统一定义默认值和范围，解析器与设置面板共用。
 
 ## 后端前提：只有 pane（herdr）
 
@@ -534,8 +532,8 @@ path-policy 一律保留，`accept` 只作用于弹窗本身，不会放宽角�
 - **移动或重命名本仓库** → 重跑 `pi install .`（settings 里存的是相对 `~/.pi/agent` 的路径）
 - `~/.pi/agent/extensions/` 下**不应**再有 `pi-sigma.ts` 或 `pi-sigma-runtime`：pi 按 canonical path
   去重，散文件副本与包入口是两个不同路径，会**双载并因工具名冲突报错**（实测过）。
-  `bash scripts/check-install.sh` 就是钉这一条
-- 依赖自理：Node.js ≥22.19.0，运行时另依赖锁定版本 `undici`，为 DNS 固定与代理 CONNECT 提供配套 fetch/Dispatcher；升级代码后先执行 `npm ci --ignore-scripts`。开发/测试再执行 `bash scripts/link-pi-types.sh`，链接 Pi 自带的 `@earendil-works/*`。
+  Linux 可用 `bash scripts/check-install.sh` 检查，Windows 11 用 `pi list` 核对包路径和旧入口。
+- 依赖自理：Node.js ≥22.19.0，运行时另依赖锁定版本 `undici`，为 DNS 固定与代理 CONNECT 提供配套 fetch/Dispatcher；升级代码后先执行 `npm ci --ignore-scripts`。使用 Linux Bash 验证入口前再执行 `bash scripts/link-pi-types.sh`。原生 Node 验证入口直接读取托管 SDK。
 
 仓库搬迁后还须 `/reload`：旧父进程仍可能从旧位置读取角色档案，缺文件会回退内建工具/正文并丢失档案里的 `modelFallbacks`。角色默认模型仍来自 `settings.roles`，不随档案丢失；不要以“启动没报错”代替部署检查。新增工具同样须先 reload，使父进程白名单与新档案一致。
 
@@ -546,9 +544,20 @@ path-policy 一律保留，`accept` 只作用于弹窗本身，不会放宽角�
 
 以下是可选验证入口；代理仅在用户明确要求后执行，不因修改代码而自动运行。未覆盖的验收范围见 [TODO](./TODO.md)，已完成证据见[历史归档](./docs/HISTORY.md#verification)，探针夹具约定见[维护说明](./docs/MAINTENANCE.md#probe-fixtures)。
 
-不调模型：
+**两端通用的定向检查**直接读取 `~/.pi/agent/install/current-version`，也可用 `PI_MANAGED_INSTALL_ROOT` 指向包含此文件的安装目录。验证过程不改写安装目录和 `node_modules`，不启动真实 Herdr 或调用模型。`package.json` 中的 `typecheck` 也转发到此入口。仓库没有 `npm test` 别名。
+
+```text
+node scripts/check.ts
+node scripts/check.ts --portable
+node scripts/check.ts test/sigma/platform.test.ts test/job/reload.test.ts
+```
+
+第一条检查角色档案和 TypeScript，第二条追加跨平台回归，第三条只追加列出的测试文件。Windows 11 上缺少 Linux 进程接口的用例会标记跳过。完整套件和真实验收需单独安排。
+
+**原生 Linux 的补充入口**保留 Bash 验证流程。以下检查不调用模型，最后一条会创建真实的 Herdr 标签页和 tmux 会话。
 
 ```bash
+bash scripts/link-pi-types.sh
 bash scripts/test.sh              # 角色漂移检查 + typecheck + 单测
 bash scripts/test.sh test/job/*.test.ts  # 示例：只跑 Job 组单测，仍检查角色漂移和类型
 node scripts/verify-test-temp-clean.ts # 运行完整验证链路并检查新增临时目录／共享 claim 泄漏

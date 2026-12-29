@@ -14,7 +14,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { kill } from "node:process";
+import { processPresence } from "./process-identity.ts";
 
 export interface TabClaim {
   pid: number;
@@ -88,14 +88,7 @@ export function readTabClaim(tabId: string, dir?: string): TabClaim | undefined 
 }
 
 export function pidAlive(pid: number): boolean {
-  if (!Number.isFinite(pid) || pid <= 0) return false;
-  try {
-    kill(pid, 0); // signal 0 = existence check, no actual delivery
-    return true;
-  } catch (error: any) {
-    // EPERM means the process exists but belongs to someone else.
-    return error?.code === "EPERM";
-  }
+  return processPresence(pid) !== "absent";
 }
 
 export type ClaimVerdict = "mine" | "owned-live" | "stale" | "expired" | "unclaimed";

@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
-import * as paneRunner from "../../runtime/modules/subagent/pane-runner.ts";
+import { executableOnPath } from "../../runtime/sigma/command.ts";
 import { buildPaneChildArgs, paneLaunchMode, paneRunCommand, shellQuote, readinessSnapshot, stableIdleRun, IDLE_STABLE_SAMPLES } from "../../runtime/modules/subagent/pane-runner.ts";
 import type { ChildRunOptions } from "../../runtime/modules/subagent/types.ts";
 
@@ -32,8 +32,23 @@ test("shellQuote only quotes what the shell would reinterpret", () => {
 });
 
 test("the pane command round-trips every argument through a real shell", () => {
-  const args = ["--no-extensions", "--session", "/tmp/a b/c;d.jsonl", "--name", base.name, "-e", "/x/it's.ts"];
-  const command = paneRunCommand(args, "pi");
+  const args = ["--no-extensions", "--session", "/tmp/a b/c;d.jsonl", "--name", base.name, "-e", "/x/it's.ts",
+    "", "‘test’‚‛", "x$(echo expanded)", "C:\\一个 路径\\", "a|b", "a`b", "a\"b"];
+  const command = paneRunCommand(args, "Invoke-Fixture");
+  if (process.platform === "win32") {
+    const shells = ["pwsh", "powershell"].map(name => executableOnPath(name)).filter(Boolean);
+    assert.ok(shells.length, "PowerShell is required for the Windows pane launcher");
+    for (const shell of shells) {
+      const probe = spawnSync(shell, [
+        "-NoProfile", "-NonInteractive", "-Command",
+        `[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\nfunction Invoke-Fixture { ConvertTo-Json -InputObject @($args) -Compress }\n${command}`,
+      ], { encoding: "utf8", windowsHide: true, timeout: 15_000 });
+      assert.ifError(probe.error);
+      assert.equal(probe.status, 0, `${shell} ${probe.stderr}`);
+      assert.deepEqual(JSON.parse(probe.stdout), args, shell);
+    }
+    return;
+  }
   // `eval set --` word-splits exactly like the pane's shell, without running pi.
   // The command text arrives as $1, so nothing here is interpolated twice.
   const probe = spawnSync(
@@ -42,7 +57,14 @@ test("the pane command round-trips every argument through a real shell", () => {
     { encoding: "utf8" },
   );
   assert.equal(probe.status, 0, probe.stderr);
-  assert.deepEqual(probe.stdout.split("\n").filter((line) => line !== ""), ["pi", ...args]);
+  assert.deepEqual(probe.stdout.split("\n").slice(0, -1), ["Invoke-Fixture", ...args]);
+});
+
+test("no control characters can become keystrokes or extra commands in the pane", () => {
+  for (const control of ["\n", "\r", "\t", "\x1b", "\x00", "\u2028", "\u2029"]) {
+    assert.throws(() => paneRunCommand([`name${control}exit`], "pi"), /Invalid pane/);
+    assert.throws(() => paneRunCommand([], `pi${control}exit`), /Invalid pane/);
+  }
 });
 
 test("pane run is the default and the kill switch still reaches agent start", () => {

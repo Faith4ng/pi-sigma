@@ -4,13 +4,15 @@
  * Two transports, deliberately separated by call frequency:
  *   - Asynchronous CLI for side-effecting actions (sync helpers are legacy/probe APIs).
  *     Stable across protocol changes; the JSON envelope is single-line.
- *   - Unix socket NDJSON for high-frequency reads and event push (subscribe).
+ *   - NDJSON over a Unix socket or Windows named pipe for frequent reads and events.
  *
  * Every fact encoded here was measured against a live server (protocol 20,
  * herdr 0.8.2) in DESIGN-v2.md §14. Do not "simplify" the guards: each one
  * closes a landmine that was found empirically.
  */
 import { execFile, execFileSync } from "node:child_process";
+import { isAbsolute } from "node:path";
+import { executableOnPath } from "./command.ts";
 import net from "node:net";
 import { EventEmitter } from "node:events";
 import { StringDecoder } from "node:string_decoder";
@@ -218,7 +220,7 @@ export function detectContext(env: NodeJS.ProcessEnv = process.env): HerdrContex
     return { available: false, reason: "HERDR_ENV is not 1 (not running inside herdr)" };
   }
   const socketPath = env.HERDR_SOCKET_PATH;
-  if (!socketPath) {
+  if (!socketPath?.trim()) {
     return { available: false, reason: "HERDR_SOCKET_PATH is unset" };
   }
   return {
@@ -235,7 +237,11 @@ export function detectContext(env: NodeJS.ProcessEnv = process.env): HerdrContex
 function herdrBinary(): string {
   // Resolved per call so tests can stub the CLI; `HERDR_BIN_PATH` is what
   // herdr itself injects into managed panes.
-  return process.env.HERDR_BIN_PATH || "herdr";
+  const binary = process.env.HERDR_BIN_PATH || "herdr";
+  if (process.platform !== "win32" || isAbsolute(binary)) return binary;
+  const executable = executableOnPath(binary);
+  if (!executable) throw new HerdrError("herdr CLI unavailable; check HERDR_BIN_PATH or PATH", "cli_unavailable");
+  return executable;
 }
 
 function parseJsonLine(stdout: string, args: string[]): any {
@@ -293,6 +299,7 @@ export function herdrCli(args: string[], opts: { timeoutMs?: number } = {}): any
   let exitCode = 0;
   try {
     stdout = execFileSync(herdrBinary(), args, {
+      windowsHide: true,
       encoding: "utf8",
       timeout: opts.timeoutMs ?? 30_000,
       maxBuffer: 32 * 1024 * 1024,
@@ -324,6 +331,7 @@ export function herdrCliText(
   let stdout = "";
   try {
     stdout = execFileSync(herdrBinary(), args, {
+      windowsHide: true,
       encoding: "utf8",
       timeout: opts.timeoutMs ?? 20_000,
       maxBuffer: 32 * 1024 * 1024,
@@ -350,7 +358,7 @@ export async function herdrCliAsync(args: string[], opts: { timeoutMs?: number; 
       execFile(
         herdrBinary(),
         args,
-        { encoding: "utf8", timeout: opts.timeoutMs ?? 30_000, signal: opts.signal, maxBuffer: 32 * 1024 * 1024 },
+        { windowsHide: true, encoding: "utf8", timeout: opts.timeoutMs ?? 30_000, signal: opts.signal, maxBuffer: 32 * 1024 * 1024 },
         (error, out, err) => (error ? reject(Object.assign(error, { stdout: out, stderr: err })) : resolve({ stdout: out, stderr: err })),
       );
     });
@@ -373,6 +381,7 @@ export async function herdrCliTextAsync(args: string[], opts: { timeoutMs?: numb
   try {
     const stdout = await new Promise<string>((resolve, reject) => {
       execFile(herdrBinary(), args, {
+        windowsHide: true,
         encoding: "utf8", timeout: opts.timeoutMs ?? 20_000, signal: opts.signal, maxBuffer: 32 * 1024 * 1024,
       }, (error, out, err) => error ? reject(Object.assign(error, { stderr: err })) : resolve(out));
     });
@@ -467,6 +476,7 @@ export function parseStatus(text: string): StatusInfo {
 function readStatusRaw(args: string[], timeoutMs: number): string {
   try {
     return execFileSync(herdrBinary(), ["status", ...args], {
+      windowsHide: true,
       encoding: "utf8",
       timeout: timeoutMs,
       stdio: ["ignore", "pipe", "pipe"], // D20b
@@ -489,13 +499,50 @@ export async function statusAsync(timeoutMs = 10_000, signal?: AbortSignal): Pro
   // Status can carry a usable report on stdout/stderr even with a nonzero exit
   // (not running / old CLI flag). Preserve the sync parser's compatibility.
   const read = (args: string[]) => new Promise<string>((resolve, reject) => {
-    execFile(herdrBinary(), ["status", ...args], { encoding: "utf8", timeout: timeoutMs, signal }, (_error, out, err) => {
+    execFile(herdrBinary(), ["status", ...args], { encoding: "utf8", timeout: timeoutMs, signal, windowsHide: true }, (error, out, err) => {
       if (signal?.aborted) reject(signal.reason ?? new Error("Operation aborted"));
+      else if (error?.code === "ENOENT" || error?.code === "EACCES") reject(new HerdrError(
+        "herdr CLI unavailable; check HERDR_BIN_PATH or PATH", "cli_unavailable"));
       else resolve(out + err);
     });
   });
   const structured = parseStatusJson(await read(["--json"]));
   return structured ?? parseStatusText(await read([]));
+}
+
+export interface HerdrAvailability {
+  available: boolean;
+  reason?: string;
+}
+
+/** Admission for new work only. An unavailable CLI must not prevent viewing existing results. */
+export async function herdrAvailability(
+  context: HerdrContext, signal?: AbortSignal, timeoutMs?: number,
+): Promise<HerdrAvailability> {
+  signal?.throwIfAborted();
+  if (!context.available) return { available: false, reason: context.reason ?? "herdr environment unavailable" };
+  if (!context.workspaceId?.trim()) return { available: false, reason: "HERDR_WORKSPACE_ID is unset" };
+  let server: StatusInfo;
+  try { server = await statusAsync(timeoutMs, signal); }
+  catch (error) {
+    signal?.throwIfAborted();
+    return { available: false, reason: error instanceof HerdrError ? error.message : "herdr status failed" };
+  }
+  signal?.throwIfAborted();
+  if (!server.serverRunning) return { available: false, reason: "herdr server is not running" };
+  if (!isSupportedProtocol(server.serverProtocol)) {
+    return { available: false, reason: `herdr protocol ${server.serverProtocol} unsupported (supported: ${SUPPORTED_HERDR_PROTOCOLS.join(", ")})` };
+  }
+  if (!server.compatible) return { available: false, reason: "herdr reports an incompatible client and server" };
+  return { available: true };
+}
+
+/** Retrying this probe is safe. Launchers must be submitted separately, exactly once. */
+export function waitForShellReady(
+  herdr: Pick<Herdr, "runInPaneUntil">, paneId: string,
+  options: { attempts: number; timeoutMs: number; signal?: AbortSignal },
+): Promise<boolean> {
+  return herdr.runInPaneUntil(paneId, process.platform === "win32" ? "$null = 0" : "true", options);
 }
 
 // ────────────────────────────────────────────────────── owned-surface guard ──
@@ -611,24 +658,26 @@ export class Herdr {
    * calling pane's (`wA`), which would scatter children across sessions.
    */
   createChildTab(spec: ChildTabSpec): { tab: TabInfo; pane: PaneInfo } {
-    return this.adoptCreatedTab(herdrCli(this.createTabArgv(spec)));
+    const { argv, workspaceId } = this.createTabRequest(spec);
+    return this.adoptCreatedTab(herdrCli(argv), workspaceId);
   }
 
   async createChildTabAsync(spec: ChildTabSpec): Promise<{ tab: TabInfo; pane: PaneInfo }> {
     // Do not race/abort a surface-creating command: await its identity so the
     // runner can reclaim it even if cancellation arrived while it was created.
-    return this.adoptCreatedTab(await herdrCliAsync(this.createTabArgv(spec)));
+    const { argv, workspaceId } = this.createTabRequest(spec);
+    return this.adoptCreatedTab(await herdrCliAsync(argv), workspaceId);
   }
 
-  private createTabArgv(spec: ChildTabSpec): string[] {
+  private createTabRequest(spec: ChildTabSpec): { argv: string[]; workspaceId: string } {
     this.requireAvailable();
     const workspaceId = spec.workspaceId ?? this.context.workspaceId;
-    if (!workspaceId) throw new HerdrError("no workspace id available for tab create", "no_workspace");
+    if (!workspaceId?.trim()) throw new HerdrError("no workspace id available for tab create", "no_workspace");
     const envArgs = Object.entries(spec.env ?? {}).flatMap(([key, value]) => [
       "--env",
       `${key}=${value}`,
     ]);
-    return [
+    const argv = [
       "tab",
       "create",
       "--workspace",
@@ -640,16 +689,20 @@ export class Herdr {
       "--no-focus",
       ...envArgs,
     ];
+    return { argv, workspaceId };
   }
 
-  private adoptCreatedTab(result: any): { tab: TabInfo; pane: PaneInfo } {
+  private adoptCreatedTab(result: any, workspaceId: string): { tab: TabInfo; pane: PaneInfo } {
     const tab = result?.tab as TabInfo;
     const pane = result?.root_pane as PaneInfo;
-    if (!tab?.tab_id || !pane?.pane_id) {
-      throw new HerdrError("tab create returned no tab/root_pane", "bad_result");
+    // A caller may immediately run a command or clean up the returned tab on
+    // cancellation. Never expose an unverified ID to either operation.
+    if (typeof tab?.tab_id !== "string" || !tab.tab_id.trim() ||
+        typeof pane?.pane_id !== "string" || !pane.pane_id.trim() ||
+        tab.workspace_id !== workspaceId || pane.workspace_id !== workspaceId ||
+        pane.tab_id !== tab.tab_id || tab.tab_id === this.context.tabId || pane.pane_id === this.context.paneId) {
+      throw new HerdrError("tab create returned an invalid child tab/root_pane identity", "bad_result");
     }
-    this.owned.claimTab(tab.tab_id);
-    this.owned.claimPane(pane.pane_id);
     this.owned.link(pane.pane_id, tab.tab_id);
     return { tab, pane };
   }
@@ -1013,9 +1066,11 @@ export class Herdr {
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("Operation aborted");
       const joined = `SIGMA_DONE${attempt}`;
-      await this.runInPaneAsync(paneId, `${command}; echo SIG""MA_DONE${attempt}`, opts.signal);
+      const probe = process.platform === "win32"
+        ? `Write-Output ('SIG' + 'MA_DONE${attempt}')` : `echo SIG""MA_DONE${attempt}`;
+      await this.runInPaneAsync(paneId, `${command}; ${probe}`, opts.signal);
       if (await this.waitPaneOutputAsync(paneId, joined, timeoutMs, opts.signal)) return true;
-      await delay(700, undefined, { signal: opts.signal });
+      if (attempt + 1 < attempts) await delay(700, undefined, { signal: opts.signal });
     }
     return false;
   }

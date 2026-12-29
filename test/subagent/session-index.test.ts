@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { appendFile, mkdir, rename, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
-  getCachedSessionForest, invalidateSessionIndex, loadSessionForest, sessionFileMatches, type SessionForest,
+  getCachedSessionForest, invalidateSessionIndex, linkSessionRows, loadSessionForest, sessionFileMatches, type SessionForest,
 } from "../../runtime/modules/subagent/session-index.ts";
 import type { TaskRecord } from "../../runtime/modules/subagent/types.ts";
 import { tempDir, test } from "../temp-dir.ts";
@@ -33,6 +33,24 @@ function task(id: string, childSessionPath: string, parentSessionPath: string): 
 function ids(forest: SessionForest | undefined): string[] | undefined {
   return forest?.rows.map((row) => row.id).sort();
 }
+
+test("relinking the surviving rows removes stale links and preserves orphan visibility", async () => {
+  const dir = tempDir("sigma-relink-");
+  const parentPath = join(dir, "parent.jsonl");
+  await writeFile(parentPath, jsonl(header("parent")));
+  await writeFile(join(dir, "child.jsonl"), jsonl(header("child", cwd, parentPath)));
+  const forest = await loadSessionForest([], dir);
+  const parent = forest.rows.find(row => row.id === "parent")!;
+  const child = forest.rows.find(row => row.id === "child")!;
+  assert.deepEqual(parent.children, [child]);
+  assert.deepEqual(linkSessionRows([child]).roots, [child]);
+  assert.equal(child.orphanedParent, true);
+  assert.deepEqual(linkSessionRows([parent, child]).roots, [parent]);
+  assert.equal(child.orphanedParent, false);
+  assert.deepEqual(parent.children, [child]);
+  linkSessionRows([parent]);
+  assert.deepEqual(parent.children, []);
+});
 
 test("cold preview includes local and known child sessions without widening the scan scope", async () => {
   const dir = tempDir("sigma-index-preview-");

@@ -27,6 +27,11 @@ test("a task answers to the id printed on its own tab", () => {
   assert.equal(findTaskById([a, b], "7777")?.taskId, b.taskId);
 });
 
+test("a native Windows session filename is an alias even with no stored attempt", () => {
+  const imported = task({ childSessionPath: "C:\\Users\\me\\saved_sessions\\deadbeef.jsonl" });
+  assert.equal(findTaskById([imported], "deadbeef"), imported);
+});
+
 test("task ids still win and still resolve", () => {
   assert.equal(findTaskById([a, b], "1f4d2ae8")?.taskId, a.taskId);
   assert.equal(findTaskById([a, b], a.taskId)?.taskId, a.taskId);

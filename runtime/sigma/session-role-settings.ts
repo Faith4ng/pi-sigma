@@ -42,6 +42,7 @@
  * There is no cache and no lifecycle registration: a dispatch or an open panel
  * reads immediately.
  */
+import { isPlainObject } from "./values.ts";
 import { normalizeRoleOverrides, type RoleOverrides } from "./settings.ts";
 
 /** `customType` of the pi session entry that carries a temporary role snapshot. */
@@ -90,12 +91,6 @@ export interface SessionRoleWriteOutcome {
   durable: boolean;
   /** Present only on failure: the underlying error message, unwrapped. */
   error?: string;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const prototype = Object.getPrototypeOf(value);
-  return prototype === Object.prototype || prototype === null;
 }
 
 function errorMessage(error: unknown): string {

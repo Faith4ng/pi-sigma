@@ -5,6 +5,8 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import registerPiSigma from "../../runtime/main.ts";
 import { hostState } from "../../runtime/sigma/host-runtime.ts";
+import { currentSettings } from "../../runtime/sigma/settings.ts";
+import { SigmaLiveViewer } from "../../runtime/modules/subagent/live-viewer.ts";
 import { StateStore } from "../../runtime/modules/subagent/storage.ts";
 import { deliveredReportRounds, reportRoundKey } from "../../runtime/modules/subagent/result-delivery.ts";
 import type { TaskRecord } from "../../runtime/modules/subagent/types.ts";
@@ -69,6 +71,90 @@ function fixture(t: Parameters<Parameters<typeof test>[1]>[0], overrides: Partia
     },
   };
 }
+
+test("push, status and explicit collect describe the same resumed attempt and its declaration", async (t) => {
+  const h = fixture(t, {
+    model: "provider/pinned", attemptNumber: 2, reviveCount: 1, startedAt: "2026-01-01T00:00:00Z",
+    revivedFrom: { taskId: "delivery-task", attemptId: "old", reason: "continue" },
+    attempts: [{ attemptId: "old", sessionId: "session", status: "completed" }, {
+      attemptId: "new", sessionId: "session", status: "completed",
+      startedAt: "2026-01-01T02:00:00Z", finishedAt: "2026-01-01T02:00:12Z",
+      selfReport: { delivery: "partial", verification: "not_run" },
+    }],
+  });
+  const extension = await h.start();
+  const read = (params: object) => extension.tools.get("subagent_status").execute("tool", params, undefined, undefined, h.ctx);
+  const status = await read({ taskId: h.task.taskId, includeReport: true });
+  const collected = await read({ collect: [h.task.taskId] });
+  for (const body of [extension.messages[0].content, status.content[0].text, collected.content[0].text]) {
+    for (const field of ["model: provider/pinned", "attempt: 2", "revives: 1", "elapsed_seconds: 12",
+      "delivery_self_report: partial", "verification_self_report: not_run", "preserved report"]) {
+      assert.ok(body.includes(field), `missing ${field} in ${body}`);
+    }
+  }
+});
+
+test("a revive that ended before a new attempt cannot reissue the previous declaration", async (t) => {
+  const h = fixture(t, {
+    status: "failed", reviveCount: 1, revivedFrom: { taskId: "delivery-task", attemptId: "old", reason: "resume" },
+    attempts: [{ attemptId: "old", sessionId: "session", status: "completed",
+      selfReport: { delivery: "completed", verification: "passed" } }],
+  });
+  const extension = await h.start();
+  const status = extension.tools.get("subagent_status");
+  for (const params of [{ taskId: h.task.taskId, includeReport: true }, { collect: [h.task.taskId] }]) {
+    const result = await status.execute("tool", params, undefined, undefined, h.ctx);
+    assert.match(result.content[0].text, /delivery_self_report: unknown/);
+  }
+  assert.match(extension.messages[0].content, /verification_self_report: unknown/);
+});
+
+test("a new attempt without a start time cannot borrow the first round's clock", async (t) => {
+  const h = fixture(t, {
+    startedAt: "2026-01-01T00:00:00Z",
+    attempts: [{ attemptId: "old", sessionId: "session", status: "completed", startedAt: "2026-01-01T00:00:00Z" }],
+  });
+  await h.start();
+  const manager = h.runtimes.get(h.parent).manager;
+  const task = manager.get(h.task.taskId);
+  task.status = "starting";
+  task.finishedAt = undefined;
+  task.revivedFrom = { taskId: task.taskId, attemptId: "old", reason: "resume" };
+  task.attempts.push({ attemptId: "new", sessionId: "session", status: "starting" });
+  const now = Date.parse("2026-01-01T02:00:12Z");
+  assert.equal(manager.status(task.taskId).elapsedSeconds, undefined);
+  assert.equal(manager.board(now).active[0].activeForSeconds, 0);
+  task.revivedFrom = undefined; // A fresh automatic retry has the same rule.
+  assert.equal(manager.status(task.taskId).elapsedSeconds, undefined);
+  task.attempts.at(-1).startedAt = "2026-01-01T02:00:00Z";
+  assert.equal(manager.board(now).active[0].activeForSeconds, 12);
+});
+
+test("/live list and transcript read the configured limit and time only this attempt", async (t) => {
+  const h = fixture(t, {
+    attemptNumber: 2, reviveCount: 1, startedAt: "2026-01-01T00:00:00Z", finishedAt: "2026-01-01T02:00:12Z",
+    attempts: [{ attemptId: "new", sessionId: "session", status: "completed",
+      startedAt: "2026-01-01T02:00:00Z", finishedAt: "2026-01-01T02:00:12Z" }],
+  });
+  await h.start();
+  const { limits } = currentSettings();
+  const original = limits.maxRevives;
+  t.after(() => { limits.maxRevives = original; });
+  limits.maxRevives = 5;
+  for (const taskId of [undefined, h.task.taskId]) {
+    const viewer = new SigmaLiveViewer({
+      taskId, manager: h.runtimes.get(h.parent).manager, theme: { fg: (_: string, s: string) => s },
+      keybindings: {} as never, tui: { requestRender() {} }, done() {},
+      transcriptReader: { async read() { return { text: "", truncated: false }; } },
+    });
+    try {
+      const rendered = viewer.render(250).join("\n");
+      assert.match(rendered, /revived 1\/5/i);
+      assert.match(rendered, /00m 12s/);
+      assert.doesNotMatch(rendered, /2h 00m/);
+    } finally { viewer.dispose(); }
+  }
+});
 
 test("cold restore uses historical sigma_result details without an envelope or new acknowledgement field", async (t) => {
   const h = fixture(t);

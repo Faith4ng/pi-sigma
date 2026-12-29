@@ -174,7 +174,7 @@ export function appendTempWriteGuidance(
   notes.push(scratchRoot
     ? `the system temp top level (${temp}) is not directly writable; transient files belong in this task's private scratch directory ${scratchRoot}`
     : `the system temp top level (${temp}) is not directly writable; transient files need a scratch root granted by the parent session`);
-  notes.push("any other location under the temp root must be granted as a concrete subdirectory (e.g. /tmp/<name>/) via the parent's authorizedPaths");
+  notes.push(`any other location under the temp root must be granted as a concrete subdirectory (e.g. ${join(temp, "<name>")}) via the parent's authorizedPaths`);
   return `${reason}; ${notes.join("; ")}`;
 }
 

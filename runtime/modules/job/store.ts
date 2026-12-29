@@ -1,11 +1,16 @@
-import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
+import { readProcessIdentity } from "../../sigma/process-identity.ts";
+import { writeTextAtomically } from "../../sigma/files.ts";
 
 export interface BuildOwner {
   sessionId: string;
   sessionFile: string;
+}
+
+export function sameOwner(a: BuildOwner, b: BuildOwner): boolean {
+  return a.sessionId === b.sessionId && a.sessionFile === b.sessionFile;
 }
 
 /** `build` covers authorized compiles; `job` covers any other authorized long local task. */
@@ -159,9 +164,7 @@ export function readBuildJson<T>(dir: string, name: string): T | undefined {
 }
 
 export function writeBuildJson(dir: string, name: string, value: unknown): void {
-  const temporary = join(dir, `.${name}.${randomUUID()}.tmp`);
-  writeFileSync(temporary, `${JSON.stringify(value)}\n`, { flag: "wx", mode: 0o600, flush: true });
-  renameSync(temporary, join(dir, name));
+  writeTextAtomically(join(dir, name), `${JSON.stringify(value)}\n`, { createParent: false, flush: true });
 }
 
 export function readJob(dir: string): BuildJob {
@@ -173,24 +176,19 @@ export function readJob(dir: string): BuildJob {
   return job;
 }
 
-export function ownedJob(root: string, id: string, owner: BuildOwner): { dir: string; job: BuildJob } {
+export function ownedJob(root: string, id: string, owner: BuildOwner, read = readJob): { dir: string; job: BuildJob } {
   const dir = jobDir(root, id);
-  const job = readJob(dir);
-  if (job.owner.sessionId !== owner.sessionId || job.owner.sessionFile !== owner.sessionFile) {
+  const job = read(dir);
+  if (!sameOwner(job.owner, owner)) {
     throw new Error("This build does not belong to the current Pi session");
   }
   return { dir, job };
 }
 
 export function procStartTime(pid: number): string | undefined {
-  if (!Number.isSafeInteger(pid) || pid <= 1) return undefined;
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    const fields = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/);
-    if (fields[0] !== "Z" && fields[0] !== "X") return fields[19];
-  } catch {
-    return undefined;
-  }
+  if (pid <= 1) return undefined;
+  const identity = readProcessIdentity(pid);
+  return identity && identity.state !== "Z" && identity.state !== "X" ? identity.startTime : undefined;
 }
 
 /** An exclusive start record makes an uncertain delivery non-replayable. */

@@ -19,6 +19,14 @@ export class ReviewEvidence {
   private readonly authorize: (tool: Tool) => void;
   private readonly partial = new Map<string, Evidence>();
   private readonly versions = new Map<string, string>();
+  private materialChanged = false;
+
+  // A file can be rewritten and restored within one filesystem clock tick.
+  // Once we have actually observed a mismatch, this review cannot reuse it.
+  private checkMaterial(matches: boolean, message: string) {
+    if (!matches) this.materialChanged = true;
+    ensure(!this.materialChanged, message);
+  }
 
   constructor(work: ReviewWork, authorize: (tool: Tool) => void) {
     this.work = work;
@@ -37,9 +45,9 @@ export class ReviewEvidence {
     const members = checked.members.map(member => {
       const grant = this.work.scope.files.find(f => f.path === member.name);
       const hash = sha(member.text);
-      ensure(grant && grant.sha256 === hash && grant.size === member.count, "changed or unauthorized material");
+      this.checkMaterial(!!grant && grant.sha256 === hash && grant.size === member.count, "changed or unauthorized material");
       const previous = this.versions.get(member.name);
-      ensure(!previous || previous === member.version, "changed material identity");
+      this.checkMaterial(!previous || previous === member.version, "changed material identity");
       this.versions.set(member.name, member.version);
       return [member.name, member.version, hash];
     });
@@ -140,6 +148,7 @@ export class ReviewEvidence {
   // Used at delivery AND again at consumption. Rebuild every result, including
   // searches with no matches and directory members omitted by a find filter.
   recheck(refs: Observation[] = [...this.observations.values()].map(o => o.ref)) {
+    ensure(!this.materialChanged, "review evidence changed");
     ensure(!this.partial.size && refs.length === this.observations.size, "incomplete reviewer read");
     const outputs = new Map<string, Evidence>();
     for (const ref of refs) {
@@ -147,7 +156,7 @@ export class ReviewEvidence {
         && bind(ref) === bind(this.observations.get(ref.id)!.ref), "changed evidence reference");
       const live = this.observe(ref.id, ref.tool, ref.args);
       live.ref.pages = ref.pages;
-      ensure(bind(live.ref) === bind(ref), "review evidence changed");
+      this.checkMaterial(bind(live.ref) === bind(ref), "review evidence changed");
       outputs.set(ref.id, live);
     }
     return outputs;

@@ -12,6 +12,8 @@
 
 跨 `/reload` 的注册表键以原 `runtime/` 路径为准。`runtime/child/` 保留 Pi 子扩展与 SDK 启动入口，`runtime/builds/runner.ts` 兼容已加载的旧宿主；业务代码在 `runtime/modules/` 下。老进程按路径枚举子扩展并过滤不存在的文件，直接移除入口会漏载守卫。
 
+进程内跨 `/reload` 状态统一由 `runtime/sigma/host-runtime.ts` 的共享框架管理：长期状态用 `hostState(key, create, isCompatible)`，一次性交接用 `reloadHandoff(key, isCompatible)`（`save` / `take` / `clear`）。同进程的其他 Pi 扩展通过 `globalThis[Symbol.for("pi-sigma:host")]` 复用同一套接口；不要另建符号命名空间，也不要把旧 API、Context 或监听器放进交接数据。
+
 <a id="herdr-protocol"></a>
 
 ### 1.1. herdr 线上事实（别再试探）
@@ -101,6 +103,13 @@
 - 新 job 启动时把 `panes.finishedPaneTtlMs` 快照写入清单；计时器由独立 runner 在结果落盘后负责。只有真实 `quit` 才提前回收当前 Pi 进程启动的已完成视图；正常等待期间只通知 runner，TTL 已尝试但保留的确切视图才由 Pi 按相同判据复查。不清理旧 job，不关闭运行中的视图，不删除日志。
 - 单测用 `test/job/*.test.ts`，真实执行与标签页重连用 `scripts/probe-builds.ts`（独立 Pi、专属临时台账和 tmux，不调用模型）。不把构建/长任务工具注册到孩子里，也不借它拦截或放宽普通命令授权。
 
+### 1.5. 平台和公共代码
+
+- 支持 Windows 11 和原生 Linux。验收顺序、平台差异及结果记录见 [Linux 物理机交接](./LINUX-HANDOFF.md)。只在新建或续跑时检查所需后端，缺少 Herdr 不应导致会话索引或本地报告打不开。
+- `runtime/sigma` 提供文件替换、进程身份读取、命令参数处理、Herdr 协议和会话数据解析。公共层不导入业务模块，授权、独占预留、状态机和清理策略仍归各调用方。新进程必须能独立加载所需文件。
+- 读不到进程身份时不向记录中的 PID 发信号。Windows 的 Fixer 只终止自己直接启动且仍存活的进程，禁止用负 PID 模拟 Linux 进程组。PowerShell 只负责启动子代理，不扩展 pi-gate 的命令解析范围。
+- Job 首次升级时按类型消费一次旧订阅，优先使用新槽。结果监听使用 `job/timing.ts`，给终止宽限、管道排空和结果写入留时间，不更改执行截止时间。子任务的模型、尝试次数、耗时和自报数据从 `subagent/task-facts.ts` 读取。
+
 <a id="risks"></a>
 
 ## 2. 已知风险与取舍
@@ -128,7 +137,7 @@
 ### 2.2. tab claim 围栏的四个残余窗口（故意留下，别"顺手修"）
 
 1. spawn 与 claim 之间：claim 在 tab 创建之后才落盘，此期间 tab 是 `unclaimed` → 可被关（此刻孩子还没起，危害有限）。
-2. 台账落在共享可写的 `/tmp`：同用户任何进程都能改。**围栏是防误杀的礼仪，不是访问控制。**
+2. 台账在系统临时目录中，同用户的其他进程也可能修改。**围栏是防误杀的礼仪，不是访问控制。**
 3. `openSessionTab` 的 `|| process.cwd()` 兜底不在同源化路径上（view-only、无写面）。
 4. 全局 tab 清单"非空但不完整"时，可能误判个别 tab 已消失而删掉它的 stale/expired 登记。
    这是取舍不是遗漏：`mine`/`owned-live` 永不删（动不到活父进程的围栏），真消失的 tab 也不再需要登记；
@@ -156,18 +165,17 @@
 - **原暂缓计划的重评触发条件（历史背景，不再是列入待执行的前置条件）**：① 出现"让 fixer 改/验第三方仓库"的常规任务；② fixer 任务必须以外部 issue/PR/网页文本为主输入；
   ③ 任何一次真实越界（脚本写到 workspace 外、意外删除、报告带出敏感内容）。
 - 要挡的（现状已核实）：绝对路径读真实 home（`auth.json`、`.ssh/id_*`、gh hosts）、网络外传、脚本写 workspace 之外、
-  读其它项目与 `/mnt/c`。已闭环：凭证 env（allowlist）、孤儿进程（进程组 + `/proc` starttime 校验）、嵌套委派。
+  读取其它项目和挂载卷。Linux 现有保护包括环境变量白名单、进程组和 `/proc` 启动时间核验、禁止嵌套委派。
 - **已确定的新边界（取代下方旧的"降级/自动收集"设想，实施时按此执行）**：
-  - 底层用 `bwrap`，安全处理借鉴 Codex 的做法，外面套一层薄适配；范围**仅 fixer 的 `run`、仅 Linux/WSL2**。
+  - 底层用 `bwrap`，安全处理借鉴 Codex 的做法，外面套一层薄适配；范围**仅 fixer 的 `run`、仅原生 Linux**。
   - **fail-closed**：bwrap 不可用或初始化失败一律拒绝执行，**绝不自动裸跑**（取代旧的 `sandbox=unavailable` 降级设想）。
   - 第一版**始终断网，没有 net-on 开关、没有域名代理**。
   - 只放行一份**系统依赖最小固定清单**；仓外依赖只读，且必须**已有显式授权**；**symlink 不自动扩权**
     （取代旧的"自动收集并绑定所有依赖目标"）。
-  - workspace 可写，但敏感文件 / `.git` 等禁写子路径仍需保护；隐藏真实 HOME、其他项目、`/mnt/c` 与 WSL interop；**不把 whole bind 当成完整隔离**。
+  - workspace 可写，但敏感文件 / `.git` 等禁写子路径仍需保护；隐藏真实 HOME、其他项目与未授权的挂载卷；**不把 whole bind 当成完整隔离**。
   - 保留 argv、stdout、退出码、超时/取消语义。
   - bwrap 放最外层，策略层保持纯函数。
-- 历史记录（**非本轮验证**）：本机 `/usr/bin/bwrap` 在、unprivileged userns 可用，`--unshare-net`/`--clearenv`/`--ro-bind` 曾实测工作（WSL2）；
-  node/npm 在 `/usr` 下；不 bind `/home` 时真实 home 在沙箱内不存在。以上只是**历史事实记录**，具体兼容性须在实施时复核，不能用历史探针替代当前验收，也不据此自动安装依赖。
+- 实施前需要在目标 Linux 主机复核 `bwrap`、非特权用户命名空间、网络和目录隔离能力。历史探针不能代替当前验收，也不据此自动安装依赖。
   历史安装中的 `node_modules/@earendil-works/*` 曾指向 `~/.npm-global`（当前安装态未验证）——按新边界，symlink 不自动扩权：
   这些仓外目标只有在**已有显式授权**时才只读 bind；否则沙箱内会因缺依赖而 fail-closed 拒绝，不能靠自动 realpath 收集绕过。
 - 落点与验收：`runtime/modules/subagent/child/fixer-exec.ts`（探测 bwrap、组装 bind 列表、包装 spawn、结果头标注）+ `path-policy.ts`

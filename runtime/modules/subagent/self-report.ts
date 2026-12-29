@@ -1,3 +1,4 @@
+import { isRecord } from "../../sigma/values.ts";
 /** Pure protocol for optional tool-result self-reports, not TaskStatus or independent verification. */
 
 /** What the child claims it delivered. `unknown` means "did not declare". */
@@ -41,10 +42,6 @@ function isDeliveryStatus(value: unknown): value is DeliveryStatus {
 
 function isVerificationStatus(value: unknown): value is VerificationStatus {
   return typeof value === "string" && (VERIFICATION_STATUSES as readonly string[]).includes(value);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 /** Validate both enums, discard extra keys, and never infer from prose or exit codes. */

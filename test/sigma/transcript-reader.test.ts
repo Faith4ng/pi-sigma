@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { ChildTranscriptReader, findSessionFile, newestSessionFile, readTranscriptTail, TRANSCRIPT_TAIL_BYTES } from "../../runtime/sigma/transcript-reader.ts";
 import { transcriptToolInFlightMs } from "../../runtime/modules/subagent/pane-runner.ts";
 import { tempDir, test } from "../temp-dir.ts";
+import { extractMessageText, matchesSessionHeader, SESSION_HEADER_BYTES, sessionCandidates, transcriptTail } from "../../runtime/sigma/transcript.ts";
 
 const sessionId = "12345678-1234-1234-1234-123456789abc";
 const header = () => JSON.stringify({ type: "session", id: sessionId }) + "\n";
@@ -15,6 +16,18 @@ const write = (dir: string, name: string, content = header()) => {
   fs.writeFileSync(path, content);
   return path;
 };
+
+test("shared transcript parsing accepts UTF-8 BOM and CRLF but never trusts a filename or partial header", () => {
+  const filename = sessionId + ".jsonl";
+  assert.deepEqual(sessionCandidates(["old.jsonl", "meta.json", filename], sessionId), [[filename], ["old.jsonl"]]);
+  const line = "\uFEFF" + header().trimEnd();
+  assert.equal(matchesSessionHeader(Buffer.from(line + "\r\n"), sessionId), true);
+  assert.equal(matchesSessionHeader(Buffer.from(line), "another"), false);
+  assert.equal(matchesSessionHeader(Buffer.from(line + " ".repeat(SESSION_HEADER_BYTES)), sessionId), false);
+  assert.equal(matchesSessionHeader(Buffer.from("not json\n" + line), sessionId), false);
+  assert.equal(transcriptTail(Buffer.from("🙂\r\n中文").subarray(2), 2).toString(), "中文");
+  assert.equal(extractMessageText({ content: [{ type: "text", text: "a" }, { type: "toolCall" }, { type: "text", text: "b" }] }), "a b");
+});
 
 test("stall fallback reads at most 64 KiB of a giant transcript and still detects its final tool call", (t) => {
   const dir = tempDir("pi-sigma-stall-tail-");

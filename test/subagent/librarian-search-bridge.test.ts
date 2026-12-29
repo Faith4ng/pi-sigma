@@ -140,18 +140,24 @@ test("bridge exposes a private per-attempt channel and serves two normalized sea
   const grantPath = bridge.grantPath;
   const channelDir = dirname(grantPath);
   assert.equal(relative(root, channelDir).includes(sep), false, "channel dir is a direct child of root");
-  assert.equal(statSync(channelDir).mode & 0o777, 0o700);
-  assert.equal(statSync(grantPath).mode & 0o777, 0o600);
-  assert.equal(statSync(root).mode & 0o777, 0o755, "the caller's root permissions are untouched");
+  if (process.platform !== "win32") {
+    assert.equal(statSync(channelDir).mode & 0o777, 0o700);
+    assert.equal(statSync(grantPath).mode & 0o777, 0o600);
+    assert.equal(statSync(root).mode & 0o777, 0o755, "the caller's root permissions are untouched");
+  }
 
   const grant = grantOf(grantPath);
   assert.deepEqual(Object.keys(grant).sort(), ["bearer", "socketPath"]);
   assert.equal(isAbsolute(grant.socketPath), true);
-  assert.equal(grant.socketPath, join(channelDir, "s"));
+  if (process.platform === "win32") {
+    assert.match(grant.socketPath, /^\\\\\.\\pipe\\pi-sigma-search-[0-9a-f]{64}$/);
+  } else {
+    assert.equal(grant.socketPath, join(channelDir, "s"));
+    assert.equal(existsSync(grant.socketPath), true);
+  }
   assert.ok(grant.bearer.length >= 32, "bearer is a random per-attempt secret");
   assert.equal(grantPath.includes(grant.bearer), false);
   assert.equal(channelDir.includes(grant.bearer), false);
-  assert.equal(existsSync(grant.socketPath), true);
 
   const first = await requestLibrarianSearch(grantPath, {
     query: "  first query  ",
@@ -187,7 +193,7 @@ test("bridge exposes a private per-attempt channel and serves two normalized sea
   assert.equal(existsSync(channelDir), false);
   assert.equal(existsSync(grant.socketPath), false);
   assert.equal(existsSync(root), true);
-  assert.equal(statSync(root).mode & 0o777, 0o755);
+  if (process.platform !== "win32") assert.equal(statSync(root).mode & 0o777, 0o755);
 });
 
 test("bridge rejects extra fields and wrong bearer authorization", async (t) => {
@@ -231,6 +237,10 @@ test("bridge rejects extra fields and wrong bearer authorization", async (t) => 
   });
   assert.equal(raw.ok, false);
   assert.equal(raw.failures[0]?.code, "invalid-request");
+  writeFileSync(bridge.grantPath, JSON.stringify({ ...grant, socketPath: grant.socketPath + "-foreign" }));
+  const redirected = await requestLibrarianSearch(bridge.grantPath, { query: "must not be forwarded" });
+  assert.equal(redirected.ok, false);
+  assert.equal(redirected.failures[0]?.code, "incompatible");
   assert.equal(calls, 0);
 
   writeFileSync(

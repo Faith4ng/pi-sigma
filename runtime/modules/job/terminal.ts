@@ -1,20 +1,22 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { accessSync, constants, realpathSync, statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, delimiter, isAbsolute, join, parse } from "node:path";
+import { basename, isAbsolute, join, parse } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { detectContext, Herdr, herdrCliAsync, isHerdrNotFoundError, statusAsync, type TabInfo } from "../../sigma/herdr.ts";
+import { linuxProcessRequirement } from "../../sigma/process-identity.ts";
+import { executableOnPath, isExecutableFile, isShellProgram, isStringArgv, quotePosixArg } from "../../sigma/command.ts";
+import { detectContext, Herdr, herdrAvailability, herdrCliAsync, isHerdrNotFoundError, waitForShellReady, type TabInfo } from "../../sigma/herdr.ts";
 import {
   createBuildDir, hasSavedBuildOutcome, jobKind, ownedJob, readBuildJson, readBuildStatus, sessionName, tmuxSocket, writeBuildJson,
   type BuildJob, type BuildOwner, type BuildResult, type BuildView, type JobKind,
 } from "./store.ts";
+import { effectiveStopGraceMs, validStopGrace } from "./timing.ts";
 
 const exec = promisify(execFile);
 const RUNNER = fileURLToPath(new URL("./runner.ts", import.meta.url));
 const CLI_LIMIT_MS = 5_000;
-const DEFAULT_STOP_GRACE_MS = 1_000;
 
 export interface BuildInput {
   cwd: string;
@@ -27,27 +29,15 @@ export interface BuildInput {
   stopGraceMs?: number;
 }
 
-function executable(path: string): boolean {
-  try {
-    accessSync(path, constants.X_OK);
-    return statSync(path).isFile();
-  } catch {
-    return false;
-  }
-}
-
 export function findExecutable(name: string, configured = ""): string {
   if (configured) {
-    if (!isAbsolute(configured) || !executable(configured)) {
+    if (!isAbsolute(configured) || !isExecutableFile(configured)) {
       throw new Error(`Configured ${name} executable is not an executable absolute path: ${configured}`);
     }
     return realpathSync(configured);
   }
-  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
-    if (!isAbsolute(dir)) continue;
-    const candidate = join(dir, name);
-    if (executable(candidate)) return realpathSync(candidate);
-  }
+  const candidate = executableOnPath(name);
+  if (candidate) return realpathSync(candidate);
   throw new Error(`${name} was not found on PATH${name === "tmux" ? "; set builds.tmuxPath in pi-sigma.json or provide tmux in the Pi environment" : ""}`);
 }
 
@@ -59,25 +49,25 @@ function normalizeInput(input: BuildInput): BuildInput {
   if (!statSync(cwd).isDirectory() || [parse(cwd).root, realpathSync(homedir()), realpathSync(tmpdir())].includes(cwd)) {
     throw new Error(`The ${noun} cwd must be a project directory, not a filesystem, home or temporary root`);
   }
-  if (!Array.isArray(input.argv) || !input.argv.length || input.argv.length > 64
-    || input.argv.some((arg) => typeof arg !== "string" || arg.includes("\0") || arg.length > 8192) || !input.argv[0].trim()) {
+  if (!isStringArgv(input.argv) || input.argv.length > 64
+    || input.argv.some((arg) => arg.includes("\0") || arg.length > 8192) || !input.argv[0].trim()) {
     throw new Error("Supply a non-empty argv array, not a shell command string");
   }
   const program = basename(input.argv[0]);
   if (["sudo", "su", "doas", "pkexec", "ssh", "scp", "sftp"].includes(program)) {
     throw new Error(`Pi Sigma ${noun} does not run remote commands or handle privilege escalation`);
   }
-  if (["sh", "bash", "zsh", "dash", "fish", "ksh"].includes(program)
+  if (isShellProgram(program)
     && input.argv.slice(1).some((arg) => /^-[a-zA-Z]*c[a-zA-Z]*$|^--command(?:=|$)/.test(arg))) {
     throw new Error(`Use an approved ${noun} argv or an existing ${noun} script, not an inline shell command`);
   }
   if (!Number.isInteger(input.timeoutSeconds) || input.timeoutSeconds < 1 || input.timeoutSeconds > 86_400) {
     throw new Error("An explicit timeoutSeconds between 1 and 86400 is required");
   }
-  const stopGraceMs = input.stopGraceMs ?? (kind === "job" ? 30_000 : DEFAULT_STOP_GRACE_MS);
-  if (!Number.isInteger(stopGraceMs) || stopGraceMs < 0 || stopGraceMs > 300_000) {
+  if (input.stopGraceMs !== undefined && !validStopGrace(input.stopGraceMs)) {
     throw new Error("stopGraceMs must be an integer between 0 and 300000");
   }
+  const stopGraceMs = effectiveStopGraceMs(input);
   const label = (typeof input.label === "string" && input.label || `${basename(cwd)} · ${program}`)
     .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim().slice(0, 70);
   return { ...input, cwd, kind, stopGraceMs, label: label || noun };
@@ -125,7 +115,7 @@ function attachCommand(job: BuildJob, dir: string, start: boolean): string {
   // Only Sigma's runner is typed into a shell. The requested build argv stays
   // in the private manifest and is spawned without a shell by the runner.
   return ["env", "-u", "TMUX", "-u", "TMUX_PANE", job.tmux, ...tmuxArgs(dir, ...args)]
-    .map((arg) => `'${arg.replace(/'/g, `'"'"'`)}'`).join(" ");
+    .map(quotePosixArg).join(" ");
 }
 
 async function createView(herdr: Herdr, dir: string, job: BuildJob, opening = false): Promise<BuildView> {
@@ -141,7 +131,7 @@ async function createView(herdr: Herdr, dir: string, job: BuildJob, opening = fa
 
 async function waitForView(herdr: Herdr, view: BuildView, signal: AbortSignal): Promise<void> {
   // The harmless readiness probe may be repeated. The build is never retried.
-  if (!await herdr.runInPaneUntil(view.paneId, ":", { attempts: 2, timeoutMs: 1_500, signal })) {
+  if (!await waitForShellReady(herdr, view.paneId, { attempts: 2, timeoutMs: 1_500, signal })) {
     throw new Error("The new Herdr shell did not become ready");
   }
 }
@@ -153,9 +143,9 @@ function message(error: unknown): string {
 export async function launchBuild(
   root: string, owner: BuildOwner, input: BuildInput, tmuxPath = "", signal?: AbortSignal,
 ): Promise<{ dir: string; job: BuildJob }> {
-  if (process.platform !== "linux" || process.env.PI_SIGMA_CHILD === "1") {
-    throw new Error("Pi Sigma Build requires a local Linux parent session");
-  }
+  if (process.env.PI_SIGMA_CHILD === "1") throw new Error("A local parent session is required");
+  const missing = linuxProcessRequirement();
+  if (missing) throw new Error(`The tmux task runner ${missing}; nothing was started`);
   signal?.throwIfAborted();
   const spec = normalizeInput(input);
   const tmux = findExecutable("tmux", tmuxPath);
@@ -165,8 +155,8 @@ export async function launchBuild(
   }
   const identity = socketIdentity(context.socketPath);
   const herdr = new Herdr(context);
-  const status = await statusAsync(CLI_LIMIT_MS, signal);
-  if (!status.serverRunning || !status.compatible) throw new Error("A compatible Herdr server is required; nothing was started");
+  const gate = await herdrAvailability(context, signal, CLI_LIMIT_MS);
+  if (!gate.available) throw new Error(`${gate.reason}; nothing was started`);
   signal?.throwIfAborted();
 
   const now = Date.now();
@@ -301,6 +291,8 @@ export async function openBuildView(root: string, id: string, owner: BuildOwner,
   }
   checkHerdr(job);
   await tmuxCommand(job, dir, "has-session", "-t", `=${sessionName(job)}`);
+  const gate = await herdrAvailability(herdr.context, undefined, CLI_LIMIT_MS);
+  if (!gate.available) throw new Error(gate.reason);
   const next = await createView(herdr, dir, job, focus);
   try {
     await waitForView(herdr, next, AbortSignal.timeout(10_000));

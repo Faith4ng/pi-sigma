@@ -7,11 +7,13 @@ import {
   visibleWidth,
 } from "@earendil-works/pi-tui";
 import { basename } from "node:path";
-import { findTaskById, isActiveTask, orderWaitingTasksFirst, resolveLiveJump } from "./live-policy.ts";
+import { maxRevives } from "../../sigma/config.ts";
+import { findTaskById, orderWaitingTasksFirst, resolveLiveJump, statusIcon } from "./live-policy.ts";
+import { attemptDurationSeconds, followUpCounts, isTaskActive, isUnreconciled } from "./task-facts.ts";
 import { focusChildTab, openSessionTab } from "./pane-runner.ts";
 import { LiveTranscriptReader, liveTaskSessionPath, liveTranscriptKey, type LiveTranscriptSnapshot } from "./live-transcript.ts";
 import type { TaskManager } from "./task-manager.ts";
-import { MAX_REVIVES, type TaskRecord, type TaskStatus } from "./types.ts";
+import type { TaskRecord, TaskStatus } from "./types.ts";
 
 const REFRESH_MS = 500;
 const MAX_TRANSCRIPT_MESSAGES = 240;
@@ -52,7 +54,16 @@ export function formatElapsed(startedAt?: string, finishedAt?: string, now = Dat
   const end = finishedAt ? Date.parse(finishedAt) : now;
   if (!Number.isFinite(start) || !Number.isFinite(end)) return "unknown";
 
-  const totalSeconds = Math.max(0, Math.floor((end - start) / 1_000));
+  return formatDuration(Math.max(0, Math.floor((end - start) / 1_000)));
+}
+
+function taskElapsed(task: TaskRecord): string {
+  const seconds = attemptDurationSeconds(task);
+  if (seconds === undefined) return task.status === "queued" ? "queued" : "unknown";
+  return formatDuration(seconds);
+}
+
+function formatDuration(totalSeconds: number): string {
   const hours = Math.floor(totalSeconds / 3_600);
   const minutes = Math.floor((totalSeconds % 3_600) / 60);
   const seconds = totalSeconds % 60;
@@ -255,7 +266,7 @@ export class SigmaLiveViewer implements Component, Focusable {
       return;
     }
     if (matchesKey(data, "x")) {
-      if (task && isActive(task.status)) {
+      if (task && isTaskActive(task.status)) {
         if (this.stopArmed) {
           this.stopArmed = false;
           void this.manager.cancel(task.taskId, "cancelled from /live").then(() => this.refresh());
@@ -381,7 +392,7 @@ export class SigmaLiveViewer implements Component, Focusable {
       }
 
       lines.push(separator);
-      const active = task && isActive(task.status);
+      const active = task && isTaskActive(task.status);
       const stopHint = active ? (this.stopArmed ? "x again to STOP" : "x stop") : "";
       const position = this.lastContentLines.length > this.lastViewport
         ? `${Math.round(((start + this.lastViewport) / this.lastContentLines.length) * 100)}%`
@@ -500,13 +511,12 @@ export class SigmaLiveViewer implements Component, Focusable {
     const tier = task.modelPlan && task.modelPlan.tiers.length > 1
       ? ` · tier ${Math.min(task.modelPlan.index + 1, task.modelPlan.tiers.length)}/${task.modelPlan.tiers.length}`
       : "";
-    const followUps = task.followUps?.length ?? 0;
-    const unacked = task.followUps?.filter((followUp) => !followUp.ackedAt).length ?? 0;
-    const revive = task.reviveCount ? ` · REVIVED ${task.reviveCount}/${MAX_REVIVES}` : "";
+    const { followUps, unackedFollowUps: unacked } = followUpCounts(task);
+    const revive = task.reviveCount ? ` · REVIVED ${task.reviveCount}/${maxRevives()}` : "";
     // Pool membership only recommends resume; authorization and revive limits still apply.
     const reusable = this.manager.reusable(task.taskId) ? " · RESUME RECOMMENDED" : "";
     const messages = followUps ? ` · FOLLOW-UPS ${followUps}${unacked ? ` (${unacked} not observed in transcript)` : ""}` : "";
-    const suffix = `${task.status}${isUnreconciled(task) ? " · UNRECONCILED" : ""}${revive}${reusable}${messages} · ${task.role} · ${model.provider}/${model.model}${tier} · ${formatElapsed(task.startedAt, task.finishedAt)} · attempt ${task.attemptNumber} · ${task.taskId.slice(0, 8)}`;
+    const suffix = `${task.status}${isUnreconciled(task) ? " · UNRECONCILED" : ""}${revive}${reusable}${messages} · ${task.role} · ${model.provider}/${model.model}${tier} · ${taskElapsed(task)} · attempt ${task.attemptNumber} · ${task.taskId.slice(0, 8)}`;
     const text = `${icon} ${task.taskTitle}  ${suffix}`;
     return selected ? this.theme.fg("accent", `› ${text}`) : `  ${text}`;
   }
@@ -515,13 +525,12 @@ export class SigmaLiveViewer implements Component, Focusable {
     const session = this.transcriptPath;
     const path = session ? basename(session) : "session file pending";
     const phase = task.currentPhase ?? "unknown phase";
-    const followUps = task.followUps?.length ?? 0;
-    const unacked = task.followUps?.filter((followUp) => !followUp.ackedAt).length ?? 0;
+    const { followUps, unackedFollowUps: unacked } = followUpCounts(task);
     const activity = [
-      task.reviveCount ? `revived ${task.reviveCount}/${MAX_REVIVES}` : "",
+      task.reviveCount ? `revived ${task.reviveCount}/${maxRevives()}` : "",
       followUps ? `${followUps} follow-up(s)${unacked ? `, ${unacked} unacked` : ""}` : "",
     ].filter(Boolean).join(" · ");
-    return `${statusIcon(task.status)} ${task.status}${isUnreconciled(task) ? " · UNRECONCILED" : ""}${activity ? ` · ${activity}` : ""} · ${phase} · elapsed ${formatElapsed(task.startedAt, task.finishedAt)} · ${path}`;
+    return `${statusIcon(task.status)} ${task.status}${isUnreconciled(task) ? " · UNRECONCILED" : ""}${activity ? ` · ${activity}` : ""} · ${phase} · elapsed ${taskElapsed(task)} · ${path}`;
   }
 
   private taskModelMeta(task: TaskRecord): string {
@@ -752,26 +761,6 @@ function sortedTasks(tasks: readonly TaskRecord[]): TaskRecord[] {
   return orderWaitingTasksFirst(ordered);
 }
 
-function isActive(status: TaskStatus): boolean {
-  return isActiveTask(status);}
-
-function isUnreconciled(task: TaskRecord): boolean {
-  return !isActive(task.status) && task.reconciled !== true;
-}
-
-function statusIcon(status: TaskStatus): string {
-  switch (status) {
-    case "running": return "●";
-    case "starting": return "◌";
-    case "queued": return "…";
-    case "retrying": return "↻";
-    case "completed": return "✓";
-    case "failed": return "!";
-    case "cancelled": return "×";
-    case "orphaned": return "?";
-  }
-}
-
 async function formatLiveTask(task: TaskRecord, sessionDir: string): Promise<string> {
   const path = await taskSessionPath(task, sessionDir);
   const model = splitModelReference(task.model);
@@ -779,7 +768,7 @@ async function formatLiveTask(task: TaskRecord, sessionDir: string): Promise<str
     `${statusIcon(task.status)} ${task.role} · ${task.taskTitle}`,
     `Provider: ${model.provider}`,
     `Model: ${model.model}`,
-    `Elapsed: ${formatElapsed(task.startedAt, task.finishedAt)}`,
+    `Elapsed: ${taskElapsed(task)}`,
     `Reconciled: ${task.reconciled === true ? "yes" : "no"}`,
     task.scratchRoot ? `Scratch: ${task.scratchRoot}` : "Scratch: pending",
     task.securityWarnings?.length ? `Security warnings: ${task.securityWarnings.join(" | ")}` : "",

@@ -20,6 +20,7 @@
  * a setting (`language`, default `zh`) edited on its own tab — the same
  * self-hosting trick `open-tui` uses.
  */
+import { NUMERIC_SETTINGS } from "./setting-limits.ts";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import {
   Input,
@@ -118,8 +119,12 @@ export interface SigmaSettingField {
   control: ControlSpec;
 }
 
-function ms(min: number, max: number, presets: readonly number[]): ControlSpec {
-  return { type: "number", min, max, step: 1, presets, unit: "ms" };
+function numeric(
+  { min, max }: { min: number; max: number },
+  unit: Extract<ControlSpec, { type: "number" }>["unit"],
+  presets?: readonly number[],
+): ControlSpec {
+  return { type: "number", min, max, step: 1, unit, presets };
 }
 
 /**
@@ -161,7 +166,7 @@ export const SIGMA_SETTING_FIELDS: readonly SigmaSettingField[] = [
       zh: "同时处于活动状态的子任务上限；超出部分在队列中等待。",
       en: "Ceiling on simultaneously active child tasks; extras wait in the queue.",
     },
-    control: { type: "number", min: 1, max: 32, step: 1, unit: "count" },
+    control: numeric(NUMERIC_SETTINGS.maxActiveChildren, "count"),
   },
   {
     key: "limits.maxAttempts",
@@ -171,7 +176,7 @@ export const SIGMA_SETTING_FIELDS: readonly SigmaSettingField[] = [
       zh: "任务被记为失败之前的自动尝试次数。",
       en: "Automatic attempts before a task is recorded as failed.",
     },
-    control: { type: "number", min: 1, max: 10, step: 1, unit: "count" },
+    control: numeric(NUMERIC_SETTINGS.maxAttempts, "count"),
   },
   {
     key: "limits.maxRevives",
@@ -181,7 +186,7 @@ export const SIGMA_SETTING_FIELDS: readonly SigmaSettingField[] = [
       zh: "已结束的任务可在其保留的子会话中续跑的次数。",
       en: "How often a settled task may be resumed in its preserved child session.",
     },
-    control: { type: "number", min: 0, max: 10, step: 1, unit: "count" },
+    control: numeric(NUMERIC_SETTINGS.maxRevives, "count"),
   },
   {
     key: "limits.modelFallbacks",
@@ -201,7 +206,7 @@ export const SIGMA_SETTING_FIELDS: readonly SigmaSettingField[] = [
       zh: "每个角色的续跑推荐数量上限；0 隐藏推荐，不禁止显式 resume。续跑仍需满足权限、保留会话及 revive 预算。",
       en: "Resume recommendation cap per role; 0 hides recommendations, not explicit resume. Permissions, a preserved session and revive budget still apply.",
     },
-    control: { type: "number", min: 0, max: 32, step: 1, unit: "count" },
+    control: numeric(NUMERIC_SETTINGS.reuseSessionsPerRole, "count"),
   },
   {
     key: "limits.reuseWindowMinutes",
@@ -211,7 +216,7 @@ export const SIGMA_SETTING_FIELDS: readonly SigmaSettingField[] = [
       zh: "推荐新近会话的时间窗，不限制旧会话显式 resume；续跑仍需满足权限、保留会话及 revive 预算。",
       en: "Recency window for recommendations, not an age limit on explicit resume of older sessions; permissions, a preserved session and revive budget still apply.",
     },
-    control: { type: "number", min: 0, max: 10_080, step: 1, unit: "minutes" },
+    control: numeric(NUMERIC_SETTINGS.reuseWindowMinutes, "minutes"),
   },
   {
     key: "limits.defaultTimeoutSeconds",
@@ -221,7 +226,7 @@ export const SIGMA_SETTING_FIELDS: readonly SigmaSettingField[] = [
       zh: "派发时未指定 timeoutSeconds 所采用的墙钟预算。",
       en: "Wall-clock budget applied when a dispatch omits timeoutSeconds.",
     },
-    control: { type: "number", min: 1, max: 86_400, step: 1, unit: "seconds" },
+    control: numeric(NUMERIC_SETTINGS.defaultTimeoutSeconds, "seconds"),
   },
   {
     key: "supervision.stalledMs",
@@ -231,7 +236,7 @@ export const SIGMA_SETTING_FIELDS: readonly SigmaSettingField[] = [
       zh: "explorer 与 librarian 无活动多久后上报卡住。",
       en: "No-activity budget for explorer and librarian before a stall is reported.",
     },
-    control: ms(1_000, 86_400_000, [60_000, 120_000, 180_000, 300_000]),
+    control: numeric(NUMERIC_SETTINGS.stalledMs, "ms", [60_000, 120_000, 180_000, 300_000]),
   },
   {
     key: "supervision.stalledMsFixer",
@@ -241,7 +246,7 @@ export const SIGMA_SETTING_FIELDS: readonly SigmaSettingField[] = [
       zh: "fixer 专属的无活动预算，与全局静默阈值相互独立。",
       en: "Fixer's own no-activity budget, kept independent of the global value.",
     },
-    control: ms(1_000, 86_400_000, [180_000, 300_000, 600_000]),
+    control: numeric(NUMERIC_SETTINGS.stalledMsFixer, "ms", [180_000, 300_000, 600_000]),
   },
   {
     key: "supervision.doneGraceMs",
@@ -251,7 +256,7 @@ export const SIGMA_SETTING_FIELDS: readonly SigmaSettingField[] = [
       zh: "子任务发出 done 之后、正式结束之前仍被观察的时长。",
       en: "How long a child may emit done and still be observed before settling.",
     },
-    control: ms(0, 600_000, [0, 15_000, 30_000, 60_000]),
+    control: numeric(NUMERIC_SETTINGS.doneGraceMs, "ms", [0, 15_000, 30_000, 60_000]),
   },
   {
     key: "authorization.enabled",
@@ -271,7 +276,7 @@ export const SIGMA_SETTING_FIELDS: readonly SigmaSettingField[] = [
       zh: "弹窗出现后等待多久。仅在上方开关开启时生效；1000-86400000 ms，0 不是关闭（关闭靠开关）。",
       en: "How long to wait once the dialog appears. Only used when the switch above is on; 1000-86400000 ms, 0 is not \u201coff\u201d (the switch is).",
     },
-    control: ms(1_000, 86_400_000, [10_000, 30_000, 60_000, 300_000]),
+    control: numeric(NUMERIC_SETTINGS.timeoutMs, "ms", [10_000, 30_000, 60_000, 300_000]),
   },
   {
     key: "authorization.timeoutAction",
@@ -291,7 +296,7 @@ export const SIGMA_SETTING_FIELDS: readonly SigmaSettingField[] = [
       zh: "已完成的子代理与 job 标签页保留时长；0 表示结果保存后立即尝试关闭。",
       en: "How long finished subagent and job tabs are retained; 0 attempts cleanup as soon as the result is saved.",
     },
-    control: ms(0, 86_400_000, [0, 60_000, 300_000, 600_000]),
+    control: numeric(NUMERIC_SETTINGS.finishedPaneTtlMs, "ms", [0, 60_000, 300_000, 600_000]),
   },
   {
     key: "notifications.stalledPush",
@@ -311,7 +316,7 @@ export const SIGMA_SETTING_FIELDS: readonly SigmaSettingField[] = [
       zh: "每段卡住状态最多推送几次。",
       en: "Pushes per stalled episode.",
     },
-    control: { type: "number", min: 0, max: 100, step: 1, unit: "count" },
+    control: numeric(NUMERIC_SETTINGS.stalledPushLimit, "count"),
   },
   {
     key: "notifications.interruptPush",
@@ -331,7 +336,7 @@ export const SIGMA_SETTING_FIELDS: readonly SigmaSettingField[] = [
       zh: "「等待真人处理」通知的重复间隔。",
       en: "Repeat interval for the \u201cwaiting for a human\u201d notice.",
     },
-    control: ms(0, 86_400_000, [60_000, 300_000, 600_000]),
+    control: numeric(NUMERIC_SETTINGS.blockedRepeatMs, "ms", [60_000, 300_000, 600_000]),
   },
   {
     key: "notifications.blockedNotifyLimit",
@@ -341,7 +346,7 @@ export const SIGMA_SETTING_FIELDS: readonly SigmaSettingField[] = [
       zh: "每段等待最多通知几次；0 表示静默，看板仍保留该状态。",
       en: "Notices per waiting episode; 0 silences them while the board keeps the state.",
     },
-    control: { type: "number", min: 0, max: 100, step: 1, unit: "count" },
+    control: numeric(NUMERIC_SETTINGS.blockedNotifyLimit, "count"),
   },
   {
     key: "librarian.searchBackends",
@@ -381,7 +386,7 @@ export const SIGMA_SETTING_FIELDS: readonly SigmaSettingField[] = [
       zh: "报告卡折叠状态下显示的行数，限制在 1-20。",
       en: "Collapsed report-card preview lines, clamped to 1-20.",
     },
-    control: { type: "number", min: 1, max: 20, step: 1, unit: "count" },
+    control: numeric(NUMERIC_SETTINGS.cardLines, "count"),
   },
   {
     key: "language",
@@ -628,7 +633,7 @@ export function applyEditedValue(
   if (control.type === "number") {
     const parsed = Number(raw.trim());
     if (!Number.isFinite(parsed)) return undefined;
-    value = Math.min(control.max, Math.max(control.min, Math.floor(parsed)));
+    value = parsed; // clampSettings below owns the bounds and integer conversion.
   }
   if (control.type === "enum") {
     // Coerce to the type the default declares, so a numeric enum (model

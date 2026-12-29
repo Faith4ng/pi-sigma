@@ -7,7 +7,8 @@
  * filter and derived request-id matching.
  */
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { failingHerdrCli, stubHerdrCli } from "../herdr-fixture.ts";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
 import { tempDir, test } from "../temp-dir.ts";
@@ -19,6 +20,7 @@ import {
   HerdrError,
   HerdrSocket,
   canonicalEventName,
+  connectableHerdrSocketPath,
   closeTabViaCli,
   decodeBlockedLabel,
   detectContext,
@@ -33,53 +35,20 @@ import {
   toPaneLabel,
 } from "../../runtime/sigma/herdr.ts";
 
-/** Point HERDR_BIN_PATH at a stub so exit/empty semantics are testable. */
-function withStub(name: string, body: string): string {
-  const dir = tempDir("sigma-herdr-test-");
-  const path = join(dir, `${name}.sh`);
-  writeFileSync(path, `#!/bin/sh\n${body}\n`, "utf8");
-  chmodSync(path, 0o755);
-  return path;
-}
-
-test("empty stdout with exit 0 is a success, not a parse error", () => {
-  const previous = process.env.HERDR_BIN_PATH;
-  process.env.HERDR_BIN_PATH = withStub("empty-ok", "exit 0");
-  try {
-    assert.equal(herdrCli(["pane", "run", "wA:p1", "true"]), null);
-  } finally {
-    process.env.HERDR_BIN_PATH = previous;
-  }
+test("empty stdout with exit 0 is a success, not a parse error", (t) => {
+  stubHerdrCli(t, "process.exitCode = 0;");
+  assert.equal(herdrCli(["pane", "run", "wA:p1", "true"]), null);
 });
 
-test("empty stdout with a non-zero exit still fails loudly", () => {
-  const previous = process.env.HERDR_BIN_PATH;
-  process.env.HERDR_BIN_PATH = withStub("empty-bad", "exit 3");
-  try {
-    assert.throws(() => herdrCli(["pane", "run", "wA:p1", "true"]), (error: any) => {
-      assert.ok(error instanceof HerdrError);
-      assert.equal(error.code, "cli_failed");
-      return true;
-    });
-  } finally {
-    process.env.HERDR_BIN_PATH = previous;
-  }
+test("empty stdout with a non-zero exit still fails loudly", (t) => {
+  stubHerdrCli(t, "process.exitCode = 3;");
+  assert.throws(() => herdrCli(["pane", "run", "wA:p1", "true"]), (error: unknown) =>
+    error instanceof HerdrError && error.code === "cli_failed");
 });
 
-test("server error JSON on stderr surfaces herdr's own code", async () => {
-  const previous = process.env.HERDR_BIN_PATH;
-  process.env.HERDR_BIN_PATH = withStub(
-    "err-json",
-    `printf '{"id":"x","error":{"code":"pane_not_found","message":"pane wA:p9 not found"}}' 1>&2\nexit 1`,
-  );
-  try {
-    await assert.rejects(herdrCliAsync(["agent", "get", "wA:p9"]), (error: any) => {
-      assert.equal(error.code, "pane_not_found");
-      return true;
-    });
-  } finally {
-    process.env.HERDR_BIN_PATH = previous;
-  }
+test("server error JSON on stderr surfaces herdr's own code", async (t) => {
+  failingHerdrCli(t, "pane_not_found", "pane wA:p9 not found");
+  await assert.rejects(herdrCliAsync(["agent", "get", "wA:p9"]), { code: "pane_not_found" });
 });
 
 const STATUS_TEXT = `client:
@@ -142,7 +111,7 @@ test("reportPaneMetadata sends tokens as standalone metadata without state_label
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(socketPath, resolve);
+    server.listen(connectableHerdrSocketPath(socketPath), resolve);
   });
   try {
     assert.equal(await reportPaneMetadata({
@@ -224,39 +193,22 @@ test("parseStatus reads `herdr status --json`", () => {
   assert.equal(parseStatus('{"error":{"code":"unknown_flag"}}').serverRunning, false);
 });
 
-test("status() prefers `--json` and falls back to text on herdr 0.8.x", () => {
-  const previous = process.env.HERDR_BIN_PATH;
-  // herdr 0.9.0: the structured report is the primary read.
-  process.env.HERDR_BIN_PATH = withStub(
-    "status-json",
-    `printf '%s' '${STATUS_JSON_090}'\n`,
-  );
-  try {
-    const info = status();
-    assert.equal(info.serverProtocol, 22);
-    assert.equal(info.serverRunning, true);
-  } finally {
-    process.env.HERDR_BIN_PATH = previous;
-  }
+test("status() prefers `--json` and falls back to text on herdr 0.8.x", (t) => {
+  stubHerdrCli(t, `process.stdout.write(${JSON.stringify(STATUS_JSON_090)});`);
+  const current = status();
+  assert.equal(current.serverProtocol, 22);
+  assert.equal(current.serverRunning, true);
 
-  // herdr 0.8.x: `--json` is an unknown flag, so the error envelope must not be
-  // mistaken for a report and the plain-text form has to be re-read.
-  process.env.HERDR_BIN_PATH = withStub(
-    "status-old",
-    [
-      `if [ "$2" = "--json" ]; then printf '{"id":"cli:status","error":{"code":"unknown_flag","message":"unexpected --json"}}' 1>&2; exit 2; fi`,
-      `printf 'client:\\n  version: 0.8.2\\n  protocol: 20\\n\\nserver:\\n  status: running\\n  version: 0.8.2\\n  protocol: 20\\n  compatible: yes\\n  socket: /tmp/h.sock\\n\\n'`,
-    ].join("\n"),
-  );
-  try {
-    const info = status();
-    assert.equal(info.serverProtocol, 20);
-    assert.equal(info.serverRunning, true);
-    assert.equal(info.compatible, true);
-    assert.equal(info.socket, "/tmp/h.sock");
-  } finally {
-    process.env.HERDR_BIN_PATH = previous;
-  }
+  stubHerdrCli(t, `
+    if (process.argv[3] === "--json") {
+      process.stderr.write('{"id":"cli:status","error":{"code":"unknown_flag","message":"unexpected --json"}}');
+      process.exitCode = 2;
+    } else process.stdout.write(${JSON.stringify(STATUS_TEXT.replace("/home/oyxl/.config/herdr/herdr.sock", "/tmp/h.sock"))});`);
+  const legacy = status();
+  assert.equal(legacy.serverProtocol, 20);
+  assert.equal(legacy.serverRunning, true);
+  assert.equal(legacy.compatible, true);
+  assert.equal(legacy.socket, "/tmp/h.sock");
 });
 
 test("agent names satisfy herdr's [a-z][a-z0-9_-]{0,31} rule", () => {
@@ -449,8 +401,8 @@ function isolateClaimStore(t: { after: (fn: () => void) => void }): string {
   return root;
 }
 
-/** A claim held by a foreign but still-live pid (1 = init: always alive, never us). */
-function foreignTabClaim(tabId: string, pid = 1): void {
+/** Use the live parent process on every platform. */
+function foreignTabClaim(tabId: string, pid = process.ppid): void {
   const dir = tabClaimsDir();
   mkdirSync(dir, { recursive: true });
   const now = Date.now();
@@ -466,18 +418,12 @@ function foreignTabClaim(tabId: string, pid = 1): void {
   );
 }
 
-/** Stub bin that records whether the close command was ever reached. */
-function closingStub(marker: string): void {
-  process.env.HERDR_BIN_PATH = withStub("close-fence", `touch '${marker}'\nexit 0`);
-}
-
 test("closeTab refuses a tab a live foreign parent owns, without reaching the CLI", (t) => {
-  const previous = process.env.HERDR_BIN_PATH;
   isolateClaimStore(t);
   const dir = tempDir("sigma-herdr-test-");
   const marker = join(dir, "close-foreign-marker");
   rmSync(marker, { force: true });
-  closingStub(marker);
+  stubHerdrCli(t, `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "");`);
   const herdr = new Herdr({ available: true });
   const tabId = "wA:tForeignFence";
   foreignTabClaim(tabId);
@@ -492,17 +438,15 @@ test("closeTab refuses a tab a live foreign parent owns, without reaching the CL
     assert.equal(existsSync(marker), false, "the herdr CLI must never be reached for a foreign tab");
   } finally {
     releaseTabClaim(tabId);
-    process.env.HERDR_BIN_PATH = previous;
   }
 });
 
 test("closeTab still closes an unclaimed tab (leftovers and sweeps keep working)", async (t) => {
-  const previous = process.env.HERDR_BIN_PATH;
   isolateClaimStore(t);
   const dir = tempDir("sigma-herdr-test-");
   const marker = join(dir, "close-unclaimed-marker");
   rmSync(marker, { force: true });
-  closingStub(marker);
+  stubHerdrCli(t, `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "");`);
   const herdr = new Herdr({ available: true });
   const tabId = "wA:tUnclaimedFence";
   releaseTabClaim(tabId);
@@ -512,17 +456,15 @@ test("closeTab still closes an unclaimed tab (leftovers and sweeps keep working)
     assert.equal(existsSync(marker), true, "an unclaimed tab must still be closable");
   } finally {
     releaseTabClaim(tabId);
-    process.env.HERDR_BIN_PATH = previous;
   }
 });
 
 test("closeTab still closes a tab this process owns (mine wins over the fence)", (t) => {
-  const previous = process.env.HERDR_BIN_PATH;
   isolateClaimStore(t);
   const dir = tempDir("sigma-herdr-test-");
   const marker = join(dir, "close-mine-marker");
   rmSync(marker, { force: true });
-  closingStub(marker);
+  stubHerdrCli(t, `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "");`);
   const herdr = new Herdr({ available: true });
   const tabId = "wA:tOwnFence";
   foreignTabClaim(tabId, process.pid); // own pid => verdict "mine"
@@ -532,17 +474,15 @@ test("closeTab still closes a tab this process owns (mine wins over the fence)",
     assert.equal(existsSync(marker), true, "a parent must still reclaim its own child tab");
   } finally {
     releaseTabClaim(tabId);
-    process.env.HERDR_BIN_PATH = previous;
   }
 });
 
 test("closeTabViaCli obeys the same fence as closeTab (no raw-CLI bypass)", (t) => {
-  const previous = process.env.HERDR_BIN_PATH;
   isolateClaimStore(t);
   const dir = tempDir("sigma-herdr-test-");
   const marker = join(dir, "cli-close-marker");
   rmSync(marker, { force: true });
-  closingStub(marker);
+  stubHerdrCli(t, `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "");`);
   const tabId = "wA:tCliFence";
   foreignTabClaim(tabId);
   try {
@@ -557,19 +497,10 @@ test("closeTabViaCli obeys the same fence as closeTab (no raw-CLI bypass)", (t) 
     assert.equal(existsSync(marker), true, "a tab this process owns must still be reclaimable");
   } finally {
     releaseTabClaim(tabId);
-    process.env.HERDR_BIN_PATH = previous;
   }
 });
 
 // ── idempotent close (the wJ:t25 false-alarm fix) ─────────────────────────────
-
-/** Stub bin that answers every call with a herdr error envelope. */
-function failingCloseStub(name: string, code: string, message: string): void {
-  process.env.HERDR_BIN_PATH = withStub(
-    name,
-    `printf '{"id":"x","error":{"code":"${code}","message":"${message}"}}' 1>&2\nexit 1`,
-  );
-}
 
 test("isHerdrNotFoundError recognises the not-found vocabulary", () => {
   assert.equal(isHerdrNotFoundError(new HerdrError("tab wJ:t25 not found [tab_not_found]", "tab_not_found")), true);
@@ -585,66 +516,49 @@ test("isHerdrNotFoundError recognises the not-found vocabulary", () => {
 });
 
 test("closeTab treats an already-vanished tab as successfully closed and frees the owned slot", (t) => {
-  const previous = process.env.HERDR_BIN_PATH;
   isolateClaimStore(t);
   // The exact wire response from the incident: user closed the tab, herdr says tab_not_found.
-  failingCloseStub("close-gone-sync", "tab_not_found", "tab wA:tGoneSync not found");
+  failingHerdrCli(t, "tab_not_found", "tab wA:tGoneSync not found");
   const herdr = new Herdr({ available: true });
   const tabId = "wA:tGoneSync";
   herdr.owned.claimTab(tabId);
-  try {
-    assert.doesNotThrow(() => herdr.closeTab(tabId), "not-found is the desired end state, not a failure");
-    assert.equal(herdr.owned.ownsTab(tabId), false, "the owned slot must still be released");
-    assert.equal(herdr.owned.ownsPane("wA:pGoneSync"), false);
-  } finally {
-    process.env.HERDR_BIN_PATH = previous;
-  }
+  assert.doesNotThrow(() => herdr.closeTab(tabId), "not-found is the desired end state, not a failure");
+  assert.equal(herdr.owned.ownsTab(tabId), false, "the owned slot must still be released");
+  assert.equal(herdr.owned.ownsPane("wA:pGoneSync"), false);
 });
 
 test("closeTabAsync treats an already-vanished tab as successfully closed", async (t) => {
-  const previous = process.env.HERDR_BIN_PATH;
   isolateClaimStore(t);
-  failingCloseStub("close-gone-async", "tab_not_found", "tab wA:tGoneAsync not found");
+  failingHerdrCli(t, "tab_not_found", "tab wA:tGoneAsync not found");
   const herdr = new Herdr({ available: true });
   const tabId = "wA:tGoneAsync";
   herdr.owned.claimTab(tabId);
-  try {
-    await assert.doesNotReject(() => herdr.closeTabAsync(tabId));
-    assert.equal(herdr.owned.ownsTab(tabId), false, "the owned slot must still be released");
-  } finally {
-    process.env.HERDR_BIN_PATH = previous;
-  }
+  await assert.doesNotReject(() => herdr.closeTabAsync(tabId));
+  assert.equal(herdr.owned.ownsTab(tabId), false, "the owned slot must still be released");
 });
 
 test("closeTabViaCli is idempotent on a vanished tab too", (t) => {
-  const previous = process.env.HERDR_BIN_PATH;
   isolateClaimStore(t);
-  failingCloseStub("close-gone-cli", "tab_not_found", "tab wA:tGoneCli not found");
-  try {
-    assert.doesNotThrow(() => closeTabViaCli("wA:tGoneCli"));
-  } finally {
-    process.env.HERDR_BIN_PATH = previous;
-  }
+  failingHerdrCli(t, "tab_not_found", "tab wA:tGoneCli not found");
+  assert.doesNotThrow(() => closeTabViaCli("wA:tGoneCli"));
 });
 
 test("closeTab still propagates every non-not-found herdr error", (t) => {
-  const previous = process.env.HERDR_BIN_PATH;
   isolateClaimStore(t);
   const tabId = "wA:tRealFail";
   const herdr = new Herdr({ available: true });
   herdr.owned.claimTab(tabId);
-  failingCloseStub("close-real-fail", "owned_by_other_parent", "tab is owned elsewhere");
+  failingHerdrCli(t, "owned_by_other_parent", "tab is owned elsewhere");
   assert.throws(
     () => herdr.closeTab(tabId),
     (error: unknown) => error instanceof HerdrError && error.code === "owned_by_other_parent",
   );
   assert.equal(herdr.owned.ownsTab(tabId), true, "a real failure must not free the slot silently");
-  failingCloseStub("close-cli-fail", "cli_failed", "herdr exploded");
+  failingHerdrCli(t, "cli_failed", "herdr exploded");
   assert.throws(
     () => herdr.closeTab(tabId),
     (error: unknown) => error instanceof HerdrError && error.code === "cli_failed",
   );
-  process.env.HERDR_BIN_PATH = previous;
 });
 
 // ── global vs workspace-scoped tab listing ────────────────────────────────
@@ -653,29 +567,18 @@ test("closeTab still propagates every non-not-found herdr error", (t) => {
 // tabs, bare `tab list` returns every workspace's. The claim-prune decides
 // "vanished" from the global view only, so the argv difference between the
 // two methods is load-bearing and must not be "unified" by a future edit.
-test("listAllTabs is the global view; listTabs stays workspace-scoped (argv pin)", () => {
-  const previous = process.env.HERDR_BIN_PATH;
+test("listAllTabs is the global view; listTabs stays workspace-scoped (argv pin)", (t) => {
   const dir = tempDir("sigma-herdr-test-");
   const argsFile = join(dir, "argv.log");
-  const path = join(dir, "argv.sh");
-  writeFileSync(
-    path,
-    `#!/bin/sh\nprintf '%s ' "$@" > '${argsFile}'\necho '{"result":{"tabs":[]}}'\n`,
-    "utf8",
-  );
-  chmodSync(path, 0o755);
-  process.env.HERDR_BIN_PATH = path;
+  stubHerdrCli(t, `require("node:fs").writeFileSync(${JSON.stringify(argsFile)}, process.argv.slice(2).join(" "));
+    console.log('{"result":{"tabs":[]}}');`);
   const herdr = new Herdr({ available: true, workspaceId: "wA" });
-  try {
-    assert.deepEqual(herdr.listAllTabs(), []);
-    assert.equal(readFileSync(argsFile, "utf8").trim(), "tab list", "the global listing must never carry --workspace");
-    assert.deepEqual(herdr.listTabs(), []);
-    assert.equal(
-      readFileSync(argsFile, "utf8").trim(),
-      "tab list --workspace wA",
-      "the scoped listing must keep its workspace flag",
-    );
-  } finally {
-    process.env.HERDR_BIN_PATH = previous;
-  }
+  assert.deepEqual(herdr.listAllTabs(), []);
+  assert.equal(readFileSync(argsFile, "utf8").trim(), "tab list", "the global listing must never carry --workspace");
+  assert.deepEqual(herdr.listTabs(), []);
+  assert.equal(
+    readFileSync(argsFile, "utf8").trim(),
+    "tab list --workspace wA",
+    "the scoped listing must keep its workspace flag",
+  );
 });

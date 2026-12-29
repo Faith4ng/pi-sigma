@@ -61,7 +61,9 @@ test("both Sigma parent entries guard model commands once, even before a UI sess
     }
     assert.deepEqual(await parent.blocks("run", { command: ["kill", "0"] }), []);
     assert.deepEqual(await parent.blocks("subagent", { role: "explorer" }), []);
-    assert.deepEqual(await parent.blocks("subagent", { role: "reviewer" }), ["Missing bound reviewer dispatch"]);
+    const reasons = await parent.blocks("subagent", { role: "reviewer" });
+    assert.equal(reasons.length, 1);
+    assert.match(reasons[0], process.platform === "linux" ? /requires Pi 1\.11\.0/ : /requires Linux.*\/proc/);
   }
 });
 
@@ -81,7 +83,7 @@ test("the parent stays inactive in children; only the Fixer entry pairs the guar
       continue;
     }
     assert.deepEqual(child.tools, ["run"]);
-    assert.match(await child.status(), /Fixer run.*npm script checks required/);
+    assert.match(await child.status(), process.platform === "win32" ? /Fixer run.*npm requires Linux/ : /Fixer run.*npm script checks required/);
     assert.deepEqual(await child.blocks("run", { command: ["npm", "test"] }), []);
     const blocked = await child.blocks("run", { command: ["kill", "0"] });
     assert.equal(blocked.length, 1);

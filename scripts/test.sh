@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The one verification entry point. Requires node + bash, not a package manager.
+# Full Linux verification. For targeted checks on either OS see scripts/check.ts.
 #
 # Why this exists: pi ships as a managed install, not an npm package, and this
 # repository is registered with pi as a *local path* package. npm is therefore

@@ -1,3 +1,4 @@
+import { SEARCH_LIMITS, type LibrarianSearchRequest } from "../librarian-search-request.ts";
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
@@ -13,9 +14,6 @@ import type { Dispatcher } from "undici";
 const MAX_RETURN_CHARS = 300_000;
 const MAX_REDIRECTS = 5;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-const WEB_SEARCH_DEFAULT_LIMIT = 5;
-const WEB_SEARCH_MIN_LIMIT = 1;
-const WEB_SEARCH_MAX_LIMIT = 10;
 
 export interface WebSearchBridgeFailure {
   backend?: string;
@@ -23,11 +21,7 @@ export interface WebSearchBridgeFailure {
   message: string;
 }
 
-export interface WebSearchBridgeRequest {
-  query: string;
-  limit?: number;
-  objective?: string;
-}
+export type WebSearchBridgeRequest = LibrarianSearchRequest;
 
 export type WebSearchBridgeResult =
   | { ok: true; backend: string; text: string; failures: readonly WebSearchBridgeFailure[] }
@@ -97,9 +91,9 @@ const resolveHostAddresses: WebHostResolver = async (hostname) => {
 };
 
 const searchParameters = Type.Object({
-  query: Type.String({ description: "Search query" }),
-  limit: Type.Optional(Type.Number({ description: "Maximum results, default 5" })),
-  objective: Type.Optional(Type.String({ description: "Optional research objective" })),
+  query: Type.String({ description: "Search query", minLength: 1, maxLength: SEARCH_LIMITS.queryChars }),
+  limit: Type.Optional(Type.Number({ description: `Maximum results, default ${SEARCH_LIMITS.default}` })),
+  objective: Type.Optional(Type.String({ description: "Optional research objective", maxLength: SEARCH_LIMITS.objectiveChars })),
 });
 
 const fetchParameters = Type.Object({
@@ -179,8 +173,8 @@ export function createWebSearchTool(options: WebSearchToolOptions = {}) {
 }
 
 function normalizeSearchLimit(value: unknown): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) return WEB_SEARCH_DEFAULT_LIMIT;
-  return Math.max(WEB_SEARCH_MIN_LIMIT, Math.min(WEB_SEARCH_MAX_LIMIT, Math.floor(value)));
+  if (typeof value !== "number" || !Number.isFinite(value)) return SEARCH_LIMITS.default;
+  return Math.max(SEARCH_LIMITS.min, Math.min(SEARCH_LIMITS.max, Math.floor(value)));
 }
 
 function abortReason(signal: AbortSignal, fallback?: unknown): unknown {

@@ -1,3 +1,5 @@
+import { extractMessageText, parseTranscriptRecord } from "../../sigma/transcript.ts";
+import { isRecord } from "../../sigma/values.ts";
 import { createHash, type Hash } from "node:crypto";
 import type { Dirent, Stats } from "node:fs";
 import { open, readdir, stat, type FileHandle } from "node:fs/promises";
@@ -132,15 +134,20 @@ function buildSessionForest(sessions: readonly IndexedSession[], tasks: readonly
     };
   });
 
+  return linkSessionRows(rows);
+}
+
+/** Relink in activity order after a scan or partial group deletion. Rows belong to the picker. */
+export function linkSessionRows(rows: SessionRow[]): SessionForest {
   const byPath = new Map(rows.map((row) => [row.resolvedPath, row]));
   const roots: SessionRow[] = [];
+  for (const row of rows) row.children = [];
   for (const row of rows) {
     const parent = row.parentPath ? byPath.get(row.parentPath) : undefined;
-    if (parent && parent !== row) parent.children.push(row);
-    else {
-      row.orphanedParent = Boolean(row.parentPath);
-      roots.push(row);
-    }
+    const linked = parent && parent !== row;
+    row.orphanedParent = Boolean(row.parentPath && !linked);
+    if (linked) parent.children.push(row);
+    else roots.push(row);
   }
 
   // Snapshots are already sorted by activity, including each sibling subset.
@@ -490,7 +497,7 @@ async function readFull(file: FileHandle, size: number): Promise<ParsedSession |
 
 function parseSessionHeader(lines: string[]) {
   const headerLine = lines.find((line) => line.trim());
-  const header = headerLine && parseRecord(headerLine.replace(/^\uFEFF/, ""));
+  const header = headerLine && parseTranscriptRecord(headerLine.replace(/^\uFEFF/, ""));
   if (!header || header.type !== "session" || typeof header.id !== "string") return undefined;
   const created = typeof header.timestamp === "string" ? new Date(header.timestamp) : undefined;
   return {
@@ -512,36 +519,17 @@ function applySessionLines(state: SessionParseState, lines: string[]): void {
         if (!Number.isNaN(activityTime)) state.lastActivityTime = Math.max(state.lastActivityTime ?? 0, activityTime);
       }
       if (!state.firstMessage && conversationalRole === "user") {
-        const entry = parseRecord(line);
+        const entry = parseTranscriptRecord(line);
         const message = entry && isRecord(entry.message) ? entry.message : undefined;
         if (message?.role === "user") state.firstMessage = extractMessageText(message);
       }
       continue;
     }
     if (/^\s*\{\s*"type"\s*:\s*"session_info"/.test(line)) {
-      const entry = parseRecord(line);
+      const entry = parseTranscriptRecord(line);
       state.name = typeof entry?.name === "string" ? entry.name.trim() || undefined : undefined;
     }
   }
-}
-
-function parseRecord(line: string): Record<string, unknown> | undefined {
-  try {
-    const value = JSON.parse(line);
-    return isRecord(value) ? value : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function extractMessageText(message: Record<string, unknown>): string {
-  if (typeof message.content === "string") return message.content;
-  if (!Array.isArray(message.content)) return "";
-  return message.content
-    .filter((part): part is Record<string, unknown> => isRecord(part) && part.type === "text")
-    .map((part) => typeof part.text === "string" ? part.text : "")
-    .filter(Boolean)
-    .join(" ");
 }
 
 async function mapConcurrent<T, R>(items: readonly T[], limit: number, work: (item: T) => Promise<R>): Promise<R[]> {
@@ -557,8 +545,4 @@ async function mapConcurrent<T, R>(items: readonly T[], limit: number, work: (it
   });
   await Promise.all(workers);
   return results;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }

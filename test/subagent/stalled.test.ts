@@ -220,7 +220,7 @@ function cleanup(harness: Harness): void {
  * Drive the real `setInterval` supervision path without a caller poking `refreshStalled`.
  * The budget is COUNTED in 20ms polls, not compared against a `Date.now()` deadline:
  * a wall-clock deadline can elapse in milliseconds of real time when the host
- * corrects its clock (measured on WSL2: this test failed at 831ms against a 3000ms
+ * corrects its clock (this test once failed at 831ms against a 3000ms
  * budget), while a counted budget can only ever stretch under load — the exact
  * failure class this poll must survive.
  */
