@@ -1,4 +1,4 @@
-import { NUMERIC_SETTINGS } from "../../sigma/setting-limits.ts";
+import { NUMERIC_SETTINGS, positiveMilliseconds } from "../../sigma/setting-limits.ts";
 import { blockedNotifyLimit as configBlockedNotifyLimit, blockedRepeatMs as configBlockedRepeatMs } from "../../sigma/config.ts";
 /**
  * H5 (DESIGN-v2 §9) — 「blocked 等待真人」的纯规则。
@@ -112,12 +112,6 @@ export class BlockedPromptPairing {
   }
 }
 
-/** Parse a positive-integer env override, falling back on garbage. */
-function positiveNumber(value: string | undefined, fallback: number): number {
-  const parsed = Number(value?.trim());
-  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
-}
-
 /**
  * How long a published label survives on the server without a refresh
  * (`ttl_ms`).
@@ -137,13 +131,16 @@ function positiveNumber(value: string | undefined, fallback: number): number {
  */
 export const DEFAULT_BLOCKED_LABEL_TTL_MS = 120_000;
 export function blockedLabelTtlMs(env: NodeJS.ProcessEnv = process.env): number {
-  return positiveNumber(env.PI_SIGMA_BLOCKED_LABEL_TTL_MS, DEFAULT_BLOCKED_LABEL_TTL_MS);
+  // Even the shortest accepted lifetime must allow a positive renewal delay.
+  return positiveMilliseconds(env.PI_SIGMA_BLOCKED_LABEL_TTL_MS, DEFAULT_BLOCKED_LABEL_TTL_MS, 2);
 }
 
 /** Re-publish interval while a dialog stays open; must stay well under the TTL. */
 export const DEFAULT_BLOCKED_LABEL_REFRESH_MS = 30_000;
 export function blockedLabelRefreshMs(env: NodeJS.ProcessEnv = process.env): number {
-  return positiveNumber(env.PI_SIGMA_BLOCKED_LABEL_REFRESH_MS, DEFAULT_BLOCKED_LABEL_REFRESH_MS);
+  const refresh = positiveMilliseconds(env.PI_SIGMA_BLOCKED_LABEL_REFRESH_MS, DEFAULT_BLOCKED_LABEL_REFRESH_MS);
+  const ttl = blockedLabelTtlMs(env);
+  return refresh < ttl ? refresh : Math.floor(ttl / 2);
 }
 
 /** True when the label has never been sent, or is old enough to renew. */

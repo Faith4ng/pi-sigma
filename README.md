@@ -144,6 +144,8 @@ pi install .
 
 ### 台账、单 writer 与 reload
 
+- 已取消的子任务可能仍在收尾。此时 `subagent_status` 的 `collect` 会把它列入 `unfinished`，`includeReport` 只返回状态。两种操作都不消费临时取消说明，等执行器退出后才能收取最终报告。尚未启动就被取消的排队任务可立即收取。
+- 子任务结束后，私有临时目录默认保留一小时。重新启动 Pi 并打开该父会话时，按原到期时间补清理或恢复倒计时。续跑会取消上一轮的清理计划，处于 `orphaned` 的任务保留目录。
 - 台账在 `<系统临时目录>/pi-sigma/state/<cwd hash>/tasks.d/` 按任务原子写入，多个父进程不会再读改写同一份总表。旧 `tasks.json` 只读兼容；删除写 tombstone，不重写总表。坏 JSON、未知版本和坏任务记录会明确拒绝读写，保留原文件，不按空台账覆盖。
 - 同一个父会话只允许一个 Sigma supervisor；同一 child transcript 只允许一个 Sigma writer。租约非阻塞，两端记录 PID，Linux 还会核对内核启动时间。无法确认属主已经退出时保留租约，无法核对进程身份时不凭旧 PID 发信号。不要混跑升级前后的父进程。
 - 续跑前必须确认旧 pane 已退出。仍在 working/blocked、人类拥有的 tab、Herdr 不可读或 close 未确认都拒绝续跑。历史 `/live` 的 `↺` tab 打开独立副本，不再把原始 transcript 当只读文件交给可写 Pi。
@@ -328,6 +330,14 @@ modelFallbacks:
 `subagent` 只在 herdr 环境里工作。**没有 herdr 就直接拒绝**（返回 `subagent dispatch requires a
 herdr environment`），不会偷偷降级——headless rpc 后端已彻底删除，因为"看不见孩子在干什么"的
 子代理没有价值。
+
+### 子代理使用 pi-open-tui
+
+在 Windows 11 和原生 Linux 上，如果父会话通过用户级 Pi 包加载了 `pi-open-tui`，新建、重试和续跑的 Explorer、Librarian、Fixer 会使用同一个界面扩展。通过 `/live` 或 `/board` 重新打开历史任务的只读标签页也会加载它。已打开的标签页保持原样。
+
+- 在父会话用 `/open-tui` 启用或调整界面。子会话由扩展读取所在 Pi 用户目录的 `open-tui.json`，无需再配置 Sigma。缺少该包或未启用界面时仍可使用 Pi 原生界面。
+- Sigma 保留 `--no-extensions`，只追加父会话中已登记的用户包入口。项目内同名扩展、临时 `-e` 和遗留安装目录不会自动传给子任务。
+- 界面不改变角色工具范围。历史回看仍只提供 `read`、`grep`、`find` 和 `ls`。未安装 Herdr 时，本地报告和历史查看器仍然可用。
 
 ## 孩子等真人的时候会发生什么
 

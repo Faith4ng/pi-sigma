@@ -139,14 +139,14 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: TaskRuntime, kind
       if (active !== session) return;
       try {
         if (session.ctx.hasUI) session.ctx.ui.notify(formatBuild(status, kind), status.state === "succeeded" ? "info" : "warning");
-        // Superseding the user task prevents continuation, not notification.
-        if (subscription.generation !== subscriptions.generation) return;
-        if (subscription.continueAfter && status.result?.logSaved && (status.state === "succeeded" || status.state === "failed")) {
-          subscriptions.pending.set(job.id, status);
-          deliverContinuation();
-        }
       } catch {
-        // Session shutdown can invalidate the Pi context, never the artifact.
+        // Notification is best-effort. The saved result can still unblock the user task.
+      }
+      // The UI callback can itself retire the session or supersede this task.
+      if (active !== session || subscription.generation !== subscriptions.generation) return;
+      if (subscription.continueAfter && status.result?.logSaved && (status.state === "succeeded" || status.state === "failed")) {
+        subscriptions.pending.set(job.id, status);
+        deliverContinuation();
       }
     };
     const inspect = (final = false) => {

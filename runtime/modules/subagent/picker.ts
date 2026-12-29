@@ -505,7 +505,7 @@ export class SigmaSessionPicker implements Component, Focusable {
 export async function openSessionPicker(
   ctx: ExtensionCommandContext,
   taskManager: TaskManager,
-  options: { enablePins?: boolean } = {},
+  options: { enablePins?: boolean; openTuiExtension?: string } = {},
 ): Promise<void> {
   // ReadonlySessionManager intentionally omits this convenience method from
   // its public type, although the concrete SessionManager exposes it.
@@ -545,7 +545,7 @@ export async function openSessionPicker(
     const row = rows.find((candidate) => label(candidate) === choice);
     if (!row) return;
     if (row.managedTask && isActiveTask(row.managedTask.status)) {
-      await openLiveViewer(ctx, taskManager, row.managedTask.taskId);
+      await openLiveViewer(ctx, taskManager, row.managedTask.taskId, options.openTuiExtension);
     } else {
       await ctx.switchSession(row.path);
     }
@@ -597,7 +597,7 @@ export async function openSessionPicker(
   });
 
   if (result?.kind === "live" && result.taskId) {
-    await openLiveViewer(ctx, taskManager, result.taskId);
+    await openLiveViewer(ctx, taskManager, result.taskId, options.openTuiExtension);
   } else if (result?.kind === "select" && result.path) {
     await ctx.switchSession(result.path);
   }

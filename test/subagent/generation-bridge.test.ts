@@ -118,6 +118,10 @@ test("generation boundaries reset the count under a new monotonic epoch", () => 
 
 test("generation bridge defaults, TTL relationship, and kill switch are deterministic", () => {
   assert.equal(generationRefreshMs({}), DEFAULT_GENERATION_REFRESH_MS);
+  for (const invalid of ["0.5", "2147483648", "Infinity"]) {
+    assert.equal(generationRefreshMs({ PI_SIGMA_GENERATION_REFRESH_MS: invalid }), DEFAULT_GENERATION_REFRESH_MS);
+    assert.equal(toolInFlightMaxMs({ PI_SIGMA_TOOL_INFLIGHT_MAX_MS: invalid }), DEFAULT_TOOL_INFLIGHT_MAX_MS);
+  }
   assert.equal(generationRefreshMs({ PI_SIGMA_GENERATION_REFRESH_MS: "1234.9" }), 1_234);
   for (const junk of ["", "0", "-1", "soon", "NaN"]) {
     assert.equal(generationRefreshMs({ PI_SIGMA_GENERATION_REFRESH_MS: junk }), DEFAULT_GENERATION_REFRESH_MS, junk);

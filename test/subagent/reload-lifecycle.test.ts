@@ -138,6 +138,33 @@ test("after reload cancel still aborts the original controller, not an invented 
 });
 
 for (const mode of ["includeReport", "collect"] as const) {
+  test(`${mode} during cancellation leaves one final push with no automatic turn`, async (t) => {
+    const h = fixture(t), extension = api();
+    await h.entered.promise;
+    registerPiSigma(extension.pi);
+    await extension.emit("session_start", {}, h.ctx);
+    const id = h.spawned.task.taskId;
+    await h.manager.cancel(id);
+    const params = mode === "collect" ? { collect: [] } : { taskId: id, includeReport: true };
+    const read = await extension.tools.get("subagent_status").execute("tool", params, undefined, undefined, h.ctx);
+    if (mode === "collect") {
+      assert.deepEqual(read.details.unfinished, [id]);
+      assert.equal(read.details.board.unreconciled[0].settling, true);
+      assert.doesNotMatch(read.content[0].text, /NOT cancelled/);
+    } else {
+      assert.equal(read.details.report, undefined);
+      assert.equal(read.details.reconciled, false);
+    }
+    assert.equal(extension.messages.length, 0);
+    h.finish.resolve();
+    await h.manager.awaitTerminal(id, new AbortController().signal);
+    await nextTurn();
+    assert.equal(extension.messages.length, 1);
+    assert.match(extension.messages[0].message.content, /report after reload/);
+    assert.equal(extension.messages[0].options.triggerTurn, false);
+    await extension.emit("session_shutdown", { reason: "reload" }, h.ctx);
+  });
+
   test(`${mode} consumes a terminal report before its pending push, including across reload`, async (t) => {
     const h = fixture(t), extension = api(), gate = deferred<void>();
     const awaitTerminal = h.manager.awaitTerminal.bind(h.manager);

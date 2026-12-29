@@ -609,6 +609,7 @@ export async function openLiveViewer(
   ctx: ExtensionCommandContext,
   manager: TaskManager,
   taskId?: string,
+  openTuiExtension?: string,
 ): Promise<void> {
   const tasks = sortedTasks(manager.list());
   if (tasks.length === 0) {
@@ -636,7 +637,7 @@ export async function openLiveViewer(
     // TUI back as a view-only tab rather than falling back to plain text.
     const archived = await taskSessionPath(target, manager.getSessionDir()) ?? target.childSessionPath;
     if (!archived) return { ok: false, reason: focused.reason ?? "no transcript on disk" };
-    const reopened = await openSessionTab(target, archived);
+    const reopened = await openSessionTab(target, archived, openTuiExtension);
     if (reopened.ok) {
       ctx.ui.notify(
         `Reopened ${reopened.label} from its transcript (view-only: read/grep/find/ls). `

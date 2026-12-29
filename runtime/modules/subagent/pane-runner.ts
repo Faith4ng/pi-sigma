@@ -23,6 +23,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { homedir, tmpdir } from "node:os";
 import { paneLauncher } from "../../sigma/command.ts";
+import { openTuiArgs } from "./open-tui.ts";
 export { shellQuote } from "../../sigma/command.ts";
 import { join, resolve } from "node:path";
 import {
@@ -314,6 +315,7 @@ export function doneVerdict(window: DoneWindow, paneLive: boolean): DoneVerdict 
 
 /** Tools a reopened view may use: browsing an old answer must not write. */
 const VIEW_ONLY_TOOLS = ["read", "grep", "find", "ls"];
+const ISOLATED_PANE_FLAGS = ["--no-extensions", "--no-context-files", "--no-skills", "--no-prompt-templates"];
 const FOLLOW_UP_ACK_TIMEOUT_MS = 20_000;
 /** Above this, the envelope is handed over as a file the child must read (V12). */
 export const DIRECT_PROMPT_LIMIT = 12_000;
@@ -552,10 +554,7 @@ export function buildPaneChildArgs(
     );
   }
   const args = [
-    "--no-extensions",
-    "--no-context-files",
-    "--no-skills",
-    "--no-prompt-templates",
+    ...ISOLATED_PANE_FLAGS,
     "--session-dir",
     options.sessionDir,
     // `--session-id` only *names* a new session — pi explicitly says so. Always
@@ -575,7 +574,15 @@ export function buildPaneChildArgs(
   ];
   if (options.model?.trim()) args.push("--model", options.model.trim());
   for (const extension of childExtensions(options.role, agentDir, sourceDir)) args.push("-e", extension);
+  args.push(...openTuiArgs(options.openTuiExtension));
   return args;
+}
+
+export function buildViewOnlyArgs(snapshot: string, label: string, openTuiExtension?: string): string[] {
+  return [
+    ...ISOLATED_PANE_FLAGS, "--session", snapshot, "--name", label, "--tools", VIEW_ONLY_TOOLS.join(","),
+    ...openTuiArgs(openTuiExtension),
+  ];
 }
 
 /** The shell command that starts one sigma child inside an existing pane. */
@@ -873,6 +880,7 @@ export async function focusChildTab(task: TaskRecord): Promise<{ ok: boolean; la
 export async function openSessionTab(
   task: TaskRecord,
   sessionPath: string,
+  openTuiExtension?: string,
 ): Promise<{ ok: boolean; label?: string; tabId?: string; reason?: string; reopened?: boolean }> {
   const gate = await paneBackendAvailable();
   if (!gate.available) return { ok: false, reason: gate.reason ?? "pane backend unavailable" };
@@ -916,18 +924,7 @@ export async function openSessionTab(
       name: agentName,
       paneId,
       timeoutMs: READY_TIMEOUT_MS,
-      args: [
-        "--no-extensions",
-        "--no-context-files",
-        "--no-skills",
-        "--no-prompt-templates",
-        "--session",
-        snapshot,
-        "--name",
-        label,
-        "--tools",
-        VIEW_ONLY_TOOLS.join(","),
-      ],
+      args: buildViewOnlyArgs(snapshot, label, openTuiExtension),
     });
   } catch (error: any) {
     try {

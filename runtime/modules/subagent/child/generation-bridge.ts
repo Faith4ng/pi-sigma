@@ -31,6 +31,7 @@
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { reportPaneMetadata } from "../../../sigma/herdr.ts";
+import { positiveMilliseconds } from "../../../sigma/setting-limits.ts";
 
 /** The namespaced `tokens` key consumed by the parent runner. */
 export const GENERATION_TOKEN_KEY = "sigma_gen";
@@ -52,13 +53,8 @@ export function isGenerationDelta(type: unknown): type is GenerationDeltaType {
   return typeof type === "string" && (GENERATION_DELTA_TYPES as readonly string[]).includes(type);
 }
 
-function positiveNumber(value: string | undefined, fallback: number): number {
-  const parsed = Number(value?.trim());
-  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
-}
-
 export function generationRefreshMs(env: NodeJS.ProcessEnv = process.env): number {
-  return positiveNumber(env.PI_SIGMA_GENERATION_REFRESH_MS, DEFAULT_GENERATION_REFRESH_MS);
+  return positiveMilliseconds(env.PI_SIGMA_GENERATION_REFRESH_MS, DEFAULT_GENERATION_REFRESH_MS);
 }
 
 /** Keep several refresh opportunities inside the TTL, even after an override. */
@@ -83,7 +79,7 @@ export function toolInFlightEnabled(env: NodeJS.ProcessEnv = process.env): boole
 
 /** Ceiling on tool-in-flight evidence; garbage falls back to the default. */
 export function toolInFlightMaxMs(env: NodeJS.ProcessEnv = process.env): number {
-  return positiveNumber(env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS, DEFAULT_TOOL_INFLIGHT_MAX_MS);
+  return positiveMilliseconds(env.PI_SIGMA_TOOL_INFLIGHT_MAX_MS, DEFAULT_TOOL_INFLIGHT_MAX_MS);
 }
 
 /**

@@ -9,10 +9,11 @@ import { dirname, join } from "node:path";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { tempDir, test } from "../temp-dir.ts";
 import { FileLease, ownerAlive, processStartTime } from "../../runtime/sigma/file-lease.ts";
+import { maxActiveChildren } from "../../runtime/sigma/config.ts";
 import { StateStore, sigmaStateDir } from "../../runtime/modules/subagent/storage.ts";
 import { hostState } from "../../runtime/sigma/host-runtime.ts";
 import { TaskManager } from "../../runtime/modules/subagent/task-manager.ts";
-import { removeTaskScratchRoot } from "../../runtime/sigma/path-policy.ts";
+import { removeTaskScratchRoot, SIGMA_SCRATCH_TTL_MS } from "../../runtime/sigma/path-policy.ts";
 import { runPaneChild, createViewSnapshot, releaseTranscriptOwner, __test__, __testOnly } from "../../runtime/modules/subagent/pane-runner.ts";
 import { assertNoForeignSessionWriters, deleteSessionGroup, moveGroupToTrash } from "../../runtime/modules/subagent/picker.ts";
 import type { ChildRunOptions, ChildRunResult, TaskRecord } from "../../runtime/modules/subagent/types.ts";
@@ -231,6 +232,97 @@ function managerFixture(t: Parameters<Parameters<typeof test>[1]>[0], runner: (o
     for (const task of manager.list()) if (task.scratchRoot) removeTaskScratchRoot(task.scratchRoot); });
   return { manager, root, store };
 }
+
+test("cancelled tasks keep the final report unread until their runner has settled", async (t) => {
+  const entered = deferred<void>(), finish = deferred<void>();
+  const { manager, root, store } = managerFixture(t, async (options) => {
+    entered.resolve();
+    await finish.promise;
+    return { ...result(options), cancelled: true, exitCode: 130 };
+  });
+  const { task } = manager.spawn({ role: "explorer", task: "hold for report", workspaceRoot: root });
+  const id = task.taskId;
+  await entered.promise;
+  await manager.cancel(id);
+  const waiter = manager.awaitTerminal(id, new AbortController().signal);
+  try {
+    for (const ids of [undefined, [id, id]]) {
+      const snapshot = manager.harvest(ids);
+      assert.deepEqual(snapshot.items, []);
+      assert.deepEqual(snapshot.unfinished, [id]);
+    }
+    const view = manager.status(id, true);
+    assert.equal(view.status, "cancelled");
+    assert.equal(view.report, undefined);
+    assert.equal(view.reportPath, undefined);
+    assert.equal(view.reusable, false);
+    assert.match(view.currentPhase ?? "", /final report/);
+    assert.equal(manager.reconcile(id), false);
+    assert.equal(store.list()[0].reconciled, false);
+  } finally {
+    finish.resolve();
+    await waiter;
+  }
+  assert.equal((await waiter)?.report, "settled report");
+  assert.equal(manager.status(id).reconciled, false);
+  assert.deepEqual(manager.harvest().items.map(item => item.report), ["settled report"]);
+  assert.deepEqual(manager.harvest().items, []);
+  assert.equal(manager.status(id, true).report, "settled report");
+  assert.equal(store.list()[0].reconciled, true);
+});
+
+test("a queued cancellation has no live writer and is immediately collectable", async (t) => {
+  const finish = deferred<void>();
+  const { manager, root } = managerFixture(t, async () => assert.fail("a queued child must not start"));
+  const busy = Array.from({ length: maxActiveChildren() }, () =>
+    manager.runReview(randomUUID(), new AbortController().signal, () => finish.promise));
+  try {
+    const { task } = manager.spawn({ role: "explorer", task: "queued", workspaceRoot: root });
+    assert.equal(task.status, "queued");
+    await manager.cancel(task.taskId);
+    assert.equal(manager.harvest().items[0].status, "cancelled");
+    assert.equal(manager.status(task.taskId).reconciled, true);
+    assert.deepEqual(manager.harvest().unfinished, []);
+  } finally {
+    finish.resolve();
+    await Promise.all(busy);
+  }
+});
+
+test("cold restart preserves the original scratch deadline", async (t) => {
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: start });
+  const { manager, root, store } = managerFixture(t, async (options) => result(options));
+  const { task } = manager.spawn({ role: "explorer", task: "scratch expiry", workspaceRoot: root });
+  await manager.awaitTerminal(task.taskId, new AbortController().signal);
+  const expiry = start + SIGMA_SCRATCH_TTL_MS;
+  assert.equal(Date.parse(task.scratchExpiresAt!), expiry);
+  manager.releaseOwnership();
+  t.mock.timers.reset();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: start + 10_000 });
+  const replacement = new TaskManager({ store, parentCwd: root, parentSessionPath: task.parentSessionPath,
+    sessionDir: join(root, "sessions") });
+  t.after(() => replacement.releaseOwnership());
+  assert.equal(replacement.get(task.taskId)?.scratchExpiresAt, task.scratchExpiresAt);
+  t.mock.timers.tick(expiry - Date.now() - 1);
+  assert.equal(existsSync(task.scratchRoot!), true);
+  t.mock.timers.tick(2);
+  assert.equal(existsSync(task.scratchRoot!), false);
+});
+
+test("released managers cannot delete scratch retained by a new owner", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const { manager, root, store } = managerFixture(t, async (options) => result(options));
+  const { task } = manager.spawn({ role: "explorer", task: "scratch ownership", workspaceRoot: root });
+  await manager.awaitTerminal(task.taskId, new AbortController().signal);
+  manager.releaseOwnership();
+  store.upsert({ ...task, status: "orphaned" });
+  const replacement = new TaskManager({ store, parentCwd: root, parentSessionPath: task.parentSessionPath,
+    sessionDir: join(root, "sessions") });
+  t.after(() => replacement.releaseOwnership());
+  t.mock.timers.tick(SIGMA_SCRATCH_TTL_MS + 1);
+  assert.equal(existsSync(task.scratchRoot!), true);
+});
 
 test("cancel stops the controller even when report and ledger persistence both fail", async (t) => {
   const entered = deferred<ChildRunOptions>(), stopped = deferred<void>();

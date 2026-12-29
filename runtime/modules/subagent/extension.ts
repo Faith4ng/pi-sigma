@@ -50,6 +50,7 @@ import {
 import { openSessionPicker } from "./picker.ts";
 import { authorizePathDialog, authorizationPromptMessage } from "../../sigma/path-authorization.ts";
 import { openLiveViewer } from "./live-viewer.ts";
+import { parentOpenTui } from "./open-tui.ts";
 import {
   closeRetainedChildTabsForSessionShutdown,
   initializeChildTabReaping,
@@ -474,7 +475,7 @@ export function registerSubagent(pi: ExtensionAPI, dispatchReview: ReviewerDispa
       parentCwd: ctx.cwd,
       sessionDir: ctx.sessionManager.getSessionDir(),
       store,
-      runChild: runPaneChild,
+      runChild: (child) => runPaneChild({ ...child, openTuiExtension: parentOpenTui(activePi) }),
       onBlockedEpisodesChanged: (episodes) => blockedNotifier.retainEpisodes(episodes),
       // P1 (stalled liveness gate): a stall is a report about a *live* child.
       // A child we can prove is already gone must not raise a ghost marker —
@@ -670,7 +671,7 @@ export function registerSubagent(pi: ExtensionAPI, dispatchReview: ReviewerDispa
       ctx.ui.notify("Pi Sigma sessions require a persisted parent session", "warning");
       return;
     }
-    await openSessionPicker(ctx, runtime.manager, options);
+    await openSessionPicker(ctx, runtime.manager, { ...options, openTuiExtension: parentOpenTui(activePi) });
   };
 
   const compatibilityInstalled = installSessionCompatibility(openPicker);
@@ -865,7 +866,7 @@ export function registerSubagent(pi: ExtensionAPI, dispatchReview: ReviewerDispa
           content: [
             {
               type: "text",
-              text: `Duplicate of unreconciled task ${spawned.task.taskId}; its report is already on the board. Read it with subagent_status, or pass allowDuplicate for a clean rerun.`,
+              text: `Duplicate of unreconciled task ${spawned.task.taskId}. Read its report with subagent_status once it settles, or pass allowDuplicate for a clean rerun.`,
             },
           ],
           details: taskDetails(spawned.task, { duplicateSuppressed: true }),
@@ -901,14 +902,14 @@ export function registerSubagent(pi: ExtensionAPI, dispatchReview: ReviewerDispa
     promptGuidelines: [
       "Use subagent_status without taskId for the active, queued, and unreconciled Job Board.",
       "Use subagent_status with taskId for metadata only; add includeReport: true only when you intend to consume and reconcile that terminal report.",
-      "Use collect to harvest every report that is already due in one call: an id list, or omit it for all of them. It returns immediately and never waits; tasks still running are listed rather than blocked on, and their reports are pushed to you when they settle.",
+      "Use collect with an ID list, or collect: [] for all due reports. It returns immediately. Running tasks and cancellations still awaiting a final report are listed as unfinished.",
       "Reading a report through this tool consumes it, so the automatic push will not repeat it back to you.",
     ],
     executionMode: "parallel",
     parameters: Type.Object({
       taskId: Type.Optional(Type.String({ description: "Exact task id or an unambiguous id prefix; omit for the Job Board" })),
       includeReport: Type.Optional(Type.Boolean({ description: "Return the task report and mark a terminal task reconciled; requires taskId" })),
-      collect: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Non-blocking harvest: return the reports of these tasks that are already terminal and list the ones still running. Omit or pass an empty array for every task whose report is due" })),
+      collect: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Return settled reports and list unfinished tasks immediately. Pass an empty array for all due reports." })),
     }),
     // No `signal` and no `onUpdate`: this tool cannot block, so there is
     // nothing to cancel and nothing to stream progress for.
@@ -977,9 +978,9 @@ export function registerSubagent(pi: ExtensionAPI, dispatchReview: ReviewerDispa
           })), "");
         }
         if (result.unfinished.length > 0) {
-          parts.push("## Still running", "");
+          parts.push("## Running or finishing", "");
           parts.push(
-            `collect never waits, so task(s) ${result.unfinished.join(", ")} were not collected. They are still active and were NOT cancelled; each report is pushed to you automatically when it settles.`,
+            `collect never waits. The final reports for ${result.unfinished.join(", ")} are still pending. You can collect them after the runners finish.`,
             "",
           );
         }
@@ -1129,7 +1130,7 @@ export function registerSubagent(pi: ExtensionAPI, dispatchReview: ReviewerDispa
         ctx.ui.notify("Pi Sigma live viewing requires a persisted parent session", "warning");
         return;
       }
-      await openLiveViewer(ctx, runtime.manager, args.trim() || undefined);
+      await openLiveViewer(ctx, runtime.manager, args.trim() || undefined, parentOpenTui(activePi));
     },
   });
 

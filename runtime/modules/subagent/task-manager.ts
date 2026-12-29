@@ -1,4 +1,4 @@
-import { NUMERIC_SETTINGS, numberAt } from "../../sigma/setting-limits.ts";
+import { NUMERIC_SETTINGS, numberAt, positiveMilliseconds } from "../../sigma/setting-limits.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, statSync, unlinkSync } from "node:fs";
 import { kill } from "node:process";
@@ -11,6 +11,7 @@ import {
   createTaskScratchRoot,
   isTopLevelTempRoot,
   removeTaskScratchRoot,
+  taskScratchRoot,
   resolveAccessRoot,
   resolveAuthorizedReadRoots,
   resolveAuthorizedRoots,
@@ -105,13 +106,6 @@ export const DEFAULT_STALLED_THRESHOLD_MS = NUMERIC_SETTINGS.stalledMs.initial;
  */
 export const DEFAULT_FIXER_STALLED_THRESHOLD_MS = NUMERIC_SETTINGS.stalledMsFixer.initial;
 
-/** Parse a positive-milliseconds env override, falling back on garbage. */
-function positiveMs(value: string | undefined, fallback: number): number {
-  if (value === undefined || value.trim() === "") return fallback;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
-}
-
 /** The configured budget, resolved against `env` (exported so the rule itself is testable). */
 export function stalledThresholdMs(env: NodeJS.ProcessEnv = process.env): number {
   return configStalledThresholdMs();
@@ -138,7 +132,7 @@ export function stalledThresholdMsFor(role: SigmaRole, env: NodeJS.ProcessEnv = 
 const ACTIVITY_ONLY_PHASES = new Set([PANE_LIVENESS_PHASE, GENERATION_PHASE, TOOL_PHASE]);
 
 /** How often the supervision loop re-reads activity (floored, so a typo in the env cannot spin the event loop). */
-export const STALLED_TICK_MS = Math.max(250, positiveMs(process.env.PI_SIGMA_STALLED_TICK_MS, 5_000));
+export const STALLED_TICK_MS = Math.max(250, positiveMilliseconds(process.env.PI_SIGMA_STALLED_TICK_MS, 5_000));
 
 interface SubmitOptions {
   allowedReadRoots?: string[];
@@ -270,6 +264,7 @@ export class TaskManager {
   private pumping = false;
   /** F1 supervision tick; armed only while a child is live. */
   private stalledTimer: NodeJS.Timeout | undefined;
+  private scratchTimers: Map<string, NodeJS.Timeout> | undefined = new Map();
   private parentLease: FileLease | undefined;
 
   constructor(options: TaskManagerOptions) {
@@ -283,7 +278,10 @@ export class TaskManager {
     for (const task of options.store.list(options.parentSessionPath)) this.records.set(task.taskId, task);
     this.initializePersistedRecords();
     this.recoverStaleTasks();
-    this.cleanupExpiredScratchRoots();
+    // A cold start loses every outstanding timer but not its persisted deadline.
+    for (const task of this.records.values()) {
+      if (task.scratchExpiresAt) this.scheduleScratchCleanup(task);
+    }
     // A genuine in-process reload rebinds the existing manager instead. This
     // constructor never claims control of a child based only on a saved PID.
     if ([...this.records.values()].some((task) => isChildActive(task.status))) this.watchActivity();
@@ -291,7 +289,7 @@ export class TaskManager {
     // the notifier that authoritative set before its first `notifyWaiting`.
     this.publishBlockedEpisodes();
     void this.pump();
-    } catch (error) { this.parentLease?.release(); throw error; }
+    } catch (error) { this.releaseOwnership(); throw error; }
   }
 
   /** A new extension generation takes over the existing live manager. */
@@ -301,7 +299,12 @@ export class TaskManager {
     this.publishBlockedEpisodes();
   }
 
-  releaseOwnership(): void { this.parentLease?.release(); this.parentLease = undefined; }
+  releaseOwnership(): void {
+    for (const timer of this.scratchTimers?.values() ?? []) clearTimeout(timer);
+    this.scratchTimers = undefined;
+    this.parentLease?.release();
+    this.parentLease = undefined;
+  }
 
   list(): TaskRecord[] {
     return [...this.records.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -327,13 +330,16 @@ export class TaskManager {
     const task = this.resolveTask(idOrPrefix);
     if (!task) throw new Error(`Pi Sigma task not found: ${idOrPrefix}`);
 
-    const report = includeReport ? this.reportBody(task) : undefined;
-    if (includeReport && report !== undefined && isTaskTerminal(task.status)) {
-      this.reconcile(task.taskId);
-    }
+    // A cancellation is visible immediately. Its placeholder is not the
+    // runner's final report, even when a crash-recovery artifact exists.
+    const settled = this.isSettled(task);
+    const settling = isTaskTerminal(task.status) && !settled;
+    const report = includeReport && !settling ? this.reportBody(task) : undefined;
+    if (report !== undefined && settled) this.reconcile(task.taskId);
     return {
       ...taskResultFacts(task),
-      currentPhase: task.currentPhase,
+      currentPhase: settling ? "waiting for the final report" : task.currentPhase,
+      ...(settling ? { reportPath: undefined } : {}),
       lastActivityAt: task.lastActivityAt,
       ...taskActivity(task),
       lastFailureKind: task.attempts.at(-1)?.failureKind,
@@ -382,7 +388,7 @@ export class TaskManager {
           role: task.role,
           title: task.taskTitle,
           status: task.status as "completed" | "failed" | "cancelled" | "orphaned",
-          reportPath: task.reportPath,
+          ...(this.isSettled(task) ? { reportPath: task.reportPath } : { settling: true }),
           ...followUpCounts(task),
           reviveCount: task.reviveCount ?? 0,
           reusable: this.isReusable(task),
@@ -656,7 +662,7 @@ export class TaskManager {
 
   reconcile(idOrPrefix: string): boolean {
     const task = this.resolveTask(idOrPrefix);
-    if (!task || !isTaskTerminal(task.status)) return false;
+    if (!task || !this.isSettled(task)) return false;
     if (task.reconciled === true) return true;
     task.reconciled = true;
     task.reconciledAt = new Date().toISOString();
@@ -890,6 +896,11 @@ export class TaskManager {
     return this.active.has(taskId) || this.executions.has(taskId);
   }
 
+  /** Terminal on the board and no remaining writer for this attempt. */
+  private isSettled(task: TaskRecord): boolean {
+    return isTaskTerminal(task.status) && !this.isExecuting(task.taskId);
+  }
+
   /**
    * E4: block until one task reaches a terminal state and its runner has settled (or the optional
    * timeout / abort elapses, in which case the task keeps running and
@@ -900,7 +911,7 @@ export class TaskManager {
     if (!task) throw new Error(`Pi Sigma task not found: ${taskId}`);
     // Cancellation is visible on the board before the runner has returned
     // its final report. A late waiter must see the same result as earlier ones.
-    if (isTaskTerminal(task.status) && !this.isExecuting(taskId)) return this.resultFor(task);
+    if (this.isSettled(task)) return this.resultFor(task);
 
     let timer: NodeJS.Timeout | undefined;
     let abortHandler: (() => void) | undefined;
@@ -944,14 +955,14 @@ export class TaskManager {
   }
 
   /**
-   * Non-blocking harvest: read whatever is terminal *right now* and name what
-   * is still running. There is no `await` anywhere in this method, so it is
+   * Non-blocking harvest: read settled reports and name what is still running
+   * or closing. There is no `await` anywhere in this method, so it is
    * structurally incapable of holding the parent's turn open — which is the
    * whole point (docs/MAINTENANCE.md §1.2).
    *
    * The two properties that make it the safe pull side:
-   * 1. **Nothing is waited for**, so `unfinished` means "still running, report
-   *    will be pushed", never "the wait expired".
+   * 1. **Nothing is waited for**. An unfinished task can already be marked
+   *    cancelled while its runner is still returning its last report.
    * 2. **Only what is actually returned is reconciled.** A blocking path that
    *    suppressed the push for every requested id *up front* would let a child
    *    that was still running when the wait ended have its report swallowed
@@ -966,7 +977,7 @@ export class TaskManager {
   harvest(taskIds?: readonly string[]): HarvestResult {
     const targets = taskIds && taskIds.length > 0
       ? taskIds.map((id) => this.resolveTask(id)).filter((task): task is TaskRecord => Boolean(task))
-      : this.list().filter((task) => !isTaskTerminal(task.status) || task.reconciled !== true);
+      : this.list().filter((task) => !this.isSettled(task) || task.reconciled !== true);
 
     const items: CollectItem[] = [];
     const unfinished: string[] = [];
@@ -974,7 +985,7 @@ export class TaskManager {
     for (const task of targets) {
       if (seen.has(task.taskId)) continue;
       seen.add(task.taskId);
-      if (!isTaskTerminal(task.status)) {
+      if (!this.isSettled(task)) {
         unfinished.push(task.taskId);
         continue;
       }
@@ -1151,6 +1162,7 @@ export class TaskManager {
     task.reportPath = undefined;
     task.reconciled = false;
     task.reconciledAt = undefined;
+    this.disarmScratchCleanup(task.taskId);
     task.scratchRoot = revivedScratchRoot;
     task.scratchExpiresAt = undefined;
     task.readRoots = uniqueRoots([...permissionRoots.readRoots, task.scratchRoot]);
@@ -1237,7 +1249,7 @@ export class TaskManager {
     const targets = new Set(sessionPaths.map(normalizeSessionPath));
     for (const task of this.list()) {
       const owned = [task.childSessionPath, ...task.attempts.map((attempt) => attempt.sessionPath)].filter(Boolean) as string[];
-      if (owned.some((path) => targets.has(normalizeSessionPath(path))) && isTaskTerminal(task.status) && !this.isExecuting(task.taskId)) {
+      if (owned.some((path) => targets.has(normalizeSessionPath(path))) && this.isSettled(task)) {
         const reportPaths = [task.reportPath, ...task.attempts.map((attempt) => attempt.reportPath)].filter(Boolean) as string[];
         for (const reportPath of reportPaths) {
           try {
@@ -1246,6 +1258,7 @@ export class TaskManager {
             // The session may still be recoverable even when a report is gone.
           }
         }
+        this.disarmScratchCleanup(task.taskId);
         if (task.scratchRoot) {
           try {
             removeTaskScratchRoot(task.scratchRoot);
@@ -1871,6 +1884,7 @@ export class TaskManager {
     if (task.status === "cancelled") {
       task.error ??= message;
       task.updatedAt = new Date().toISOString();
+      this.scheduleScratchCleanup(task);
       runGuarded("cancelled task failure persistence", () => this.persist(task));
       return;
     }
@@ -1975,14 +1989,14 @@ export class TaskManager {
    * explicit resume; permissions, a preserved session and revive budget still apply.
    */
   private isReusable(task: TaskRecord): boolean {
-    if (!isTaskTerminal(task.status)) return false;
+    if (!this.isSettled(task)) return false;
     if ((task.reviveCount ?? 0) >= maxRevives()) return false;
     const finishedAt = Date.parse(task.finishedAt ?? task.updatedAt);
     if (!Number.isFinite(finishedAt)) return false;
     const windowMs = this.options.reuse.windowMinutes * 60_000;
     if (Date.now() - finishedAt > windowMs) return false;
     const roleSiblings = this.list()
-      .filter((candidate) => candidate.role === task.role && isTaskTerminal(candidate.status))
+      .filter((candidate) => candidate.role === task.role && this.isSettled(candidate))
       .sort((a, b) => Date.parse(b.finishedAt ?? b.updatedAt) - Date.parse(a.finishedAt ?? a.updatedAt));
     const rank = roleSiblings.indexOf(task);
     return rank >= 0 && rank < this.options.reuse.maxSessionsPerRole;
@@ -2020,35 +2034,35 @@ export class TaskManager {
     }
   }
 
-  private scheduleScratchCleanup(task: TaskRecord): void {
-    if (!task.scratchRoot || task.scratchExpiresAt) return;
-    const expiresAt = Date.now() + SIGMA_SCRATCH_TTL_MS;
-    const scheduledExpiry = new Date(expiresAt).toISOString();
-    const scheduledScratchRoot = task.scratchRoot;
-    task.scratchExpiresAt = scheduledExpiry;
-    const timer = setTimeout(() => {
-      const current = this.records.get(task.taskId);
-      if (
-        !current
-        || isTaskActive(current.status) || current.status === "orphaned"
-        || current.scratchExpiresAt !== scheduledExpiry
-        || current.scratchRoot !== scheduledScratchRoot
-      ) return;
-      try {
-        removeTaskScratchRoot(scheduledScratchRoot);
-      } catch {
-        // A later manager startup can retry cleanup from the persisted record.
-      }
-    }, SIGMA_SCRATCH_TTL_MS);
-    timer.unref();
+  private disarmScratchCleanup(id: string): void {
+    clearTimeout(this.scratchTimers?.get(id));
+    this.scratchTimers?.delete(id);
   }
 
-  private cleanupExpiredScratchRoots(): void {
-    const now = Date.now();
-    for (const task of this.records.values()) {
-      if (!task.scratchRoot || !task.scratchExpiresAt || isTaskActive(task.status) || task.status === "orphaned") continue;
-      if (Date.parse(task.scratchExpiresAt) <= now) removeTaskScratchRoot(task.scratchRoot);
+  /** Restore the remaining delay on startup. Never extend it or reclaim a live round. */
+  private scheduleScratchCleanup(task: TaskRecord): void {
+    const { taskId, scratchRoot } = task;
+    if (!scratchRoot || !isTaskTerminal(task.status) || task.status === "orphaned") return;
+    task.scratchExpiresAt ??= new Date(Date.now() + SIGMA_SCRATCH_TTL_MS).toISOString();
+    const expiry = task.scratchExpiresAt;
+    const remaining = Date.parse(expiry) - Date.now();
+    if (!this.scratchTimers || !Number.isFinite(remaining) || this.scratchTimers.has(taskId)) return;
+    if (remaining <= 0) {
+      runGuarded("scratch cleanup", () => {
+        if (canonicalExistingAncestor(scratchRoot) === taskScratchRoot(taskId)) removeTaskScratchRoot(scratchRoot);
+      });
+      return;
     }
+    const timer = setTimeout(() => {
+      if (this.scratchTimers?.get(taskId) !== timer) return;
+      this.scratchTimers.delete(taskId);
+      const current = this.records.get(taskId);
+      if (current?.scratchExpiresAt === expiry && current.scratchRoot === scratchRoot) {
+        this.scheduleScratchCleanup(current);
+      }
+    }, Math.min(remaining, SIGMA_SCRATCH_TTL_MS));
+    this.scratchTimers.set(taskId, timer);
+    timer.unref();
   }
 }
 

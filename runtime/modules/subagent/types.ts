@@ -454,6 +454,8 @@ export interface TaskBoard {
     role: SigmaRole;
     title: string;
     status: Extract<TaskStatus, "completed" | "failed" | "cancelled" | "orphaned">;
+    /** The runner is still closing and its final report is not available yet. */
+    settling?: boolean;
     reportPath?: string;
     followUps: number;
     unackedFollowUps: number;
@@ -507,6 +509,8 @@ export interface BlockedEpisodeRef {
 
 export interface ChildRunOptions {
   role: SigmaRole;
+  /** Parent-selected UI entry. Never supplied by the task request or stored in the ledger. */
+  openTuiExtension?: string;
   prompt: string;
   name: string;
   /** Transcript header `cwd`, i.e. what pi turns into the child's `ctx.cwd`.

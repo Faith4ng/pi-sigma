@@ -18,7 +18,7 @@ async function fixture(t: TestContext, kind: JobKind, stopGraceMs?: number) {
   const owner = { sessionId: randomUUID(), sessionFile: join(root, "parent.jsonl") };
   const notices: string[] = [], pushes: string[] = [], launches: string[] = [];
   const events = new EventEmitter();
-  let epoch = 0, idle = true, queued = false;
+  let epoch = 0, idle = true, queued = false, failNotice = false;
   let hooks: Map<string, (...args: any[]) => void | Promise<void>>;
   let execute: (...args: any[]) => Promise<any>;
   let ctx: any;
@@ -34,7 +34,11 @@ async function fixture(t: TestContext, kind: JobKind, stopGraceMs?: number) {
     ctx = {
       hasUI: true, isIdle: () => idle, hasPendingMessages: () => queued,
       sessionManager: { getSessionId: () => current.sessionId, getSessionFile: () => current.sessionFile },
-      ui: { notify(text: string) { notices.push(`${generation}: ${text}`); events.emit("notice"); } },
+      ui: { notify(text: string) {
+        notices.push(`${generation}: ${text}`);
+        events.emit("notice");
+        if (failNotice) throw new Error("fixture: UI temporarily unavailable");
+      } },
     };
     registerBuildTasks({
       on(name: string, fn: (...args: any[]) => void) { hooks.set(name, fn); },
@@ -83,6 +87,7 @@ async function fixture(t: TestContext, kind: JobKind, stopGraceMs?: number) {
   t.after(() => shutdown("quit"));
   await user();
   return { root, owner, launches, notices, pushes, load, shutdown, launch, finish, finishWhileAttached, user, emit, settle,
+    failNotifications() { failNotice = true; },
     setIdle(value: boolean) { idle = value; }, setQueued(value: boolean) { queued = value; } };
 }
 
@@ -151,6 +156,23 @@ test("consume legacy data per kind, prefer the new slot, and discard stale owner
 });
 
 for (const kind of ["job", "build"] as const) {
+  test(`${kind}: a failed UI notification still wakes only the eligible user task once`, async (t) => {
+    const f = await fixture(t, kind);
+    f.failNotifications();
+    f.setIdle(false);
+    const old = await f.launch();
+    await f.user();
+    const silent = await f.launch(false), current = await f.launch();
+    for (const id of [old, silent, current]) await f.finishWhileAttached(id);
+    assert.equal(f.pushes.length, 0);
+    f.setIdle(true);
+    await f.settle(); await f.settle();
+    assert.equal(f.notices.length, 3);
+    assert.equal(f.pushes.length, 1);
+    assert.ok(f.pushes[0].includes(current));
+    assert.ok(!f.pushes[0].includes(old) && !f.pushes[0].includes(silent));
+  });
+
   test(`${kind}: first upgrade restores legacy observers and pending continuations exactly once`, async (t) => {
     const f = await fixture(t, kind);
     const running = await f.launch();

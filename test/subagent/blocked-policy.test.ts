@@ -150,6 +150,16 @@ test("an unbalanced pair cannot drive the count negative, and a session reset dr
 // ─────────────────────────────────────────────────── label TTL / refresh (D3) ─
 
 test("the label TTL is short on purpose and env-overridable", () => {
+  for (const invalid of ["0.5", "2147483648", "Infinity"]) {
+    assert.equal(blockedLabelTtlMs({ PI_SIGMA_BLOCKED_LABEL_TTL_MS: invalid }), DEFAULT_BLOCKED_LABEL_TTL_MS);
+    assert.equal(blockedLabelRefreshMs({ PI_SIGMA_BLOCKED_LABEL_REFRESH_MS: invalid }), DEFAULT_BLOCKED_LABEL_REFRESH_MS);
+  }
+  for (const ttl of ["10000", "1", "20000"]) {
+    const env = { PI_SIGMA_BLOCKED_LABEL_TTL_MS: ttl };
+    assert.ok(blockedLabelRefreshMs(env) >= 1 && blockedLabelRefreshMs(env) < blockedLabelTtlMs(env));
+  }
+  const slow = { PI_SIGMA_BLOCKED_LABEL_TTL_MS: "2000", PI_SIGMA_BLOCKED_LABEL_REFRESH_MS: "3000" };
+  assert.ok(blockedLabelRefreshMs(slow) < blockedLabelTtlMs(slow));
   assert.equal(blockedLabelTtlMs({}), DEFAULT_BLOCKED_LABEL_TTL_MS);
   assert.equal(blockedLabelTtlMs({ PI_SIGMA_BLOCKED_LABEL_TTL_MS: "60000" }), 60_000);
   // A refresh must always fit inside the TTL, or a live wait could expire.

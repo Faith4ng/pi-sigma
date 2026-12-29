@@ -24,3 +24,9 @@ export function numberAt(value: unknown, rule: { initial: number; min: number; m
   if (typeof value !== "number" || !Number.isFinite(value)) return rule.initial;
   return Math.min(rule.max, Math.max(rule.min, Math.floor(value)));
 }
+
+/** Node coerces both zero and overflowing timer delays to 1 ms. Validate after truncation. */
+export function positiveMilliseconds(value: string | undefined, fallback: number, minimum = 1): number {
+  const ms = Math.floor(Number(value));
+  return ms >= minimum && ms <= 2_147_483_647 ? ms : fallback;
+}
