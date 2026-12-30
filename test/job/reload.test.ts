@@ -13,12 +13,15 @@ import { tempDir, test } from "../temp-dir.ts";
 
 const success: BuildResult = { outcome: "succeeded", startedAt: 10, finishedAt: 20, exitCode: 0, signal: null, logSaved: true };
 
+const partial: BuildResult = { ...success, outcome: "failed", exitCode: 2, finishedAt: 3_038_010 };
+
 async function fixture(t: TestContext, kind: JobKind, stopGraceMs?: number) {
   const root = tempDir("sigma-reload-");
   const owner = { sessionId: randomUUID(), sessionFile: join(root, "parent.jsonl") };
   const notices: string[] = [], pushes: string[] = [], launches: string[] = [];
   const events = new EventEmitter();
   let epoch = 0, idle = true, queued = false, failNotice = false;
+  let onSend: (message: any) => void | Promise<void>;
   let hooks: Map<string, (...args: any[]) => void | Promise<void>>;
   let execute: (...args: any[]) => Promise<any>;
   let ctx: any;
@@ -45,6 +48,7 @@ async function fixture(t: TestContext, kind: JobKind, stopGraceMs?: number) {
       registerTool(tool: { execute: typeof execute }) { execute = tool.execute; },
       sendMessage(message: any, options: any) {
         pushes.push(`${generation}: ${message.customType} ${options.triggerTurn} ${message.content}`);
+        return onSend?.(message);
       },
     } as unknown as ExtensionAPI, {
       root: () => root,
@@ -68,18 +72,18 @@ async function fixture(t: TestContext, kind: JobKind, stopGraceMs?: number) {
     await emit("session_start", { reason });
     await nextTurn();
   }
-  async function launch(continueAfter = true): Promise<string> {
+  async function launch(continueAfter?: boolean): Promise<string> {
     const result = await execute("fixture", { action: "start", argv: ["true"], cwd: root, timeoutSeconds: 30, continueAfter }, undefined, undefined, ctx);
     assert.equal(result.isError, false, result.content[0].text);
     return result.details.status.id;
   }
   const finish = (id: string, result = success) => writeBuildJson(join(root, id), "result.json", result);
-  async function finishWhileAttached(id: string) {
+  async function finishWhileAttached(id: string, result = success) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 2000);
     try {
       const notice = once(events, "notice", { signal: controller.signal });
-      finish(id);
+      finish(id, result);
       await notice;
     } finally { clearTimeout(timer); }
   }
@@ -88,8 +92,116 @@ async function fixture(t: TestContext, kind: JobKind, stopGraceMs?: number) {
   await user();
   return { root, owner, launches, notices, pushes, load, shutdown, launch, finish, finishWhileAttached, user, emit, settle,
     failNotifications() { failNotice = true; },
+    onSend(handler: typeof onSend) { onSend = handler; },
     setIdle(value: boolean) { idle = value; }, setQueued(value: boolean) { queued = value; } };
 }
+
+test("sigma_job: a live exit 2 reports failure and wakes the parent once even if the UI throws", async (t) => {
+  const f = await fixture(t, "job");
+  const errors = t.mock.method(console, "error", () => {});
+  f.failNotifications();
+  const id = await f.launch();
+  await f.finishWhileAttached(id, partial);
+  await f.settle(); await f.settle();
+  assert.equal(f.notices.length, 1);
+  assert.equal(errors.mock.callCount(), 1);
+  assert.equal(f.pushes.length, 1);
+  assert.match(f.pushes[0], /sigma-build-result true/);
+  for (const text of [f.notices[0], f.pushes[0]]) {
+    assert.ok(text.includes(id));
+    assert.match(text, /· failed · fixture\nExit: 2\nDuration: 3038\.0s/);
+  }
+  assert.deepEqual(f.launches, [id]);
+});
+
+test("sigma_job: a missed rename and a busy parent recover without a new prompt or settled event", async (t) => {
+  const f = await fixture(t, "job");
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  f.setIdle(false);
+  const id = await f.launch();
+  f.finish(id, partial);
+  // Advance the backstop synchronously, before fs.watch can deliver its event.
+  t.mock.timers.tick(5_000);
+  assert.equal(f.notices.length, 1);
+  assert.equal(f.pushes.length, 0);
+  f.setIdle(true); f.setQueued(true);
+  t.mock.timers.tick(5_000);
+  assert.equal(f.pushes.length, 0);
+  f.setQueued(false);
+  t.mock.timers.tick(5_000);
+  assert.equal(f.pushes.length, 1);
+  assert.ok(f.pushes[0].includes(id));
+  await nextTurn(); await f.settle();
+  assert.equal(f.notices.length, 1);
+  assert.equal(f.pushes.length, 1);
+});
+
+test("sigma_job: recorded exits 0 and 2 still wake when the log is incomplete; opt-out and cancellation do not", async (t) => {
+  const f = await fixture(t, "job");
+  for (const result of [success, partial]) {
+    const id = await f.launch();
+    await f.finishWhileAttached(id, { ...result, logSaved: false });
+    const text = f.pushes.at(-1)!;
+    assert.ok(text.includes(id) && text.includes(`Exit: ${result.exitCode}`));
+    assert.match(text, /Log \(not confirmed saved\)/);
+  }
+  await f.finishWhileAttached(await f.launch(false), partial);
+  await f.finishWhileAttached(await f.launch(), { ...partial, outcome: "cancelled" });
+  assert.equal(f.notices.length, 4);
+  assert.equal(f.pushes.length, 2);
+});
+
+test("sigma_job: retry an explicit rejection once; a matching custom start confirms the retry", async (t) => {
+  const f = await fixture(t, "job");
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  f.onSend((message) => {
+    if (f.pushes.length === 1) return Promise.reject(new Error("fixture rejection"));
+    return f.emit("message_start", { message: { role: "custom", ...message } });
+  });
+  const id = await f.launch();
+  f.finish(id, partial);
+  t.mock.timers.tick(5_000);
+  await nextTurn();
+  assert.equal(f.pushes.length, 1);
+  t.mock.timers.tick(5_000);
+  assert.equal(f.pushes.length, 2);
+  assert.ok(f.pushes.every(text => text.includes(id)));
+  t.mock.timers.tick(65_000);
+  await f.settle();
+  assert.equal(f.notices.length, 1);
+  assert.equal(f.pushes.length, 2);
+  assert.deepEqual(f.launches, [id]);
+});
+
+test("sigma_job: reload preserves the retry limit; superseding input revokes a queued retry", async (t) => {
+  const f = await fixture(t, "job");
+  f.onSend(() => { throw new Error("fixture refusal"); });
+  const first = await f.launch();
+  await f.finishWhileAttached(first, partial);
+  await f.shutdown(); await f.load(); await f.settle();
+  assert.equal(f.pushes.length, 2);
+  assert.equal(f.notices.length, 2);
+  assert.match(f.notices[1], /automatic follow-up failed.*\/tasks/);
+  assert.ok(f.notices[1].includes(first));
+  await f.finishWhileAttached(await f.launch(), partial);
+  await f.user(); await f.settle();
+  assert.equal(f.pushes.length, 3);
+});
+
+test("sigma_job: a void send without a matching message_start warns instead of blindly replaying", async (t) => {
+  const f = await fixture(t, "job");
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const id = await f.launch();
+  f.finish(id, partial);
+  t.mock.timers.tick(5_000);
+  await f.emit("message_start", { message: { role: "custom", customType: "sigma-build-result", details: { deliveryId: "other" } } });
+  t.mock.timers.tick(60_000);
+  await f.settle();
+  assert.equal(f.notices.length, 2);
+  assert.match(f.notices[1], /automatic follow-up was not confirmed.*\/tasks/);
+  assert.ok(f.notices[1].includes(id));
+  assert.equal(f.pushes.length, 1);
+});
 
 test("a reload during TERM grace still observes a timeout written after the old 8s cutoff", async (t) => {
   const f = await fixture(t, "job", 30_000);

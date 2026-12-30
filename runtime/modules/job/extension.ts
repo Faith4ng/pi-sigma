@@ -1,15 +1,21 @@
-import { watch, type FSWatcher } from "node:fs";
-import { resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import { existsSync, watch, type FSWatcher } from "node:fs";
+import { join, resolve } from "node:path";
 import { Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { loadSettings } from "../../sigma/settings.ts";
 import { linuxProcessRequirement } from "../../sigma/process-identity.ts";
 import type { TaskSource } from "../../sigma/tasks.ts";
+import { reportSuppressed } from "../../sigma/timer-guard.ts";
 import { closeFinishedJobViewsForSessionShutdown, rememberJobView } from "./retention.ts";
 import { jobKind, listBuilds, ownedJob, readBuildStatus, taskRoot, type BuildJob, type BuildOwner, type BuildStatus, type JobKind } from "./store.ts";
 import { openSubscriptions, sameOwner, saveForReload, type JobSubscriptions, type Subscription } from "./subscriptions.ts";
 import { launchBuild, openBuildView, requestBuildCancel } from "./terminal.ts";
 import { resultObservationDeadline } from "./timing.ts";
+
+const RESULT_MESSAGE = "sigma-build-result";
+const RECHECK_MS = 5_000;
+const WAKE_CONFIRMATION_MS = 60_000;
 
 const JobParameters = Type.Object({
   action: Type.Union([Type.Literal("start"), Type.Literal("status")], { description: "Submit a new run or inspect an existing run from this session" }),
@@ -88,37 +94,104 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: TaskRuntime, kind
   const unavailable = !runtime && process.platform !== "linux" ? linuxProcessRequirement() : undefined;
   let active: ActiveSession | undefined;
   const observers = new Set<() => void>();
+  const unconfirmed = new Map<string, NodeJS.Timeout>();
+  let recheck: NodeJS.Timeout | undefined;
+
+  function endDelivery(id: string): boolean {
+    const timer = unconfirmed.get(id);
+    if (!timer) return false;
+    clearTimeout(timer);
+    return unconfirmed.delete(id);
+  }
+
+  function clearDeliveryTimers(): void {
+    clearTimeout(recheck);
+    recheck = undefined;
+    for (const id of unconfirmed.keys()) endDelivery(id);
+  }
 
   function invalidateUserTask(): void {
     if (!active) return;
+    clearDeliveryTimers();
     const { subscriptions } = active;
     subscriptions.generation++;
     subscriptions.eligible = false;
     subscriptions.pending.clear();
+    subscriptions.retrying?.clear();
   }
 
   function clearSession(): void {
     active = undefined;
+    clearDeliveryTimers();
     for (const dispose of observers) dispose();
+  }
+
+  function deferContinuation(): void {
+    // A busy context (e.g. manual compaction) need not emit agent_settled.
+    if (recheck) return;
+    recheck = setTimeout(() => {
+      recheck = undefined;
+      deliverContinuation();
+    }, RECHECK_MS);
+    recheck.unref();
+  }
+
+  function warnDelivery(ctx: ExtensionContext, ids: string[], reason: string): void {
+    const text = `${toolName}: automatic follow-up ${reason} for ${ids.join(", ")}. Check /tasks before taking further action.`;
+    try {
+      if (ctx.hasUI) return ctx.ui.notify(text, "warning");
+    } catch { /* Fall back to IDs only, never command arguments or log contents. */ }
+    reportSuppressed(toolName, text);
   }
 
   function deliverContinuation(): void {
     const session = active;
-    if (!session?.subscriptions.eligible) return;
-    const { pending } = session.subscriptions;
+    if (!session?.subscriptions.eligible || !session.subscriptions.pending.size) return;
+    const { ctx, subscriptions } = session;
+    const { pending } = subscriptions;
     try {
-      if (!pending.size || !session.ctx.isIdle() || session.ctx.hasPendingMessages()) return;
-      // Invalidation clears this queue. Consume before handing off to Pi so a
-      // subsequent reload cannot send the same continuation twice.
-      const ready = [...pending.values()];
-      pending.clear();
-      const content = ready.map((status) => formatBuild(status, kind)).join("\n\n")
-        + "\nContinue only the next step already authorized in the original user task. Do not start another build unless authorized.";
-      void Promise.resolve(pi.sendMessage({ customType: "sigma-build-result", content, display: true }, {
-        triggerTurn: true, deliverAs: "followUp",
-      })).catch(() => { /* The result is already available in /tasks. */ });
+      if (!ctx.isIdle() || ctx.hasPendingMessages()) return deferContinuation();
     } catch {
-      // A retired session is never a reason to resend through the new session.
+      warnDelivery(ctx, [...pending.keys()], "could not check parent readiness");
+      return;
+    }
+
+    clearTimeout(recheck);
+    recheck = undefined;
+    const ready = [...pending.values()];
+    const deliveryId = randomUUID();
+    // Pi's sendMessage returns void. Only a matching custom message_start
+    // confirms that Pi took the batch. Never replay an ambiguous submission.
+    const timer = setTimeout(() => {
+      if (endDelivery(deliveryId)) warnDelivery(ctx, ready.map(s => s.id), "was not confirmed");
+    }, WAKE_CONFIRMATION_MS);
+    timer.unref();
+    unconfirmed.set(deliveryId, timer);
+    pending.clear();
+    const retrying = subscriptions.retrying;
+    subscriptions.retrying = undefined;
+    const rejected = () => {
+      // Input, abort, session replacement and acknowledgement retire the ID.
+      if (!endDelivery(deliveryId) || active !== session) return;
+      const failed: string[] = [];
+      for (const status of ready) {
+        if (retrying?.has(status.id)) failed.push(status.id);
+        else {
+          (subscriptions.retrying ??= new Set()).add(status.id);
+          pending.set(status.id, status);
+        }
+      }
+      if (pending.size) deferContinuation();
+      if (failed.length) warnDelivery(ctx, failed, "failed");
+    };
+    try {
+      const content = ready.map((status) => formatBuild(status, kind)).join("\n\n")
+        + `\nContinue only the next step already authorized in the original user task. Do not start another ${noun} unless authorized.`;
+      void Promise.resolve(pi.sendMessage({ customType: RESULT_MESSAGE, content, display: true, details: { deliveryId } }, {
+        triggerTurn: true, deliverAs: "followUp",
+      })).catch(rejected);
+    } catch {
+      rejected();
     }
   }
 
@@ -128,11 +201,13 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: TaskRuntime, kind
     subscriptions.watching.set(job.id, subscription);
     let watcher: FSWatcher | undefined;
     let timer: NodeJS.Timeout | undefined;
+    let backstop: NodeJS.Timeout | undefined;
     let disposed = false;
     const dispose = () => {
       disposed = true;
       watcher?.close();
       clearTimeout(timer);
+      clearInterval(backstop);
       observers.delete(dispose);
     };
     const report = (status: BuildStatus) => {
@@ -140,14 +215,19 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: TaskRuntime, kind
       try {
         if (session.ctx.hasUI) session.ctx.ui.notify(formatBuild(status, kind), status.state === "succeeded" ? "info" : "warning");
       } catch {
-        // Notification is best-effort. The saved result can still unblock the user task.
+        reportSuppressed(`${toolName} notification`, `${job.id} · ${status.state}; see /tasks`);
       }
-      // The UI callback can itself retire the session or supersede this task.
+      // Notification is independent of continuation and may itself retire the session.
       if (active !== session || subscription.generation !== subscriptions.generation) return;
-      if (subscription.continueAfter && status.result?.logSaved && (status.state === "succeeded" || status.state === "failed")) {
-        subscriptions.pending.set(job.id, status);
-        deliverContinuation();
-      }
+      if (!subscriptions.eligible || !subscription.continueAfter) return;
+      const { result } = status;
+      if (!result || (result.outcome !== "succeeded" && result.outcome !== "failed")) return;
+      // A recorded job exit is conclusive even if the output pipe did not drain.
+      // Log durability still governs tab cleanup, not the job's exit notice.
+      const recordedJobExit = kind === "job" && result.exitCode !== null;
+      if (!recordedJobExit && !result.logSaved) return;
+      subscriptions.pending.set(job.id, status);
+      deliverContinuation();
     };
     const inspect = (final = false) => {
       if (disposed) return;
@@ -163,8 +243,13 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: TaskRuntime, kind
       });
       watcher.on("error", () => { watcher?.close(); watcher = undefined; });
     } catch {
-      // The bounded deadline read below is still available without a watcher.
+      // The result-file backstop also covers unavailable watchers.
     }
+    // fs.watch may silently drop the rename. Check only this subscription's
+    // result, never the log, /proc or historical jobs, until the original cutoff.
+    const resultFile = join(dir, "result.json");
+    backstop = setInterval(() => { if (existsSync(resultFile)) inspect(); }, RECHECK_MS);
+    backstop.unref();
     timer = setTimeout(() => inspect(true), Math.max(1, resultObservationDeadline(job) - Date.now()));
     timer.unref();
     observers.add(dispose);
@@ -209,7 +294,10 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: TaskRuntime, kind
     if (event.source !== "extension") invalidateUserTask();
   });
   pi.on("message_start", (event) => {
-    if (event.message.role === "user" && active) {
+    if (event.message.role === "custom" && event.message.customType === RESULT_MESSAGE) {
+      const details = event.message.details as { deliveryId?: string } | undefined;
+      if (details?.deliveryId) endDelivery(details.deliveryId);
+    } else if (event.message.role === "user" && active) {
       invalidateUserTask();
       active.subscriptions.eligible = true;
     }

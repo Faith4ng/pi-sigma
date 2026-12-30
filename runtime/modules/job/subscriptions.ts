@@ -14,6 +14,8 @@ export interface JobSubscriptions {
   eligible: boolean;
   watching: Map<string, Subscription>;
   pending: Map<string, BuildStatus>;
+  /** Explicitly rejected batches get one retry, even across a reload. */
+  retrying?: Set<string>;
 }
 
 function isJobSubscriptions(value: unknown): value is JobSubscriptions {
@@ -21,7 +23,8 @@ function isJobSubscriptions(value: unknown): value is JobSubscriptions {
   const state = value as Partial<JobSubscriptions>;
   return !!state.owner && typeof state.owner.sessionId === "string" && typeof state.owner.sessionFile === "string" &&
     typeof state.generation === "number" && typeof state.eligible === "boolean" &&
-    state.watching instanceof Map && state.pending instanceof Map;
+    state.watching instanceof Map && state.pending instanceof Map &&
+    (state.retrying === undefined || state.retrying instanceof Set);
 }
 
 // A pre-upgrade session_shutdown writes both kinds into this single registry.
