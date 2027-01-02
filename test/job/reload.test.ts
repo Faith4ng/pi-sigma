@@ -101,12 +101,14 @@ test("sigma_job: a live exit 2 reports failure and wakes the parent once even if
   const errors = t.mock.method(console, "error", () => {});
   f.failNotifications();
   const id = await f.launch();
+  await f.user(); await f.settle();
   await f.finishWhileAttached(id, partial);
   await f.settle(); await f.settle();
   assert.equal(f.notices.length, 1);
   assert.equal(errors.mock.callCount(), 1);
   assert.equal(f.pushes.length, 1);
   assert.match(f.pushes[0], /sigma-build-result true/);
+  assert.match(f.pushes[0], /latest user instructions.*take precedence/is);
   for (const text of [f.notices[0], f.pushes[0]]) {
     assert.ok(text.includes(id));
     assert.match(text, /· failed · fixture\nExit: 2\nDuration: 3038\.0s/);
@@ -151,7 +153,7 @@ test("sigma_job: recorded exits 0 and 2 still wake when the log is incomplete; o
   assert.equal(f.pushes.length, 2);
 });
 
-test("sigma_job: retry an explicit rejection once; a matching custom start confirms the retry", async (t) => {
+test("sigma_job: retry an explicit rejection once across user messages; a matching custom start confirms it", async (t) => {
   const f = await fixture(t, "job");
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   f.onSend((message) => {
@@ -163,6 +165,7 @@ test("sigma_job: retry an explicit rejection once; a matching custom start confi
   t.mock.timers.tick(5_000);
   await nextTurn();
   assert.equal(f.pushes.length, 1);
+  await f.user();
   t.mock.timers.tick(5_000);
   assert.equal(f.pushes.length, 2);
   assert.ok(f.pushes.every(text => text.includes(id)));
@@ -173,7 +176,7 @@ test("sigma_job: retry an explicit rejection once; a matching custom start confi
   assert.deepEqual(f.launches, [id]);
 });
 
-test("sigma_job: reload preserves the retry limit; superseding input revokes a queued retry", async (t) => {
+test("sigma_job: reload preserves the retry limit; abort revokes a queued retry", async (t) => {
   const f = await fixture(t, "job");
   f.onSend(() => { throw new Error("fixture refusal"); });
   const first = await f.launch();
@@ -184,6 +187,7 @@ test("sigma_job: reload preserves the retry limit; superseding input revokes a q
   assert.match(f.notices[1], /automatic follow-up failed.*\/tasks/);
   assert.ok(f.notices[1].includes(first));
   await f.finishWhileAttached(await f.launch(), partial);
+  await f.emit("agent_settled", { aborted: true });
   await f.user(); await f.settle();
   assert.equal(f.pushes.length, 3);
 });
@@ -194,6 +198,7 @@ test("sigma_job: a void send without a matching message_start warns instead of b
   const id = await f.launch();
   f.finish(id, partial);
   t.mock.timers.tick(5_000);
+  await f.user();
   await f.emit("message_start", { message: { role: "custom", customType: "sigma-build-result", details: { deliveryId: "other" } } });
   t.mock.timers.tick(60_000);
   await f.settle();
@@ -228,6 +233,7 @@ test("observation is bounded for a missing result and respects the manifest's cu
   t.mock.timers.tick(10_000);
   assert.equal(f.notices.length, 1);
   assert.match(f.notices[0], /unknown/);
+  assert.deepEqual(f.pushes, []);
 });
 
 test("an old build without a grace field keeps the original 8s observation window", async (t) => {
@@ -268,7 +274,7 @@ test("consume legacy data per kind, prefer the new slot, and discard stale owner
 });
 
 for (const kind of ["job", "build"] as const) {
-  test(`${kind}: a failed UI notification still wakes only the eligible user task once`, async (t) => {
+  test(`${kind}: batch eligible results across user messages even when UI notifications fail`, async (t) => {
     const f = await fixture(t, kind);
     f.failNotifications();
     f.setIdle(false);
@@ -281,8 +287,8 @@ for (const kind of ["job", "build"] as const) {
     await f.settle(); await f.settle();
     assert.equal(f.notices.length, 3);
     assert.equal(f.pushes.length, 1);
-    assert.ok(f.pushes[0].includes(current));
-    assert.ok(!f.pushes[0].includes(old) && !f.pushes[0].includes(silent));
+    assert.ok(f.pushes[0].includes(old) && f.pushes[0].includes(current));
+    assert.ok(!f.pushes[0].includes(silent));
   });
 
   test(`${kind}: first upgrade restores legacy observers and pending continuations exactly once`, async (t) => {
@@ -323,15 +329,17 @@ for (const kind of ["job", "build"] as const) {
   test(`${kind}: results written in the reload gap keep original eligibility and opt-out`, async (t) => {
     const f = await fixture(t, kind);
     const old = await f.launch();
-    await f.emit("input", { source: "interactive" }); await f.user();
+    await f.emit("message_end", { message: { role: "assistant", stopReason: "aborted" } });
+    await f.user();
     const silent = await f.launch(false), current = await f.launch();
+    await f.user();
     await f.shutdown();
-    f.finish(old); f.finish(silent); f.finish(current, { ...success, outcome: "failed", exitCode: 17 });
+    f.finish(old); f.finish(silent); f.finish(current, partial);
     await f.load();
     assert.equal(f.notices.length, 3);
     assert.equal(f.pushes.length, 1);
     assert.ok(f.pushes[0].includes(current));
-    assert.match(f.pushes[0], /Exit: 17/);
+    assert.match(f.pushes[0], /· failed · fixture\nExit: 2/);
     assert.ok(!f.pushes[0].includes(old) && !f.pushes[0].includes(silent));
   });
 
@@ -342,7 +350,7 @@ for (const kind of ["job", "build"] as const) {
     await f.finishWhileAttached(id);
     await f.shutdown(); f.setIdle(true); f.setQueued(true); await f.load();
     assert.equal(f.pushes.length, 0);
-    f.setQueued(false); await f.settle(); await f.settle();
+    f.setQueued(false); await f.user(); await f.settle(); await f.settle();
     assert.equal(f.notices.length, 1);
     assert.match(f.notices[0], /^1: /);
     assert.equal(f.pushes.length, 1);
@@ -358,7 +366,7 @@ for (const kind of ["job", "build"] as const) {
     await f.user();
     const changed = await f.launch();
     await f.shutdown(); await f.load();
-    await f.emit("session_tree"); await f.finishWhileAttached(changed);
+    await f.emit("session_tree"); await f.user(); await f.finishWhileAttached(changed);
     assert.equal(f.notices.length, 2);
     assert.deepEqual(f.pushes, []);
   });

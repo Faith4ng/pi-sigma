@@ -24,7 +24,7 @@ const JobParameters = Type.Object({
   argv: Type.Optional(Type.Array(Type.String({ maxLength: 8192 }), { minItems: 1, maxItems: 64, description: "Executable and arguments (or an interpreter and existing script). No inline shell commands or credentials. Required for start." })),
   label: Type.Optional(Type.String({ maxLength: 70 })),
   timeoutSeconds: Type.Optional(Type.Integer({ minimum: 1, maximum: 86_400, description: "Time limit in seconds. Required for start." })),
-  continueAfter: Type.Optional(Type.Boolean({ description: "Finished runs continue the originating task by default; set false for display-only" })),
+  continueAfter: Type.Optional(Type.Boolean({ description: "Finished runs wake the originating session by default; set false for display-only" })),
 }, { additionalProperties: false });
 const BuildParameters = Type.Object({
   ...JobParameters.properties,
@@ -171,7 +171,7 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: TaskRuntime, kind
     const retrying = subscriptions.retrying;
     subscriptions.retrying = undefined;
     const rejected = () => {
-      // Input, abort, session replacement and acknowledgement retire the ID.
+      // Ignore late rejections after confirmation, timeout, abort, /tree or session teardown.
       if (!endDelivery(deliveryId) || active !== session) return;
       const failed: string[] = [];
       for (const status of ready) {
@@ -186,7 +186,8 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: TaskRuntime, kind
     };
     try {
       const content = ready.map((status) => formatBuild(status, kind)).join("\n\n")
-        + `\nContinue only the next step already authorized in the original user task. Do not start another ${noun} unless authorized.`;
+        + "\nDecide what to do next based on the original task and the latest user instructions. Changes or cancellations take precedence."
+        + " Stay within the user's authorization. Do not automatically rerun commands or repeat completed work. If unsure, ask the user first.";
       void Promise.resolve(pi.sendMessage({ customType: RESULT_MESSAGE, content, display: true, details: { deliveryId } }, {
         triggerTurn: true, deliverAs: "followUp",
       })).catch(rejected);
@@ -290,15 +291,12 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: TaskRuntime, kind
     if (kind === "job" && (runtime || !linuxProcessRequirement())) await closeFinishedJobViewsForSessionShutdown(event?.reason);
   });
   pi.on("session_tree", invalidateUserTask);
-  pi.on("input", (event) => {
-    if (event.source !== "extension") invalidateUserTask();
-  });
   pi.on("message_start", (event) => {
     if (event.message.role === "custom" && event.message.customType === RESULT_MESSAGE) {
       const details = event.message.details as { deliveryId?: string } | undefined;
       if (details?.deliveryId) endDelivery(details.deliveryId);
     } else if (event.message.role === "user" && active) {
-      invalidateUserTask();
+      // User messages, including queued steer/followUp, activate the current generation without retiring earlier runs.
       active.subscriptions.eligible = true;
     }
   });
@@ -323,12 +321,12 @@ export function registerBuildTasks(pi: ExtensionAPI, runtime?: TaskRuntime, kind
         "In a Herdr Pi parent session, use sigma_job for authorized non-interactive local tasks that are long-running or would need a separate terminal for progress or to survive closing the view (e.g. download, extraction, verification, or local upload steps). Do not launch these via the bash tool or by opening Kitty or tmux yourself. Use sigma_build for builds and bash for ordinary short commands. Installation, privilege escalation, interactive work, and remote execution follow their own workflows.",
         "For sigma_job start, pass an absolute cwd, argv for a real program such as pi-download or an existing script, and timeoutSeconds. Do not pass inline shell commands or credentials.",
         "If sigma_job, its dependencies, or a visible Herdr tab are unavailable, explain the limitation and ask before switching launchers. If submission is uncertain, inspect the original task by ID rather than starting it again.",
-        "A sigma_job submission receipt is not a result. A finished job wakes this same task by default; end the turn and do not poll. Set continueAfter:false only when the result is display-only and needs no follow-up.",
+        "A sigma_job submission receipt is not a result. A finished job wakes this session by default; end the turn and do not poll. Set continueAfter:false only when the result is display-only and needs no follow-up.",
         "Finished sigma_job tabs use the same retention setting as subagent tabs. Saved results remain available in /tasks after the tab closes.",
       ]
       : [
         "Use sigma_build only for an already authorized local build/compile (including in an approved plan), with a concrete cwd, argv, and task timeout. Do not use sigma_build for installation, privilege escalation, remote work, or ordinary shell commands.",
-        "A finished sigma_build wakes this same task by default; end the turn and do not poll. Set continueAfter:false only when the result is display-only and needs no follow-up. An acknowledgement is not a build result.",
+        "A finished sigma_build wakes this session by default; end the turn and do not poll. Set continueAfter:false only when the result is display-only and needs no follow-up. An acknowledgement is not a build result.",
       ],
     parameters: kind === "job" ? JobParameters : BuildParameters,
     async execute(_callId, params, signal, _onUpdate, ctx) {

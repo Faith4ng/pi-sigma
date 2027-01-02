@@ -178,7 +178,7 @@ for (const kind of ["build", "job"] as const) {
   });
 }
 
-test("result notices honor continuation opt-out and explicit requests", async (t) => {
+test("sigma_build: results honor opt-out and survive intervening user messages", async (t) => {
   const root = tempDir("psb-");
   const owner = { sessionId: "origin", sessionFile: join(root, "origin.jsonl") };
   const events = new EventEmitter();
@@ -201,7 +201,10 @@ test("result notices honor continuation opt-out and explicit requests", async (t
   });
   t.after(() => hook.get("session_shutdown")?.());
   hook.get("session_start")!({}, ctx);
-  const newUserTask = () => hook.get("message_start")!({ message: { role: "user" } }, ctx);
+  const userMessage = (text = "Start a build") => {
+    hook.get("input")?.({ source: "interactive", text }, ctx);
+    hook.get("message_start")!({ message: { role: "user", content: text } }, ctx);
+  };
   const settle = () => hook.get("agent_settled")!({ aborted: false }, ctx);
 
   async function launch(continueAfter: boolean) {
@@ -222,13 +225,13 @@ test("result notices honor continuation opt-out and explicit requests", async (t
     }
   }
 
-  newUserTask();
+  userMessage();
   await launch(false);
   await finish();
   settle();
   assert.equal(pushes.length, 0, "a run-only request displays a notice but makes no new turn");
 
-  newUserTask();
+  userMessage();
   idle = false;
   await launch(true);
   await finish();
@@ -238,24 +241,24 @@ test("result notices honor continuation opt-out and explicit requests", async (t
   settle();
   assert.equal(pushes.length, 1, "resumes the original eligible task once");
 
-  newUserTask();
+  userMessage();
   idle = false;
   await launch(true);
   await finish();
-  hook.get("input")!({ source: "interactive" }, ctx);
+  userMessage("How is the build going?");
   idle = true;
   settle();
-  assert.equal(pushes.length, 1, "new input invalidates the old continuation");
+  settle();
+  assert.equal(pushes.length, 2, "a progress question preserves the pending result");
 
-  newUserTask();
+  userMessage();
   await launch(true);
-  hook.get("input")!({ source: "interactive" }, ctx);
-  newUserTask();
+  userMessage("Only report the result; skip the next step.");
   settle();
   const notice = await finish({ ...success, outcome: "failed", exitCode: 17 });
   assert.match(notice, /· failed ·/);
   settle();
-  assert.equal(pushes.length, 1, "a superseded build reports its failure without resuming the old task");
+  assert.equal(pushes.length, 3, "the running build still reports its failure once after a change of instructions");
 });
 
 test("sigma_job honors continuation options and retains its receipt and wakeup if tracking fails", async (t) => {
@@ -300,10 +303,11 @@ test("sigma_job honors continuation options and retains its receipt and wakeup i
   });
   hook.get("session_start")!({}, ctx);
 
-  const userMessage = () => hook.get("message_start")?.({ message: { role: "user" } }, ctx);
-  const startUserRun = () => {
-    hook.get("before_agent_start")?.({ messageType: "user" }, ctx);
-    userMessage();
+  const userMessage = (content?: string) => hook.get("message_start")!({ message: { role: "user", content } }, ctx);
+  const startUserRun = (text = "Start a job") => {
+    hook.get("input")?.({ source: "interactive", text }, ctx);
+    hook.get("before_agent_start")?.({ messageType: "user", prompt: text }, ctx);
+    userMessage(text);
   };
   const settle = () => hook.get("agent_settled")!({ aborted: false }, ctx);
 
@@ -329,9 +333,16 @@ test("sigma_job honors continuation options and retains its receipt and wakeup i
 
   startUserRun();
   await start();
+  settle();
+  for (const text of ["How is the job going?", "What does HTTP 304 mean?"]) {
+    startUserRun(text);
+    settle();
+  }
+  assert.equal(pushes.length, 0);
   await finish();
   settle();
-  assert.equal(pushes.length, 1, "a completed job resumes the original task without an explicit flag");
+  assert.equal(pushes.length, 1, "a successful job wakes the parent once by default after two intervening turns");
+  assert.partialDeepStrictEqual(pushes[0], { options: { triggerTurn: true } });
 
   startUserRun();
   await start(false);
@@ -359,17 +370,22 @@ test("sigma_job honors continuation options and retains its receipt and wakeup i
   track.mock.restore();
 
   for (const streamingBehavior of ["steer", "followUp"]) {
-    await t.test(`sigma_job started after queued ${streamingBehavior} wakes the agent`, async () => {
+    await t.test(`sigma_job: jobs started before and after queued ${streamingBehavior} both wake the agent`, async () => {
       const before = pushes.length;
       idle = false;
       startUserRun();
-      hook.get("input")!({ source: "interactive", streamingBehavior }, ctx);
+      await start();
+      hook.get("input")?.({ source: "interactive", streamingBehavior }, ctx);
+      await finish();
       userMessage(); // Queued input is consumed without starting a new run.
       await start();
+      assert.equal(pushes.length, before);
       idle = true;
       settle();
-      await finish();
       assert.equal(pushes.length, before + 1);
+      await finish();
+      settle();
+      assert.equal(pushes.length, before + 2);
       assert.partialDeepStrictEqual(pushes.at(-1), { options: { triggerTurn: true } });
     });
   }
